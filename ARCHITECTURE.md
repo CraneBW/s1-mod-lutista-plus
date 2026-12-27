@@ -22,6 +22,7 @@ flowchart TD
     TLS["TOOLS.S1P (Slot 2 @ 0x00E70000)<br/>关机机械快门帘保护 + MF 陷阱对焦"]
     REM["REMOTE.S1P (Slot 3 @ 0x00E80000)<br/>纯内存 Linux 伴侣桥接 + S1_WEB.ELF"]
     BAK["BACKUP.S1P (Slot 4 @ 0x00E90000)<br/>原厂只读加密/数据安全备份"]
+    SKN["UI_STOCK.S1P (Slot 6 @ 0x00EB0000, 可选)<br/>仿原厂 MC892 风格 UI 皮肤与 LUT 快捷条"]
     SLEEP["dram_sleep 电源卸载钩子<br/>0x00384BC4 (%4==0 BL 0x0038730C)"]
 
     NAND -->|"开机探测 A: -> B:<br/>CRC32 + SHA-256 双校验"| STAGE2
@@ -31,6 +32,7 @@ flowchart TD
     PLUGS --> TLS
     PLUGS --> REM
     PLUGS --> BAK
+    PLUGS -.-> SKN
     STAGE2 -->|"关机/待机前 LIFO 执行 deinit<br/>并原子还原全部 Hook、清空 env->loaded"| SLEEP
     SLEEP -.->|"下次开机热唤醒重新探测加载<br/>拔卡自动回退纯原厂"| NAND
 ```
@@ -62,7 +64,7 @@ flowchart TD
 | `0x00E00000..0x00E3FFFF` | **256 KiB** | **Stage-2 Core (`S1_DK.BIN`)** | 当前约 45.9 KiB payload (`47,048 B`) + 62.4 KiB `.bss` (`63,848 B`) = 108.2 KiB（余量 ~148 KiB） |
 | `0x00E41000..0x00E41FFF` | 4 KiB | `S1CoreState` | 核心遥测、16 槽位状态与 1 KiB 环形日志 |
 | `0x00E42000..0x00E43FFF` | 8 KiB | Dynamic Trampoline Pool | 256 × 32 B 单调递增跳板池（永不复用，杜绝跨核 UAF） |
-| `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 1 = `UNLOCK.S1P` (`0x00E60000`)；Slot 2 = `TOOLS.S1P` (`0x00E70000`)；Slot 3 = `REMOTE.S1P` (`0x00E80000`)；Slot 4 = `BACKUP.S1P` (`0x00E90000`) |
+| `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 1 = `UNLOCK.S1P` (`0x00E60000`)；Slot 2 = `TOOLS.S1P` (`0x00E70000`)；Slot 3 = `REMOTE.S1P` (`0x00E80000`)；Slot 4 = `BACKUP.S1P` (`0x00E90000`)；Slot 6 = `UI_STOCK.S1P` (`0x00EB0000`，可选皮肤，默认注释关闭) |
 | `0x00F50000..0x013CFFFF` | ~4.5 MiB | 原厂 `05_postboot1.bin` | OpenVG/EGL UI、FDL 字库、触摸映射（需检查 `*[0x00F50000] == "LOAD"`） |
 | `0x013F0000..0x018AFFFF` | ~4.75 MiB | 原厂 `07_postboot3.bin` | `.text/.rodata` 止于 `0x01890304`，其后原为 `.data` LMA |
 | `0x018B0000..0x01BBFFFF` | **3.06 MiB** | **`s1_heap` 回收大内存池** | `07_postboot3` `.data` 拷贝至 `0x049E2000` 后回收的连续 RW RAM（需校验 `*[0x049E200C] == 0x80801000`） |
@@ -129,6 +131,9 @@ flowchart TD
 - **主菜单与双行浮窗统一导航模型**：
   - 主菜单顶部 Tab 栏与列表焦点分明（选中 Tab 实心电影橙；进入列表后当前 Tab 顶边橙线自然延伸至列表区）；方向波轮（控制拨盘 `b0 0x04000000 / 0x08000000`）在主菜单全态**恒等同于 `▲ / ▼` 上下按键**；
   - 双行浮窗采用完全一致的 `TAB`（第一行焦点）↔ `VAL`（第二行焦点）方向键模型，方向波轮**恒等同于 `◀ / ▶` 左右按键**，同时**前后波轮始终保持直达双轴操控**（前波轮切第一行项，后波轮直接调第二行值）。
+- **可插拔 UI 皮肤接口（Skin ABI v1, `firmware/abi/s1_ui_skin_abi.h`）**：
+  - 通过 `S1UiSkinSdk` 在 `S1SdkApi` 尾部追加 `ui_skin_host` 与 `ui_register_skin`（保持 `abi_major=2, abi_minor=5` 并经 `struct_size` 校验，100% 兼容既有 `.S1P` 插件）；
+  - Core 统一托管 OpenVG 18 项状态、FDL 字体、视口缩放、KV 持久化与文本输入，皮肤插件仅接收逻辑 `1024×682` 绘图原语与只读/受控主机回调；注册时强制校验 `owner_slot` 与槽位代码边界，`dram_sleep` 关机或渲染返回 0 时当帧无痕回退内置 Cine Rail 风格。
 
 ### 3.5 文件系统与大内存堆 (`s1_fs.c` + `s1_heap.c`)
 

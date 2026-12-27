@@ -3,10 +3,10 @@
 
 Checks:
   1. Target path exists and contains core files directly at root (detects accidental sd_card/ nesting).
-  2. SHA256SUMS.txt exists, parses cleanly, and lists the expected 8 Lutista+ files.
+  2. SHA256SUMS.txt exists, parses cleanly, and lists the expected 9 Lutista+ files.
   3. Every file listed in SHA256SUMS.txt matches its SHA-256 digest (case-insensitive).
   4. Warns if S1___V24.bin (Phase-1 updater) is left on the card root, or if extra .S1P files
-     are present that are not referenced by S1_PLUG.LST.
+     are present that are not referenced by S1_PLUG.LST (active or commented optional).
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ EXPECTED_FILES = (
     "TOOLS.S1P",
     "REMOTE.S1P",
     "BACKUP.S1P",
+    "UI_STOCK.S1P",
     "S1_WEB.ELF",
 )
 
@@ -53,16 +54,22 @@ def parse_sums(sums_path: Path) -> dict[str, str]:
     return entries
 
 
-def parse_plug_lst(path: Path) -> set[str]:
-    names: set[str] = set()
+def parse_plug_lst(path: Path) -> tuple[set[str], set[str]]:
+    active: set[str] = set()
+    optional: set[str] = set()
     if not path.is_file():
-        return names
+        return active, optional
     for raw_line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not line:
             continue
-        names.add(line.upper())
-    return names
+        if line.startswith("#"):
+            token = line.lstrip("#").strip().split(None, 1)
+            if token and token[0].upper().endswith(".S1P"):
+                optional.add(token[0].upper())
+            continue
+        active.add(line.upper())
+    return active, optional
 
 
 def verify_dir(card_root: Path, sums_file: Path | None, strict_expected: bool) -> int:
@@ -130,12 +137,13 @@ def verify_dir(card_root: Path, sums_file: Path | None, strict_expected: bool) -
             )
             warnings += 1
 
-    plug_lst = parse_plug_lst(card_root / "S1_PLUG.LST")
+    plug_active, plug_optional = parse_plug_lst(card_root / "S1_PLUG.LST")
+    known_plugins = plug_active | plug_optional
     for p in sorted(card_root.iterdir()):
-        if p.is_file() and p.suffix.upper() == ".S1P" and p.name.upper() not in plug_lst:
+        if p.is_file() and p.suffix.upper() == ".S1P" and p.name.upper() not in known_plugins:
             print(
                 f"  [WARN]    Extra plugin {p.name} is present on card root "
-                "but not enabled in S1_PLUG.LST."
+                "but not referenced in S1_PLUG.LST."
             )
             warnings += 1
 
@@ -164,7 +172,7 @@ def main() -> int:
     ap.add_argument(
         "--no-strict-list",
         action="store_true",
-        help="Allow a custom SHA256SUMS.txt file list instead of enforcing the default 8 files",
+        help="Allow a custom SHA256SUMS.txt file list instead of enforcing the default 9 files",
     )
     args = ap.parse_args()
     return verify_dir(args.card_root, args.sums, strict_expected=not args.no_strict_list)
