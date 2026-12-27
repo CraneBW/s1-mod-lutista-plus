@@ -4,21 +4,22 @@ Once Phase 1 (`S1___V24.bin`, ABI 2.0 + Safe-Gate v2) is installed in NAND, ever
 
 ---
 
-## 2.1 Obtain the 8-File Lutista+ Card Bundle
+## 2.1 Obtain the 9-File Lutista+ Card Bundle
 
-Always take all 8 files from the **same** Lutista+ version. Do not mix in `lumix-s1-devkit` sample cores (`KEYMON.S1P`, `CHAIN.S1P`) or older plugin versions.
+Always take all 9 files from the **same** Lutista+ version. Do not mix in `lumix-s1-devkit` sample cores (`KEYMON.S1P`, `CHAIN.S1P`) or older plugin versions.
 
 ### Option A: Trusted Prebuilt Release Zip (Recommended)
 
-Extract the release archive into a temporary folder on your PC. Confirm it contains these 8 files plus `SHA256SUMS.txt`:
+Extract the release archive into a temporary folder on your PC. Confirm it contains these 9 files plus `SHA256SUMS.txt`:
 
 - `S1_DK.BIN` — Stage-2 core runtime
-- `S1_PLUG.LST` — plugin load order (`LUT.S1P`, `UNLOCK.S1P`, `TOOLS.S1P`, `REMOTE.S1P`, `BACKUP.S1P`)
+- `S1_PLUG.LST` — plugin load order (`LUT.S1P`, `UNLOCK.S1P`, `TOOLS.S1P`, `REMOTE.S1P`, `BACKUP.S1P`, plus commented `#UI_STOCK.S1P`)
 - `LUT.S1P` — real-time 3D-LUT preview & photo baking
 - `UNLOCK.S1P` — video time/format unlock & Slot 2 (`B:`) SD bus fix
 - `TOOLS.S1P` — shutter-curtain-on-off protection & MF trap focus
 - `REMOTE.S1P` — Wi-Fi companion & high-speed gallery transfer
 - `BACKUP.S1P` — 512 KiB EEPROM/calibration backup (`S1_BAK.BIN`)
+- `UI_STOCK.S1P` — optional MC892 stock-style UI skin & Live View quick bar (disabled by default via `#UI_STOCK.S1P` in `S1_PLUG.LST`)
 - `S1_WEB.ELF` — RAM-only Linux HTTP companion server loaded by `REMOTE.S1P`
 
 ### Option B: Build from Source (`s1-mod-lutista-plus`)
@@ -31,7 +32,7 @@ python3 -B tools/build_lutista.py
 
 This runs host unit tests, ARMv7 Zero-FPU / Zero-ARM-BLX / stack-frame (`<= 1024 B`) audits, and writes the bundle plus `SHA256SUMS.txt` into `out/sd_card/`.
 
-> **Watch out for leftover files in `out/sd_card/`**: the build script overwrites the 8 core files and `SHA256SUMS.txt`, but does not delete unrelated stale files left over from other builds or branches. Copy only the 8 files listed in `SHA256SUMS.txt` plus `SHA256SUMS.txt` (and optionally `LUT\`).
+> **Watch out for leftover files in `out/sd_card/`**: the build script overwrites the 9 core files and `SHA256SUMS.txt`, but does not delete unrelated stale files left over from other builds or branches. Copy only the 9 files listed in `SHA256SUMS.txt` plus `SHA256SUMS.txt` (and optionally `LUT\`).
 
 ---
 
@@ -50,6 +51,7 @@ F:\                   # Replace F: with your card's actual Windows drive letter
 ├── TOOLS.S1P
 ├── REMOTE.S1P
 ├── BACKUP.S1P
+├── UI_STOCK.S1P
 ├── S1_WEB.ELF
 ├── SHA256SUMS.txt
 └── LUT\              # Optional user LUT folder (can be empty initially)
@@ -57,7 +59,7 @@ F:\                   # Replace F: with your card's actual Windows drive letter
 
 ---
 
-## 2.3 Copy & Verify All 8 SHA-256 Checksums
+## 2.3 Copy & Verify All 9 SHA-256 Checksums
 
 Run the skill's zero-dependency verifier against the **card copy** (replace `F:\` with your actual drive letter; on WSL2 use `/mnt/f`):
 
@@ -66,11 +68,11 @@ python .\scripts\verify_sd_card.py F:\
 ```
 
 Require:
-- `RESULT: PASSED (8/8 verified, 0 warning(s))`
+- `RESULT: PASSED (9/9 verified, 0 warning(s))`
 - If it warns about `S1___V24.bin`, remove that updater image from this card.
 - If it warns about an unlisted `.S1P`, confirm whether you intended to keep it; for clean first deployment, remove extra `.S1P` files.
 
-*(Manual PowerShell fallback without the script: read `F:\SHA256SUMS.txt`, confirm 8 lines, and check `Get-FileHash -Algorithm SHA256` matches each entry.)*
+*(Manual PowerShell fallback without the script: read `F:\SHA256SUMS.txt`, confirm 9 lines, and check `Get-FileHash -Algorithm SHA256` matches each entry.)*
 
 Safely eject the card from Windows.
 

@@ -109,8 +109,9 @@ F:\
 ├── TOOLS.S1P       实用小工具（关机快门帘保护、MF 陷阱对焦）
 ├── REMOTE.S1P      Wi-Fi 无线伴侣、网页控制与高速相册传输
 ├── BACKUP.S1P      本机 EEPROM 与校准数据备份
+├── UI_STOCK.S1P    可选仿松下原厂风格 UI 皮肤与快捷条（默认在 S1_PLUG.LST 中注释关闭）
 ├── S1_WEB.ELF      REMOTE.S1P 按需加载的纯内存 Linux Web 服务
-├── SHA256SUMS.txt  供电脑核对上述八个文件
+├── SHA256SUMS.txt  供电脑核对上述九个文件
 └── LUT\            用户调色文件，可暂时留空
 ```
 
@@ -121,7 +122,7 @@ F:\
 ```powershell
 $card = 'F:\'
 $lines = Get-Content -LiteralPath (Join-Path $card 'SHA256SUMS.txt') -ErrorAction Stop
-if ($lines.Count -ne 8) { throw '清单应包含八个文件' }
+if ($lines.Count -ne 9) { throw '清单应包含九个文件' }
 foreach ($line in $lines) {
     $expected, $name = $line -split '\s+', 2
     $actual = Get-FileHash -LiteralPath (Join-Path $card $name) -Algorithm SHA256 -ErrorAction Stop
@@ -136,7 +137,7 @@ foreach ($line in $lines) {
 sha256sum -c SHA256SUMS.txt
 ```
 
-八项都通过再安全弹出。随包清单可检查复制错误，包的来源仍需单独确认。相机关机后插卡，再开机。进入 **MENU → 设置（扳手）→ 其他 → Lutista+ 设置**（加载成功后原“在线使用手册”会自动更名），确认显示 Lutista+ 菜单，默认包应按顺序显示 `LUT`、`UNLOCK`、`TOOLS`、`REMOTE` 和 `BACKUP` 页签。
+九项都通过再安全弹出。随包清单可检查复制错误，包的来源仍需单独确认。相机关机后插卡，再开机。进入 **MENU → 设置（扳手）→ 其他 → Lutista+ 设置**（加载成功后原“在线使用手册”会自动更名），确认显示 Lutista+ 菜单，默认包应按顺序显示 `LUT`、`UNLOCK`、`TOOLS`、`REMOTE` 和 `BACKUP` 页签。
 
 ## 3. 首次启动后，保存本机备份
 

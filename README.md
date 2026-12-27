@@ -44,6 +44,16 @@
   </tr>
 </table>
 
+### 4. 可选：仿松下原厂风格 UI 皮肤（`UI_STOCK.S1P`，默认关闭，来自 [@CraneBW](https://github.com/CraneBW)）
+在 `S1_PLUG.LST` 中取消注释 `#UI_STOCK.S1P` 后可切换为仿 DC-S1 原厂三级菜单与实时取景 LUT 快捷条风格（同样运行于真实 DMP OpenVG + 机内 FDL 字库，以下为 QEMU LCD 1024×682 实录）：
+
+<table>
+  <tr>
+    <td align="center"><img src="assets/qemu_stock_menu_lcd.png" alt="UI_STOCK.S1P 仿原厂三级主菜单（QEMU LCD 1024×682）" width="420"/><br/><sub>UI_STOCK.S1P · 仿原厂三级主菜单</sub></td>
+    <td align="center"><img src="assets/qemu_stock_float_lcd.png" alt="UI_STOCK.S1P 实时取景 LUT 快捷条（QEMU LCD 1024×682）" width="420"/><br/><sub>UI_STOCK.S1P · Live View 快捷条</sub></td>
+  </tr>
+</table>
+
 ---
 
 ## 核心特性
@@ -54,7 +64,7 @@
   - `s1_sched` + `deinit`：核心统一 `uiTSK` 零 FPU 定时器/延迟任务调度器（单一核心持有 `0x002BD8AC` 心跳）与 LIFO 生命周期卸载注册表（`dram_sleep` 关机卸载或插件初始化失败回滚时自动清理）。
   - `s1_kv`：A/B 乒乓掉电容灾 KV 配置存储（`S1_UD_A.BIN` / `S1_UD_B.BIN`，`"S1KV"` + `generation` + IEEE CRC32）。
   - `s1_key` + Touch：实体按键 / 控制拨盘 / 前后波轮 / 摇杆服务、77.16 Hz 长按延迟判别（短按无损回注原厂）、原生虚拟快门安全注入（`key_set_virtual` / `key_is_phys_held`）与 `0x005F1654` 原生 LCD 触摸管线。
-  - `s1_ui`：Cine Rail 菜单主面板 + Live View 双行半透明快速浮窗 + 零 FPU 取景 HUD 叠加层（`ui_register_lv_hud`，自动适配 LCD / EVF 60fps / EVF 120fps；支持零 Hook 内存覆写原厂入口名称为 `Lutista+ 设置`、多插件同快捷键自动合并浮窗、>2 项选项自动全屏列表页与 2 选 `<>` 快捷切换标识、18 项 OpenVG 状态完整保存恢复、中英双语自动跟随系统语言、显式 `\n` 双行与最低优先级 Toast、大小写切换 4×10 纯英文键盘、全屏锁定进度条，以及 **v2.5 通用远程 UI 树 JSON 反射与远程文本输入拦截**）。
+  - `s1_ui`：Cine Rail 菜单主面板 + Live View 双行半透明快速浮窗 + 零 FPU 取景 HUD 叠加层（`ui_register_lv_hud`，自动适配 LCD / EVF 60fps / EVF 120fps；支持零 Hook 内存覆写原厂入口名称为 `Lutista+ 设置`、多插件同快捷键自动合并浮窗、>2 项选项自动全屏列表页与 2 选 `<>` 快捷切换标识、18 项 OpenVG 状态完整保存恢复、中英双语自动跟随系统语言、显式 `\n` 双行与最低优先级 Toast、大小写切换 4×10 纯英文键盘、全屏锁定进度条、**可插拔 UI 皮肤接口（Skin ABI v1 / `S1UiSkinSdk` 尾扩展，异常自动回退内置面板）**，以及 **v2.5 通用远程 UI 树 JSON 反射与远程文本输入拦截**）。
   - `s1_photo` + `s1_heap` + `s1_fs` + `s1_style`：Still-DAG `0x110B` 原子超节点序列化、双通道 CDU JPEG 入口 Exact-Once 烘焙规划器（主图 + 照片网格缩略图独立无冲突通道，严格排除视频封面与回放）、3.06 MiB `07_postboot3` 回收大内存堆、双卡槽 exFAT/FAT32 + `LIST.TXT` 目录服务与照片格调安全联动（含 `L.新经典 / L.CLAS N`、`Like709`、`Like2100 HLG` 等全系格调）。
 - **卡内插件 (`*.S1P`，默认加载顺序：`LUT → UNLOCK → TOOLS → REMOTE → BACKUP`)**：
   - `LUT.S1P`（Slot 0）：AVIO 硬件 9³ `0xBEEF` 乒乓实时监看（回放入口 `0x004BC3A4` 0ms 同步关断 + 回放/视频封面全链路零叠加）、双 LUT 叠加、自定义预设组、三层照片格调联动（含 `L.新经典 (L.CLAS N)`）、**3-Core ThreadX SMP + NEON 17³/33³ 照片直出与回放网格缩略图同步烘焙**（Cached Pool 3 `flags=0x0400` + 2×2 Bayer 防断层抖动，开启开关自动弹出最低优先级「仅支持照片直出 / 视频为仅预览」提示）、基于 `s1_sched` 的 70 ms 防抖零阻塞切换、机内异步批量缓存生成与 PC 离线 `.S1L` 预烘焙。
@@ -64,6 +74,7 @@
     - **MF 陷阱对焦（Trap Focus）**：复用原厂 MF 半按快门（激活防抖态）待命、完全松开即解除、手动全按零延迟优先；仅在单拍 / 连拍 I / 连拍 II 且有效 MF 拍照取景态生效；基于 ISP 线性亮度流（`L4 432×288`）实现去面积偏置的 Top-K 单调边缘陡峭度（MTF）算法，提供 **峰值触发 / 闯入触发** 双模式、**5 档内置 + 最多 16 组可命名自定义灵敏度预设**（全屏键盘输入、KV 持久化）以及跟随原厂对焦框位置与大小的实时清晰度指示条；快速浮窗自动合并至同一长按快捷键末尾（含`关机快门帘`、`陷阱对焦`、`对焦阈值`、`焦点指示器`）。
   - `REMOTE.S1P`（Slot 3, Zero-FPU）+ `S1_WEB.ELF`（ARMv7 静态 Linux 服务）：**纯内存零改 rootfs 的机内 Wi-Fi 伴侣与高速文件传输服务**（页签 `REMOTE`，支持合并浮窗与双行连接/关闭 Toast 通知；**使用前需在相机原厂菜单开启蓝牙功能以保持 MT6630 驱动常驻，无需配对手机**）。开机 100% 只读，按需开启 **相机 2.4G AP（实测 3.4 MB/s）** 或 **连接外部 5G 热点（实测 7.7 MB/s，打满 MT6630 物理上限）**，内置自适应深浅色离线 PWA 网页（Gzip 压缩嵌入），支持全插件远程控制与网页端重命名弹窗、LUT 一键上传自动 8.3 + `LIST.TXT` + 远程扫描/建缓存、相册缩略图自动去黑边、灯箱左右滑动切图与视频在线播放、**多选流式零压缩 `.zip` 打包 / 逐个下载**，以及 **EXIF/XMP 星级实时识别与原地 1 字节无损单张/批量打星**。
   - `BACKUP.S1P`（Slot 4, Zero-FPU）：原厂只读加密/校准数据安全备份插件。
+  - `UI_STOCK.S1P`（Slot 6, Zero-FPU，可选）：仿松下 DC-S1（MC892）原厂三级菜单与实时取景 LUT 快捷条 UI 皮肤插件。默认在 `S1_PLUG.LST` 中以 `#UI_STOCK.S1P` 注释关闭（保持内置 Cine Rail 风格），取消注释后重启即可切换，支持完整按键/触屏与关机/异常自动回退（预览图见 [`docs/ui-preview/`](docs/ui-preview/)）。
 
 ---
 
@@ -77,20 +88,20 @@
 | **[`USER_GUIDE.md`](USER_GUIDE.md)**<br/>实机部署与操作指南 | **实机用户** | 日常拍摄与插件操作手册：存储卡目录与 `LIST.TXT` 规范、机内建缓存 vs PC 离线 `.S1L` 对比、照片格调自动识别标签、**按键 / 拨轮 / 触摸完整对照表**、`LUT` 遥测字段解读、**`UNLOCK` 视频不限时 / 视频规格解锁与 SD 总线修复说明**及纯原厂回滚步骤。 |
 | **[`ARCHITECTURE.md`](ARCHITECTURE.md)**<br/>系统架构与底层技术全景 | **开发者 / 逆向研究者** | 深入理解内部实现时查阅：三层解耦架构图、开机探测与 `dram_sleep` 卸载生命周期、`03_program` 尾部 RWX 内存布局与 `07_postboot3` 3.06 MiB 堆回收、MC892 DMA→CPU VA MMU 映射表、七大核心子系统（Hook/KV/按键触摸/OpenVG UI & EVF 120fps/Still-DAG/`s1_sched`）、`LUT.S1P` 与 `UNLOCK.S1P`（含 DC-S1 Linux `dfs`/`sdd.ko` 双核存储边界）。 |
 | **[`MAINTENANCE.md`](MAINTENANCE.md)**<br/>工程维护、开发规范与排障手册 | **项目维护者 / 插件作者** | 修改代码、新增 `.S1P` 插件或排查实机异常时必读：依赖工具链与构建/栈深审计命令、**编译期自动门禁与运行时安全红线**（Zero-FPU / Zero-ARM-BLX / `.su <= 1024 B` / `%4==0` Hook）、DC-S1 V2.40 全量固件 Hook 与原子补丁台账、新插件最小开发骨架、历次真机踩坑根因复盘及装卡 SHA-256 核验流程。 |
-| **[`deploy-lutista-plus`](.agents/skills/deploy-lutista-plus/SKILL.md)**<br/>AI Agent 实机部署 Skill | **AI Coding Agent / 自助装机用户** | 拉取仓库后可直接让支持 `SKILL.md` 的 Agent 按步骤引导部署：覆盖 Phase 1 NAND 底座确认/刷写、Phase 2 存储卡 8 文件部署、原厂蓝牙前置检查、回滚排障，并内置零依赖校验脚本（`verify_sd_card.py`、`verify_backup.py`）。 |
+| **[`deploy-lutista-plus`](.agents/skills/deploy-lutista-plus/SKILL.md)**<br/>AI Agent 实机部署 Skill | **AI Coding Agent / 自助装机用户** | 拉取仓库后可直接让支持 `SKILL.md` 的 Agent 按步骤引导部署：覆盖 Phase 1 NAND 底座确认/刷写、Phase 2 存储卡 9 文件部署、原厂蓝牙前置检查、回滚排障，并内置零依赖校验脚本（`verify_sd_card.py`、`verify_backup.py`）。 |
 
 ### 使用内置 AI Agent 部署 Skill
 
 仓库内置了面向 Windows（PowerShell + WSL2）的实机部署 Skill：[`.agents/skills/deploy-lutista-plus/SKILL.md`](.agents/skills/deploy-lutista-plus/SKILL.md)。拉取仓库后，支持 `.agents/skills/` 自动发现的 Agent 可直接加载该 Skill，按交互式检查清单引导完成：
 
 - **Phase 1（NAND 底座）**：核对机身型号与 V2.40 版本、检查是否已刷入 Stage-1 ABI 2.0 底座、服务模式临时解锁与安全红线提醒（参考 [phase1-nand-base.md](.agents/skills/deploy-lutista-plus/references/phase1-nand-base.md)）；
-- **Phase 2（存储卡端）**：8 文件卡根目录部署、`S1_BAK.BIN` 备份校验、`LUT\LIST.TXT` 配置、`REMOTE` 原厂蓝牙开启提示及日常换卡升级（参考 [phase2-sd-card.md](.agents/skills/deploy-lutista-plus/references/phase2-sd-card.md)）；
+- **Phase 2（存储卡端）**：9 文件卡根目录部署、`S1_BAK.BIN` 备份校验、`LUT\LIST.TXT` 配置、`REMOTE` 原厂蓝牙开启提示及日常换卡升级（参考 [phase2-sd-card.md](.agents/skills/deploy-lutista-plus/references/phase2-sd-card.md)）；
 - **排障与回退**：常见故障对照、双卡优先级与拔卡冷启动回退纯原厂（参考 [troubleshooting.md](.agents/skills/deploy-lutista-plus/references/troubleshooting.md)）。
 
 也可以直接手动运行随 Skill 附带的两个零依赖 Python 校验脚本：
 
 ```powershell
-# 核对存储卡根目录 8 个核心文件与 SHA256SUMS.txt（将 F:\ 改为实际卡盘符）
+# 核对存储卡根目录 9 个核心文件与 SHA256SUMS.txt（将 F:\ 改为实际卡盘符）
 python .agents\skills\deploy-lutista-plus\scripts\verify_sd_card.py F:\
 
 # 只读校验本机导出的 512 KiB EEPROM 备份 S1_BAK.BIN（S1BK v2 + CRC32 + SHA-256）
