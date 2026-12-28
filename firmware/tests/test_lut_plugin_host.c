@@ -1763,8 +1763,50 @@ static void test_avio_playback_hw_gate_and_tick(void) {
     printf("[PASS] test_avio_playback_hw_gate_and_tick\n");
 }
 
+/* A requested value is not a display acknowledgement. Check every stop
+ * through the same 9^3 builder as the display owner, including zero EV. */
+static void test_ei_preview(void)
+{
+    static const unsigned expected[][13] = {
+        {160,202,254,320,403,508,640,806,1016,1280,1613,2032,2560},
+        {1000,1260,1587,2000,2520,3175,4000,5040,6350,8000,10079,12699,16000}
+    };
+    MonitorCube prev, table;
+    S1Monitor out;
+    for (unsigned base = 1; base <= 2; ++base) {
+        unsigned last = 0;
+        for (int third = -6; third <= 6; ++third) {
+            S1Monitor request = {.base = base, .thirds = third};
+            assert(!s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_EI, &request));
+            assert(!s1_monitor_read(S1_MONITOR_V1, &out));
+            assert(out.base == base && out.thirds == third && !out.applied);
+            assert(!!s1_monitor_grade(&out) == (third != 0));
+            unsigned index = s1_ei_index(base, third);
+            assert(index == expected[base-1][third+6] && index > last);
+            preview_build(table, NULL, &out);
+            assert(table[0] == 0xbeef && table[1] == 1);
+            if (last) assert(memcmp(table, prev, sizeof table));
+            memcpy(prev, table, sizeof table);
+            last = index;
+        }
+    }
+    char label[24];
+    s1_ei_label(label, sizeof label, 1, 3);
+    assert(!strcmp(label, "EI 1280 (+1.0 EV)"));
+    s1_ei_label(label, sizeof label, 2, -2);
+    assert(!strcmp(label, "EI 2520 (-0.7 EV)"));
+    s1_ei_offset(label, sizeof label, 1);
+    assert(!strcmp(label, "+0.3 EV"));
+    assert(s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_EI, &(S1Monitor){.base=1,.thirds=7}) < 0);
+    assert(s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_EI, &(S1Monitor){.base=3}) < 0);
+    assert(!s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_EI, NULL));
+    assert(!s1_monitor_read(S1_MONITOR_V1, &out) && !out.base && !out.applied);
+    puts("[PASS] EI 640/4000: all 26 stops, neutral HUD and distinct preview grids");
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
+    test_ei_preview();
     test_lut_math_and_dual_compose();
     test_lut_plugin_e2e_and_linkage(argv[1]);
     test_still_dag_and_mmu();

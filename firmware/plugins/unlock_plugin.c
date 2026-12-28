@@ -36,7 +36,7 @@
  */
 #include <stdint.h>
 #include <stddef.h>
-#include "s1_sdk_abi.h"
+#include "s1_imaging_abi.h"
 #include "s1_fw_syms.h"
 
 /* --- Verified DC-S1 V2.40 dfs cmd 0x4D (Sdd_IocGetCardMode + ctx[0x3F4] io_err) --- */
@@ -80,6 +80,7 @@ static const VidPatchSite k_vid_sites[VID_SITE_COUNT] = {
 
 /* --- Plugin Persistent & Runtime State --- */
 static const S1SdkApi *s_api = 0;
+#include "unlock_monitor.h"
 
 /* Persisted via S1_UI_FLAG_PERSIST (_u2.._u4; IDs preserved for KV compatibility!) */
 static int32_t  s_sd_pb_en     = 1; /* persist_id=2: Default ON: fix ~600 ms LV->PB UHS-I false remount */
@@ -786,6 +787,7 @@ int plugin_init(const S1SdkApi *api) {
     /* Register dram_sleep / rollback deinit callback */
     if (api->deinit_register)
         (void)api->deinit_register(unlock_on_deinit, 0);
+    unlock_attach_pages(api);
 
     /* Install verified %4==0 inline hook on S1_FW_SLOT_SET_BUS_MODE (0x002B3004 -> dfs cmd 0x4E) */
     if (api->hook_inline && hal_rd_u32(S1_FW_SLOT_SET_BUS_MODE) == S1_FP_SLOT_SET_BUS_W0) {
