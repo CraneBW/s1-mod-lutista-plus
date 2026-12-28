@@ -179,7 +179,7 @@ static const S1UiPluginDesc s_tools_ui_desc = {
     .main_count       = (uint16_t)(sizeof(s_tools_menu_items) / sizeof(s_tools_menu_items[0])),
     .float_items      = s_tools_float_items,
     .float_count      = (uint16_t)(sizeof(s_tools_float_items) / sizeof(s_tools_float_items[0])),
-    .default_hotkey   = S1_UI_HOTKEY_EXPOSE, /* Same default as LUT.S1P -> merges cleanly when enabled! */
+    .default_hotkey   = S1_UI_HOTKEY_EXPOSE, /* LUT defaults to Fn1. Select the same key to merge. */
     .default_float_en = 0u,                  /* Default OFF; user enables in TOOLS tab to merge into float */
 };
 

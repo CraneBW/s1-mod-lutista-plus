@@ -6,7 +6,7 @@
  *   3. Auto-injected per-plugin float controls ("快速浮窗呼出开关" & "浮窗呼出快捷键")
  *      whenever float_items != NULL, with cross-plugin hotkey conflict detection Toast!
  *   4. Live View 2-Row Translucent Float:
- *        - Triggered by long-press (~450ms) of plugin's bound Fn key (short press
+ *        - Triggered by long-press (520 ms / 40 ticks) of the bound key (short press
  *          re-injected cleanly to stock; disabled float -> zero-overhead passthrough!)
  *        - Row 1 (options): LEFT / RIGHT / FRONT_DIAL
  *        - Row 2 (concrete choices/value): UP / DOWN / REAR_DIAL / MENU-SET
@@ -106,6 +106,9 @@ static s1_ui_lv_hud_cb_fn s_lv_hud_cb = 0;
 static void              *s_lv_hud_ctx = 0;
 static S1KvHandle       s_core_kv = S1_KV_INVALID_HANDLE;
 static int32_t          s_global_float_en = 1;
+static int32_t          develop_hotkey; /* OFF=0, then the nine Float Hotkey options */
+static int             lut_tab = -1;
+static void ui_sync_long_press_bindings(void);
 static uint16_t         s_core_cursor = 0u;
 static const S1UiItem  *s_confirm_item = 0;
 static const S1UiItem  *s_picker_item = 0;
@@ -229,6 +232,7 @@ void ui_skin_shutdown(void) {
 }
 
 static void skin_mode_changed(void) {
+    s1_key_block_liveview_hold(s_ui.mode != S1_UI_MODE_CLOSED);
     const S1UiSkinOps *ops = ui_active_skin();
     if (ops && ops->mode_changed) ops->mode_changed(s_ui.mode);
 }
@@ -364,8 +368,42 @@ static int act_core_save(void *ctx) {
     return rc;
 }
 
-static void ui_sync_long_press_bindings(void);
 static void ui_notify_hotkey_merge(uint8_t changed_idx);
+
+static int float_provider(const S1UiPluginRec *r) {
+    return r->in_use && r->desc && r->desc->float_items && r->desc->float_count;
+}
+
+static int develop_conflict(int32_t hk, int global_float) {
+    for (int i = 0; i < s_ui.plugin_count; ++i) {
+        const S1UiPluginRec *r = &s_plugins[i];
+        if (float_provider(r) && r->float_hotkey == hk &&
+            (i == lut_tab || (global_float && r->float_en))) return 1;
+    }
+    return 0;
+}
+
+static void reject_develop_conflict(void) {
+    /* The grouped skin puts the two key settings at the top. */
+    uint8_t where = ui_active_skin() ? S1_UI_TOAST_FLAG_LOWER : 0;
+    s1_ui_show_toast("冲印预约与浮窗快捷键不能相同|Develop and Float hotkeys must differ",
+                     S1_UI_TOAST_WARN | where);
+}
+
+static int develop_bound(int32_t hk) {
+    return develop_key_cb && develop_hotkey == hk + 1 && !develop_conflict(hk, s_global_float_en);
+}
+
+static void develop_key_label(uint16_t idx, char *buf, uint32_t cap, void *ctx) {
+    (void)ctx;
+    if (idx <= S1_UI_HOTKEY_OPT_COUNT)
+        ui_str_copy(buf, cap, idx ? S_HOTKEY_OPTS[idx - 1u] : "关闭|Off");
+}
+
+static const S1UiItem DEVELOP_KEY_ITEM = {
+    .type = S1_UI_PICKER, .label = "冲印预约快捷键|Develop Hotkey",
+    .u.picker = { .val = &develop_hotkey, .count = S1_UI_HOTKEY_OPT_COUNT + 1u, .get_label = develop_key_label }
+};
 
 static void on_inj_float_hotkey_chg(int32_t nv) {
     (void)nv;
@@ -417,6 +455,23 @@ static void ui_commit_full_list_item(const S1UiItem *it, int32_t idx) {
     if (it->type == S1_UI_PICKER && it->u.picker.val) {
         idx = raw_index(it,idx);
         if (idx < 0 || (unsigned)idx >= raw_count(it)) return;
+        if (it == &DEVELOP_KEY_ITEM) {
+            if (!develop_key_cb) return;
+            if (idx && develop_conflict(idx - 1, s_global_float_en)) {
+                reject_develop_conflict();
+                return;
+            }
+            develop_hotkey = idx;
+            ui_sync_long_press_bindings();
+            return;
+        }
+        if (develop_key_cb && develop_hotkey == idx + 1 && s_ui.active_tab < s_ui.plugin_count) {
+            const S1UiPluginRec *r = &s_plugins[s_ui.active_tab];
+            if (it == &r->inj_float_key && (s_ui.active_tab == lut_tab || (s_global_float_en && r->float_en))) {
+                reject_develop_conflict();
+                return;
+            }
+        }
         *it->u.picker.val = idx;
         if (it->u.picker.on_change) it->u.picker.on_change(idx);
     } else if (it->type == S1_UI_ENUM && it->u.enm.val) {
@@ -689,6 +744,7 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
 static int ui_flush_all_kv(int manual) {
     save_pending = 0;
     if (s_core_kv >= 0) (void)s1_kv_set_i32(s_core_kv, "_g_flt", s_global_float_en ? 1 : 0);
+    if (s_core_kv >= 0 && develop_key_cb) (void)s1_kv_set_i32(s_core_kv, "_dev_hk", develop_hotkey);
     for (uint8_t i = 0u; i < s_ui.plugin_count; ++i)
         ui_persist_plugin_items(&s_plugins[i], 1);
     for (unsigned i = 0; i < attached_count; ++i)
@@ -797,8 +853,13 @@ static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
     int32_t hk_idx = (int32_t)(intptr_t)ctx;
     if (ev->key_id == s_set_tail) return S1_KEY_CONSUME;
     if (s_ui.mode != S1_UI_MODE_CLOSED) return S1_KEY_PASS;
-    if (!s_global_float_en) return S1_KEY_PASS;
     if (hk_idx < 0 || hk_idx >= (int32_t)S1_UI_HOTKEY_OPT_COUNT) return S1_KEY_PASS;
+    if (develop_bound(hk_idx)) {
+        if (s1_key_liveview_hold(ev->key_id) && film_window())
+            optical_develop_key();
+        return S1_KEY_CONSUME;
+    }
+    if (!s_global_float_en) return S1_KEY_PASS;
 
     bar_sync_mode();
     uint16_t cnt = ui_collect_merged_float(hk_idx, 0, 0, S1_UI_MAX_MERGED_ITEMS);
@@ -821,20 +882,32 @@ static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
 }
 
 static void ui_sync_long_press_bindings(void) {
-    /* Only register long-press hooks for hotkeys actively bound by an enabled float plugin!
-     * When disabled (or global master OFF), NO hook is registered -> 100% native passthrough! */
+    /* Share one hook per physical key. Disabled/unassigned keys pass through. */
     uint8_t need[S1_UI_HOTKEY_OPT_COUNT];
+    /* Restored settings (or a provider registered later in boot) can predate
+     * mutual exclusion. Keep the existing Float assignment and show OFF. */
+    if (develop_key_cb && develop_hotkey && develop_conflict(develop_hotkey - 1, s_global_float_en))
+        develop_hotkey = 0;
     for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) need[k] = 0u;
     if (s_global_float_en) {
         for (uint8_t i = 0u; i < s_ui.plugin_count; ++i) {
             const S1UiPluginRec *r = &s_plugins[i];
-            if (r->in_use && r->desc && r->desc->float_items && r->desc->float_count > 0u &&
+            if (float_provider(r) &&
                 r->float_en && r->float_hotkey >= 0 && r->float_hotkey < (int32_t)S1_UI_HOTKEY_OPT_COUNT) {
                 need[r->float_hotkey] = 1u;
             }
         }
     }
+    if (develop_hotkey > 0 && develop_hotkey <= (int32_t)S1_UI_HOTKEY_OPT_COUNT &&
+        develop_bound(develop_hotkey - 1)) need[develop_hotkey - 1] = 1u;
     s1_key_set_loading_owner(-1);
+    /* Release old keys first so rebinding also works at capacity. */
+    for (int32_t hk = 0; hk < (int32_t)S1_UI_HOTKEY_OPT_COUNT; ++hk) {
+        if (!need[hk] && s_lp_handles[hk] != S1_KEY_INVALID_HANDLE) {
+            (void)s1_key_unregister(s_lp_handles[hk]);
+            s_lp_handles[hk] = S1_KEY_INVALID_HANDLE;
+        }
+    }
     for (int32_t hk = 0; hk < (int32_t)S1_UI_HOTKEY_OPT_COUNT; ++hk) {
         if (need[hk] && s_lp_handles[hk] == S1_KEY_INVALID_HANDLE) {
             S1KeyHookSpec sp = {
@@ -848,9 +921,10 @@ static void ui_sync_long_press_bindings(void) {
                 .ctx = (void *)(intptr_t)hk,
             };
             s_lp_handles[hk] = s1_key_register(&sp);
-        } else if (!need[hk] && s_lp_handles[hk] != S1_KEY_INVALID_HANDLE) {
-            (void)s1_key_unregister(s_lp_handles[hk]);
-            s_lp_handles[hk] = S1_KEY_INVALID_HANDLE;
+            if (s_lp_handles[hk] == S1_KEY_INVALID_HANDLE && develop_bound(hk)) {
+                develop_hotkey = 0;
+                s1_ui_show_toast("快捷键已满，冲印预约键已关闭|No slot for Develop hotkey", S1_UI_TOAST_WARN);
+            }
         }
     }
 }
@@ -884,6 +958,8 @@ static uint16_t menu_items(uint8_t depth, const S1UiItem **out_ptrs, uint16_t ma
     if (r->desc->float_items && r->desc->float_count > 0u) {
         if (n < max_ptrs) out_ptrs[n++] = &r->inj_float_en;
         if (n < max_ptrs) out_ptrs[n++] = &r->inj_float_key;
+        if (n < max_ptrs && s_ui.active_tab == lut_tab && develop_key_cb)
+            out_ptrs[n++] = &DEVELOP_KEY_ITEM;
     }
     return n;
 }
@@ -925,6 +1001,19 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
     if (!it || (it->flags & S1_UI_FLAG_DISABLED)) return;
     if (it->type == S1_UI_TOGGLE && it->u.toggle.val) {
         int32_t nv = (*it->u.toggle.val) ? 0 : 1;
+        if (nv && develop_key_cb && develop_hotkey) {
+            if (it == S_CORE_ITEMS && develop_conflict(develop_hotkey - 1, 1)) {
+                reject_develop_conflict();
+                return;
+            }
+            if (s_global_float_en && s_ui.active_tab < s_ui.plugin_count) {
+                const S1UiPluginRec *r = &s_plugins[s_ui.active_tab];
+                if (it == &r->inj_float_en && r->float_hotkey == develop_hotkey - 1) {
+                    reject_develop_conflict();
+                    return;
+                }
+            }
+        }
         *it->u.toggle.val = nv;
         if (it->u.toggle.on_change) it->u.toggle.on_change(nv);
         /* Check if this was a core-injected float toggle */
@@ -1001,12 +1090,7 @@ static void trigger_item(const S1UiItem *it) {
             return;
         }
         if ((it->flags & S1_UI_FLAG_CONFIRM) && s_confirm_item != it) {
-            /* A later explicit confirmation owns the prompt area. Acknowledge
-             * only the previous terminal ticket; do not retire PREP/RUN or a
-             * later completion published while this key was being handled. */
-            unsigned ticket = s1_ui_shutter_ticket();
-            if ((ticket & 7u) == S1_SHOT_DONE || (ticket & 7u) == S1_SHOT_ABORT)
-                __atomic_store_n(&shot_retired, ticket, __ATOMIC_RELEASE);
+            acknowledge_shot_result();
             s_confirm_item = it;
             if (!(it->flags & S1_UI_FLAG_LOCAL))
                 s1_ui_show_toast("再按一次 MENU/SET 确认|Press MENU/SET again to confirm", S1_UI_TOAST_WARN);
@@ -1838,6 +1922,9 @@ int s1_ui_init(void) {
     shutter_ui_init();
     external_pages[0].event = 0;
     external_pages[0].page = 0;
+    develop_key_cb = 0;
+    develop_hotkey = 0;
+    lut_tab = -1;
     bar_lut = bar_film = 0;
     filter_favorites = 0;
     monitor_state = monitor_surface = 0;
@@ -1863,6 +1950,7 @@ int s1_ui_init(void) {
     s_active_float_hk = -1;
     for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) s_float_hk_cursor[k] = 0u;
     ui_reset_touch_state();
+    s1_key_block_liveview_hold(0);
     s1_key_set_ui_intercept(0u);
     s_toast.active = 0u;
     s_prog.active = 0u;
@@ -1879,6 +1967,9 @@ int s1_ui_init(void) {
     for (uint32_t i = 0u; i < S1_UI_HOTKEY_OPT_COUNT; ++i) s_lp_handles[i] = S1_KEY_INVALID_HANDLE;
 
     s_core_kv = s1_kv_open_internal(S1_KV_SYS_MOD_NAME, 1u);
+    int32_t dev = 0;
+    if (s_core_kv >= 0 && s1_kv_get_i32(s_core_kv, "_dev_hk", &dev) == S1_KV_OK &&
+        dev > 0 && dev <= (int32_t)S1_UI_HOTKEY_OPT_COUNT) develop_hotkey = dev;
     int32_t gflt = 1;
     if (s_core_kv >= 0 && s1_kv_get_i32(s_core_kv, "_g_flt", &gflt) == S1_KV_OK) {
         s_global_float_en = gflt ? 1 : 0;
@@ -2049,7 +2140,10 @@ int s1_ui_register_plugin(const S1UiPluginDesc *desc) {
     ui_str_copy(r->file_name, sizeof(r->file_name), s_loading_file[0] ? s_loading_file : desc->tab_title);
     r->kv = s1_kv_open_internal(r->file_name, 0u);
     r->desc = desc;
-    if (r->owner_slot == 0 && same_title(r->file_name,"LUT.S1P")) bar_bind(desc);
+    if (r->owner_slot == 0 && same_title(r->file_name,"LUT.S1P")) {
+        lut_tab = idx;
+        bar_bind(desc);
+    }
     r->float_en = desc->default_float_en ? 1 : 0;
     r->float_hotkey = default_hotkey_to_opt_idx(desc->default_hotkey);
     r->menu_cursor = 0u;

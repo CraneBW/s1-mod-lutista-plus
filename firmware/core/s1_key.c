@@ -61,7 +61,7 @@ typedef struct {
     uint8_t  tracking;
     uint8_t  long_fired;
     uint8_t  deferred;      /* 1 = rising edge swallowed for long-press disambiguation */
-    uint8_t  reserved;
+    uint8_t  liveview;      /* physical press qualified continuously for Develop */
     uint32_t start_tick;
 } S1KeyHoldTrack;
 
@@ -76,6 +76,20 @@ static int local_confirm;
 int s1_key_local_confirm(void) { return local_confirm; }
 static volatile uint32_t s_virt_held[3];
 static uint32_t          s_virt_prev[3];
+static int liveview_blocked;
+
+static void invalidate_liveview_holds(void) {
+    for (uint32_t i = 1u; i < S1_KEY_ID_COUNT; ++i) s_hold[i].liveview = 0u;
+}
+
+void s1_key_block_liveview_hold(int blocked) {
+    liveview_blocked = blocked;
+    if (blocked) invalidate_liveview_holds();
+}
+
+int s1_key_liveview_hold(uint16_t kid) {
+    return kid > 0u && kid < S1_KEY_ID_COUNT && s_hold[kid].liveview;
+}
 
 #ifndef S1_HOST_TEST
 typedef void (*fw_key_filter_fn)(void *key_pkt);
@@ -189,6 +203,11 @@ void s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int 
     uint32_t raw_b1 = pkt[5];
     uint32_t raw_b2 = pkt[9];
     int consume_all = 0;
+    const uint32_t shutter = 0x300u; /* MC892 physical half/full, all four lanes */
+    int liveview = is_hw_stream && screen == S1_KEY_SCOPE_LIVEVIEW &&
+                   !liveview_blocked && !s_state.ui_intercept_active &&
+                   !((phys_b0 | raw_b0 | pkt[2] | pkt[3] | s_virt_held[0] |
+                      s_virt_prev[0]) & shutter);
 
     for (uint16_t kid = 1u; kid < S1_KEY_ID_COUNT; ++kid) {
         uint32_t base = (uint32_t)S_KEY_MAP[kid].bank * 4u;
@@ -227,6 +246,7 @@ void s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int 
 
         uint16_t lp_ms = S1_KEY_DEFAULT_LONG_PRESS_MS;
         int want_lp = has_long_press_listener(kid, screen, &lp_ms);
+        if (!liveview || consume_all) s_hold[kid].liveview = 0u;
 
         /* 1. Rising edge (PRESS) */
         if (is_trig) {
@@ -241,16 +261,21 @@ void s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int 
             if (rc == S1_KEY_CONSUME_ALL) {
                 consume_all = 1;
                 s_hold[kid].deferred = 0u;
+                s_hold[kid].liveview = 0u;
             } else if (rc == S1_KEY_CONSUME) {
                 clear_key_in_pkt(pkt, kid);
                 s_hold[kid].deferred = 0u;
+                s_hold[kid].liveview = 0u;
             } else if (want_lp) {
+                s_hold[kid].liveview = liveview && is_held && !consume_all &&
+                                       !liveview_blocked && !s_state.ui_intercept_active;
                 /* Defer stock short-press until release < lp_ms! */
                 s_hold[kid].deferred = 1u;
                 pkt[base + 1u] &= ~mask; /* swallow rising trig */
                 pkt[base + 0u] &= ~mask; /* hide held from stock until resolved */
             } else {
                 s_hold[kid].deferred = 0u;
+                s_hold[kid].liveview = 0u;
             }
         }
 
@@ -315,6 +340,7 @@ void s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int 
                 if (rc == S1_KEY_CONSUME_ALL) consume_all = 1;
                 else if (rc == S1_KEY_CONSUME) clear_key_in_pkt(pkt, kid);
             }
+            s_hold[kid].liveview = 0u;
         }
     }
 
@@ -359,6 +385,7 @@ void s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int 
 
 void s1_key_set_ui_intercept(uint8_t active) {
     s_state.ui_intercept_active = active ? 1u : 0u;
+    if (active) invalidate_liveview_holds();
 }
 
 void s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen) {
@@ -408,6 +435,7 @@ int s1_key_init(void) {
         s_hold[i].tracking = 0u;
         s_hold[i].long_fired = 0u;
         s_hold[i].deferred = 0u;
+        s_hold[i].liveview = 0u;
         s_hold[i].start_tick = 0u;
     }
     s_state.poll_calls = 0u;
@@ -419,6 +447,7 @@ int s1_key_init(void) {
     s_state.last_screen = S1_KEY_SCOPE_OTHER;
     s_state.ui_intercept_active = 0u;
     s_state.last_key_id = 0u;
+    liveview_blocked = 0;
     for (uint32_t b = 0u; b < 3u; ++b) {
         s_phys_held[b] = 0u;
         s_virt_held[b] = 0u;
@@ -494,6 +523,8 @@ int s1_key_set_virtual(uint16_t key_id, int pressed) {
 
     uint32_t was_on = (s_virt_held[bank] & mask) ? 1u : 0u;
     uint32_t want   = (pressed && !s_state.ui_intercept_active) ? 1u : 0u;
+    if (want && (key_id == S1_KEY_ID_SHUTTER_HALF || key_id == S1_KEY_ID_SHUTTER_FULL))
+        invalidate_liveview_holds();
 
     if (want) s_virt_held[bank] |= mask;
     else      s_virt_held[bank] &= ~mask;

@@ -71,14 +71,20 @@ static int single_drive(void)
 #endif
 }
 
+static __attribute__((noinline)) int cancel_appointment(unsigned state)
+{
+    __atomic_store_n(&arm_rev, 0, __ATOMIC_RELEASE);
+    return __atomic_compare_exchange_n(&shutter.state, &state, SH_IDLE, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
 static void shutter_key(const S1KeyEventInfo *ev)
 {
     unsigned state = shutter_state();
     if (ev->key_id == S1_KEY_ID_BACK || ev->key_id == S1_KEY_ID_BACK_ALT) {
-        if (state == SH_READY || state == SH_TRIGGERED || state == SH_LOADING) {
-            __atomic_store_n(&arm_rev, 0, __ATOMIC_RELEASE);
-            __atomic_compare_exchange_n(&shutter.state, &state, SH_IDLE, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-        }
+        if ((state == SH_READY || state == SH_TRIGGERED || state == SH_LOADING) &&
+            cancel_appointment(state))
+            toast("预约已取消|Cancelled", S1_UI_TOAST_INFO);
         return;
     }
     if (state != SH_READY && state != SH_TRIGGERED) return;
@@ -168,17 +174,24 @@ static int shutter_request_options(FilmWork *w)
     return !restore;
 }
 
-static int shutter_start_kind(Operation kind)
+static int shutter_start(int hotkey)
 {
     if (!picker_count(0) || !shutter_available() || !single_drive() || !applied.enabled) {
         toast("未预约：请启用胶片并选择单张拍摄|Enable Film and use single drive", S1_UI_TOAST_WARN);
         return -1;
     }
+    if (hotkey && power_or_media_stop()) goto busy;
     unsigned state = shutter_state();
-    if (state == SH_READY || state == SH_TRIGGERED || state == SH_LOADING) {
-        if (state == SH_LOADING) __atomic_store_n(&sd.cancelled, 1, __ATOMIC_RELEASE);
-        return shutter_reset();
+    if (state == SH_READY || state == SH_LOADING || (!hotkey && state == SH_TRIGGERED)) {
+        /* Cancel only the state we observed, not a shot which took ownership
+         * as READY went to TRIGGERED. */
+        if (!cancel_appointment(state)) goto busy;
+        if (state == SH_LOADING && (!hotkey || op == SHUTTER))
+            __atomic_store_n(&sd.cancelled, 1, __ATOMIC_RELEASE);
+        return hotkey;
     }
+    /* Do not join a retiring warm worker once the shutter owns this shot. */
+    if (state == SH_TRIGGERED || state == SH_PROCESSING) goto busy;
     unsigned rev = __atomic_load_n(&shot_rev, __ATOMIC_ACQUIRE);
     if (rev && __atomic_load_n(&cache_request_rev, __ATOMIC_ACQUIRE) == rev &&
         !__atomic_load_n(&sd.cancelled, __ATOMIC_ACQUIRE) &&
@@ -188,24 +201,20 @@ static int shutter_start_kind(Operation kind)
         if (rev != __atomic_load_n(&shot_rev, __ATOMIC_ACQUIRE)) (void)shutter_reset();
         return 0; /* explicitly join; do not follow the worker's possibly retired pointer */
     }
-    if (state == SH_PROCESSING || sd.active || deferred_change || !start_work(kind)) {
-        toast("未预约：任务或存储忙|Not armed: busy", S1_UI_TOAST_WARN);
-        return -1;
-    }
+    if (sd.active || deferred_change || !start_work(SHUTTER)) goto busy;
     if (!shutter_request_options(work)) {
         f2_finish(F2_STOP);
         f2_leave();
-        toast("未预约：相机忙|Not armed: camera busy", S1_UI_TOAST_WARN);
-        return -1;
+        goto busy;
     }
     __atomic_store_n(&shutter.state, SH_LOADING, __ATOMIC_RELEASE);
     return f2_post();
+busy:
+    toast("未预约：相机忙|Not armed: busy", S1_UI_TOAST_WARN);
+    return -1;
 }
 
-static int shutter_start(void)
-{
-    return shutter_start_kind(SHUTTER);
-}
+static int shutter_hotkey(void) { return shutter_start(1); }
 
 static int grid_matches(const FilmWork *w)
 {
@@ -404,21 +413,20 @@ static void shutter_finished(FilmWork *w, int result)
         __atomic_store_n(&cache_request_rev, 0, __ATOMIC_RELEASE);
         if (w->shot_rev != __atomic_load_n(&shot_rev, __ATOMIC_ACQUIRE)) return;
         auto_state = !result ? shutter.grid_source : result == F2_STOP ? SC_STOP : SC_ERROR;
-        if (result && __atomic_load_n(&arm_rev, __ATOMIC_ACQUIRE) == w->shot_rev) {
-            unsigned state = SH_LOADING;
-            __atomic_compare_exchange_n(&shutter.state, &state, result == F2_STOP ? SH_IDLE : SH_FAILED,
-                                        0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-        }
         if (op == SH_AUTO && result == F2_STOP && !sd.cancelled && auto_retries < 4 && !power_or_media_stop()) {
             auto_done = 0; /* transient open UI or photo contention */
             auto_after = now_ms() + 250;
             ++auto_retries;
         }
-        return;
+        /* Background-only work stays silent. A joined explicit appointment
+         * reports through the same completion path as a manual job. */
+        if (result ? __atomic_load_n(&arm_rev, __ATOMIC_ACQUIRE) != w->shot_rev :
+                     shutter_state() != SH_READY) return;
     }
     unsigned state = SH_LOADING;
-    if (result) __atomic_compare_exchange_n(&shutter.state, &state, result == F2_STOP ? SH_IDLE : SH_FAILED, 0,
-                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    if (result && !__atomic_compare_exchange_n(&shutter.state, &state, result == F2_STOP ? SH_IDLE : SH_FAILED,
+                                                0, __ATOMIC_RELEASE, __ATOMIC_RELAXED) &&
+        state == SH_IDLE) return; /* BACK or hotkey already cancelled */
     toast(shutter_status(), result ? S1_UI_TOAST_WARN : S1_UI_TOAST_OK);
 }
 
@@ -604,7 +612,7 @@ static __attribute__((noinline)) int shutter_photo(S1PhotoPass *p, const FoFrame
                      (p->y_cached ? SH_LAYOUT_Y_CACHED : 0) | (p->c_cached ? SH_LAYOUT_UV_CACHED : 0) |
                      (p->y_va >= 0x82000000u ? SH_LAYOUT_Y_BANK1 : 0) |
                      (p->c_va >= 0x82000000u ? SH_LAYOUT_UV_BANK1 : 0);
-    if (sd.port->bytes >= sizeof *sd.port && sd.port->shot_display) {
+    if (S1_OPTICAL_COVERS(sd.port, shot_display) && sd.port->shot_display) {
         watch->d.layout |= SH_DISPLAY_OBSERVED;
         (void)shot_display(&watch->commit_start);
     }

@@ -53,7 +53,7 @@ static unsigned shot_swap_count(void)
 
 static unsigned shot_display(unsigned *commits)
 {
-    return sd.port->bytes >= sizeof *sd.port && sd.port->shot_display ?
+    return S1_OPTICAL_COVERS(sd.port, shot_display) && sd.port->shot_display ?
            sd.port->shot_display(commits) : 0;
 }
 

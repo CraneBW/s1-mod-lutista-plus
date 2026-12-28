@@ -7,7 +7,7 @@
  * Long-Press Defer-and-Reinject Guarantee:
  *   When a key is bound to EV_LONG_PRESS in LIVEVIEW scope, s1_key swallows
  *   the rising edge (`trig`) so stock does NOT misfire the short-press Fn action
- *   at t=0ms. If held >= long_press_ms (~450ms), EV_LONG_PRESS fires. If released
+ *   at t=0ms. If held >= long_press_ms (default 520 ms / 40 ticks), EV_LONG_PRESS fires. If released
  *   before threshold, s1_key synthetically re-injects `trig` into pkt[] for 1 tick
  *   so the user's stock short-press Fn function executes transparently!
  */
@@ -104,7 +104,7 @@ typedef struct S1KeyHookSpec {
     uint16_t     key_id;        /* S1KeyId (or S1_KEY_ID_ANY) */
     uint8_t      events;        /* bitmask of S1_KEY_EV_* */
     uint8_t      scope;         /* bitmask of S1_KEY_SCOPE_* */
-    uint16_t     long_press_ms; /* 0 -> S1_KEY_DEFAULT_LONG_PRESS_MS (450ms) */
+    uint16_t     long_press_ms; /* 0 -> S1_KEY_DEFAULT_LONG_PRESS_MS (520 ms / 40 ticks) */
     uint8_t      priority;      /* Higher runs first (Core UI uses 250, plugins default 100) */
     uint8_t      reserved;
     s1_key_cb_fn cb;
@@ -131,6 +131,10 @@ uint32_t                 s1_key_remove_owner(int32_t owner_slot);
 void                     s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen);
 void                     s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int is_hw_stream);
 void                     s1_key_set_ui_intercept(uint8_t active);
+/* Core-only qualification for a stricter live-view long-press consumer.
+ * Blocking the UI window invalidates any hold already in progress. */
+void                     s1_key_block_liveview_hold(int blocked);
+int                      s1_key_liveview_hold(uint16_t key_id);
 const S1KeyRuntimeState *s1_key_get_state(void);
 
 /* Public plugin-facing Key API */

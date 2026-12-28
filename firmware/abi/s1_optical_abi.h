@@ -2,6 +2,7 @@
  * The only object shared with the renderer is a 56-byte value snapshot. */
 #ifndef S1_OPTICAL_ABI_H
 #define S1_OPTICAL_ABI_H
+#include <stddef.h>
 #include "s1_ui_skin_abi.h"
 
 struct FoFrame;
@@ -17,6 +18,8 @@ enum { S1_SHOT_LUT = 1, S1_SHOT_HALO, S1_SHOT_GRAIN }; /* film_refresh stage in 
  * FILM_TICK runs outside the scheduler lock. */
 typedef void (*S1F2Event)(unsigned source, unsigned drive, unsigned built, unsigned hits, unsigned failed);
 typedef int (*S1F2Render)(const S1UiSkinDraw *, const struct FoOverlay *);
+/* Return 0 for preparing, 1 for cancelled, negative after reporting a refusal. */
+typedef int (*S1F2Develop)(void);
 
 typedef struct {
     uint16_t version, bytes;
@@ -49,6 +52,12 @@ typedef struct {
      * strip swap for this ticket. The LCD never shows the numeric value.
      * Commits count UI submissions, not swaps. */
     unsigned (*shot_display)(unsigned *commits);
+    /* Opt in the already-bound Film page during plugin init. The callback
+     * runs only from a physical live-view hold, never from the shutter or
+     * offline preview action. Unbind clears the opt-in. */
+    int (*bind_develop_key)(const S1UiPage *, S1F2Develop);
 } S1OpticalV1;
+#define S1_OPTICAL_COVERS(port, member) \
+    ((port)->bytes >= offsetof(S1OpticalV1, member) + sizeof((port)->member))
 extern const S1OpticalV1 s1_optical_v1;
 #endif

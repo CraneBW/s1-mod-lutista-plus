@@ -795,7 +795,7 @@ static int darkroom_available(void)
 static int develop(void *ctx)
 {
     (void)ctx;
-    if (!darkroom_available()) return shutter_start();
+    if (!darkroom_available()) return shutter_start(0);
     if (deferred_change || !lab.enabled || !picker_count(0) || !start_work(DEVELOP)) return -1;
     return f2_post();
 }
@@ -1087,6 +1087,9 @@ __attribute__((section(".text.plugin_init"))) int plugin_init(const S1SdkApi *a)
     handle = pending;
     s1_imaging(a)->photo_bind_group(handle, film_off, 0);
     f2_init(&page, page_event);
+    if (sd.keys >= 0 && S1_OPTICAL_COVERS(sd.port, bind_develop_key) &&
+        sd.port->bind_develop_key && shutter_available())
+        sd.port->bind_develop_key(&page, shutter_hotkey);
     int32_t saved;
     shot_diag.kv = a->kv_open_self ? a->kv_open_self() : S1_KV_INVALID_HANDLE;
     catalog.restore_kv = shot_diag.kv >= 0 && a->kv_get_i32 && !a->kv_get_i32(shot_diag.kv, "_u1", &saved);

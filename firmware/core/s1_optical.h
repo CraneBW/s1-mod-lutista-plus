@@ -7,6 +7,7 @@ static struct {
     const S1UiPage *page;
     S1F2Event event;
 } external_pages[1];
+static S1F2Develop develop_key_cb;
 static S1F2Render optical_render;
 static FoOverlay optical_view;
 static unsigned optical_visible, optical_lock;
@@ -241,6 +242,8 @@ static int optical_bind(const S1UiPage *page, S1F2Event event)
         if (external_pages[0].page == page) {
             __atomic_store_n(&external_pages[0].event, 0, __ATOMIC_RELEASE);
             external_pages[0].page = 0;
+            __atomic_store_n(&develop_key_cb, 0, __ATOMIC_RELEASE);
+            ui_sync_long_press_bindings();
         }
         return 0;
     }
@@ -252,6 +255,36 @@ static int optical_bind(const S1UiPage *page, S1F2Event event)
             return 0;
         }
     return -1;
+}
+
+static int bind_develop_key(const S1UiPage *page, S1F2Develop cb)
+{
+    if (!page || !cb || s_loading_slot != 7 || lut_tab < 0 || page != external_pages[0].page ||
+        !external_pages[0].event) return -1;
+    __atomic_store_n(&develop_key_cb, cb, __ATOMIC_RELEASE);
+    ui_sync_long_press_bindings();
+    return 0;
+}
+
+/* Free the prompt for a new explicit action. Retire only the observed
+ * terminal ticket, never PREP/RUN or a later shot's completion. */
+static void acknowledge_shot_result(void)
+{
+    unsigned ticket = s1_ui_shutter_ticket();
+    if ((ticket & 7u) == S1_SHOT_DONE || (ticket & 7u) == S1_SHOT_ABORT)
+        __atomic_store_n(&shot_retired, ticket, __ATOMIC_RELEASE);
+}
+
+static void optical_develop_key(void)
+{
+    S1F2Develop cb = __atomic_load_n(&develop_key_cb, __ATOMIC_ACQUIRE);
+    if (!cb) return;
+    acknowledge_shot_result();
+    int rc = cb();
+    if (rc >= 0)
+        s1_ui_show_toast(rc ? "预约已取消|Cancelled" :
+                         "正在准备 · 冲印较慢 · BACK 取消|Preparing · slow process · BACK to cancel",
+                         S1_UI_TOAST_INFO);
 }
 
 static void optical_enter(const S1UiPage *page)
@@ -378,4 +411,5 @@ const S1OpticalV1 s1_optical_v1 = {.version = S1_F2_V1,
                                    .overlay = optical_overlay,
                                    .presented = optical_presented, .shutter_ui = shutter_ui,
                                    .film_window = film_window, .shot_swaps = shot_swaps,
-                                   .film_refresh = film_refresh, .shot_display = shot_display};
+                                   .film_refresh = film_refresh, .shot_display = shot_display,
+                                   .bind_develop_key = bind_develop_key};
