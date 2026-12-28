@@ -105,6 +105,23 @@ static inline void s1_monitor_text(char *out, unsigned cap, const char *s)
     *out = 0;
 }
 
+/* Display the same rounded third stop in the slider and live HUD. */
+static inline void s1_ei_offset(char *out, unsigned cap, int thirds)
+{
+    if (thirds < -6 || thirds > 6) {
+        s1_monitor_text(out, cap, "--");
+        return;
+    }
+    unsigned t = thirds < 0 ? -thirds : thirds;
+    char value[sizeof("+0.0 EV")];
+    value[0] = thirds < 0 ? '-' : '+';
+    value[1] = '0' + t / 3;
+    value[2] = '.';
+    value[3] = "037"[t % 3];
+    s1_monitor_text(value + 4, sizeof value - 4, " EV");
+    s1_monitor_text(out, cap, value);
+}
+
 static inline void s1_ei_label(char *out, unsigned cap, unsigned base, int thirds)
 {
     unsigned ei = s1_ei_index(base, thirds);
@@ -119,12 +136,10 @@ static inline void s1_ei_label(char *out, unsigned cap, unsigned base, int third
     for (; scale; scale /= 10) buf[n++] = '0' + ei / scale % 10;
     buf[n++] = ' ';
     buf[n++] = '(';
-    buf[n++] = thirds < 0 ? '-' : '+';
-    unsigned t = thirds < 0 ? -thirds : thirds;
-    buf[n++] = '0' + t / 3;
-    buf[n++] = '.';
-    buf[n++] = "037"[t % 3];
-    s1_monitor_text(buf+n, sizeof(buf)-n, " EV)");
+    s1_ei_offset(buf+n, sizeof(buf)-n, thirds);
+    n += sizeof("+0.0 EV") - 1;
+    buf[n++] = ')';
+    buf[n] = 0;
     s1_monitor_text(out, cap, buf);
 }
 

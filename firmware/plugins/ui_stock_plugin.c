@@ -1,7 +1,8 @@
 /* UI_STOCK.S1P: MC892 V2.40 three-tier menu and Live View quick bar.
  * Only skin-local navigation, touch capture and palette reside in this slot. */
 #include <stddef.h>
-#include "s1_ui_skin_abi.h"
+#include "s1_imaging_abi.h"
+#include "../../features/film_optical/film_develop_ui.h"
 #include "s1_ui_layout.h"
 
 #define STOCK_SLOT 6
@@ -17,6 +18,11 @@ static const S1UiItem *s_slider;
 static int has_menu_path(void) {
     return host->struct_size >= offsetof(S1UiSkinHost, menu_path) + sizeof(host->menu_path) &&
            host->menu_path;
+}
+
+static int has_quick_api(void) {
+    return host->struct_size >= offsetof(S1UiSkinHost, rank) + sizeof(host->rank) &&
+           host->quick && host->rank;
 }
 
 static void reset_touch(void) {
@@ -81,6 +87,13 @@ static uint8_t source_group(uint8_t mod, unsigned i, unsigned count) {
     return GENERAL;
 }
 
+/* Attachments follow the fixed descriptor. Only the generated hotkey
+ * controls belong in Quick. Film, EI and guides share the Basic group. */
+static uint8_t menu_group(uint8_t mod, unsigned i, unsigned count, const S1UiItem *it) {
+    if (i < count) return source_group(mod, i, count);
+    return mod == UI_LUT && it->type == S1_UI_SUBPAGE ? BASIC : QUICK;
+}
+
 /* The public cursor still indexes the complete visible list. Track the
  * source pointer as well so a callback can hide preceding items. */
 static const S1UiItem **anchor(void) {
@@ -116,7 +129,7 @@ static void ui_project(UiMenu *m) {
         if (it == selected) found = 1;
         if (!host->state->nav_depth) {
             while (src < n && &d->main_items[src] != it) ++src;
-            if ((src < n ? source_group(mod, src, n) : QUICK) != m->groups[m->group]) continue;
+            if (menu_group(mod, src, n, it) != m->groups[m->group]) continue;
         }
         if (it == selected || (!selected && flat == cur)) m->row = m->count;
         m->flat[m->count] = flat;
@@ -174,11 +187,6 @@ static void menu_back(void) {
     sync_menu();
 }
 
-/* Session-only marks: one catalog shared by both slots and a separate preset list. */
-enum { Q_PRESET = 2, Q_LUT1 = 3, Q_STR1 = 4, Q_LUT2 = 5, Q_STR2 = 6, Q_TOTAL = 9 };
-static uint8_t s_stars[18];
-static uint16_t s_catalog_count;
-
 static const S1UiPluginDesc *quick_lut(void) {
     for (unsigned i = 0; i < host->state->plugin_count; ++i) {
         const S1UiPluginDesc *d = host->module(i, 1);
@@ -187,58 +195,22 @@ static const S1UiPluginDesc *quick_lut(void) {
     return 0;
 }
 
-static int star_index(const S1UiItem *name) {
-    int idx = ui_index(name);
-    const S1UiPluginDesc *d = quick_lut();
-    if (!d || idx <= 0) return -1;
-    if (name == &d->float_items[Q_PRESET]) return idx <= 16 ? 128 + idx - 1 : -1;
-    return idx <= 128 ? idx - 1 : -1;
+static int quick_index(const S1UiItem *it) {
+    return it->type == S1_UI_PICKER ? host->rank(it) : ui_index(it);
 }
 
-static const S1UiItem *visible_type(const S1UiItem *it, int type) {
-    return it->type == type && !(it->flags & S1_UI_FLAG_HIDDEN) ? it : 0;
-}
-
-static void ui_quick_info(UiQuick *q, const S1UiItem *focused) {
-    const S1UiPluginDesc *d = quick_lut();
-    q->lut = d != 0;
-    q->name = q->strength = q->mode = q->dither = 0;
-    q->favorite = 0;
-    if (!d || d->float_count != Q_TOTAL || ui_module(host->state->active_float_idx) != UI_LUT) return;
-    const S1UiItem *f = d->float_items;
-    int second = focused == &f[Q_LUT2] || focused == &f[Q_STR2];
-    q->mode = visible_type(f + 1, S1_UI_ENUM);
-    q->name = visible_type(f + Q_PRESET, S1_UI_PICKER);
-    if (!q->name) q->name = visible_type(f + (second ? Q_LUT2 : Q_LUT1), S1_UI_PICKER);
-    q->strength = visible_type(f + (second ? Q_STR2 : Q_STR1), S1_UI_INT);
-    if (d->main_count == 17) q->dither = visible_type(d->main_items + 12, S1_UI_TOGGLE);
-    int bit = q->name ? star_index(q->name) : -1;
-    if (bit >= 0) q->favorite = (s_stars[bit / 8] >> (bit % 8)) & 1;
-}
-
-static int catalog_item(const S1UiItem *it) {
-    const S1UiPluginDesc *d = quick_lut();
-    return d && d->float_count == Q_TOTAL && (it == d->float_items + Q_LUT1 || it == d->float_items + Q_LUT2);
-}
-
-/* The catalog count callback may rescan an empty directory. Sample on focus,
- * never on a render or rapid adjustment tick. Rescan is a menu-only action. */
 static void float_focus(unsigned cur) {
     const S1UiItem *items[UI_CAP];
     unsigned n = host->items(items, UI_CAP);
     if (!n) return;
     if (cur >= n) cur = n - 1;
     host->set_cursor(cur);
-    if (catalog_item(items[cur]) && !s_catalog_count) {
-        s_catalog_count = host->count(items[cur]);
-    }
 }
 
 static uint16_t ui_choices(const S1UiItem *it) {
     if (!it) return 0;
     if (it == host->picker(0)) return s_picker_count;
     if (it->type == S1_UI_TOGGLE) return 2;
-    if (host->state->mode == S1_UI_MODE_FLOAT && catalog_item(it)) return s_catalog_count;
     return host->count(it);
 }
 
@@ -254,12 +226,7 @@ static void float_relocate(const S1UiItem *old) {
 }
 
 static void change_value(const S1UiItem *it, int dir, int coarse) {
-    if (host->state->mode == S1_UI_MODE_FLOAT && catalog_item(it)) {
-        if (s_catalog_count > 1 && it->u.picker.val)
-            host->commit(it, (*it->u.picker.val + dir + s_catalog_count) % s_catalog_count);
-    } else {
-        host->adjust(it, dir, coarse);
-    }
+    host->adjust(it, dir, coarse);
 }
 
 static int wrap_step(int cur, int n, int dir) { return n ? (cur + n + dir) % n : 0; }
@@ -382,6 +349,7 @@ static int stock_key(uint16_t k) {
     int center = k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER;
     if (stock_active) reset_touch();
     if (host->state->mode == S1_UI_MODE_FLOAT) {
+        if (!has_quick_api()) return S1_SKIN_DELEGATE;
         /* Values are live. SET only commits and closes a merged LUT bar. */
         if (center && quick_lut()) return S1_SKIN_CLOSE_SET;
         quick_key(k);
@@ -440,7 +408,7 @@ static void stock_mode(uint8_t mode) {
             const S1UiPluginDesc *d = host->module(tab, 0);
             unsigned i = 0;
             while (i < d->main_count && root != &d->main_items[i]) ++i;
-            s_group[tab] = i < d->main_count ? source_group(ui_module(tab), i, d->main_count) : QUICK;
+            s_group[tab] = menu_group(ui_module(tab), i, d->main_count, root);
         }
         s_focus = tab_focus ? UI_MODULE : (depth || s_focus == UI_MODULE ? UI_ITEM : s_focus);
         s_picker_count = host->count(host->picker(0));
@@ -449,8 +417,6 @@ static void stock_mode(uint8_t mode) {
     if (mode == S1_UI_MODE_CLOSED) {
         if (!has_menu_path()) s_focus = UI_MODULE;
         s_help = 0;
-        s_catalog_count = 0;
-        for (unsigned i = 0; i < sizeof(s_stars); ++i) s_stars[i] = 0;
     }
 }
 
@@ -479,10 +445,22 @@ static int move_index(int cur, int count, int dir) {
     return cur + dir >= 0 && cur + dir < count ? cur + dir : cur;
 }
 
+/* External lists of nine or ten entries fit on one screen with a
+ * slightly shorter row. Input and output share the exact boundaries. */
+static int option_rows(const S1UiItem *picker, int count) {
+    return picker && (picker->flags & S1_UI_FLAG_PICKER_STATUS) &&
+           count > UI_ROWS && count <= 10 ? count : UI_ROWS;
+}
+
+static int option_top(int i, int rows) {
+    return rows == UI_ROWS ? ui_rows[i] : ui_rows[0] + (UI_BOTTOM - ui_rows[0]) * i / rows;
+}
+
 static int menu_hit_row(int area, int y) {
     if (area == PARAMS) {
-        for (int i = 0; i < UI_ROWS; ++i)
-            if (y >= ui_rows[i] && y < ui_rows[i + 1]) return i;
+        int rows = option_rows(host->picker(0), s_picker_count);
+        for (int i = 0; i < rows; ++i)
+            if (y >= option_top(i, rows) && y < option_top(i+1, rows)) return i;
     } else if (area == MODULES || area == GROUPS) {
         const UiBand *bands = area == MODULES ? ui_tabs : ui_groups;
         int count = area == MODULES ? UI_TABS : UI_GROUPS;
@@ -521,7 +499,8 @@ static void touch_menu(int area, int x, int y, int dir, int down) {
         if (i < m.group_count) select_group(m.groups[i]);
     } else if (area == PARAMS && host->picker(0) && !down) {
         int n = host->count(host->picker(0));
-        int i = dir ? move_index(picker_position(), n, dir) : ui_first(picker_position(), n, UI_ROWS) + row;
+        int rows = option_rows(host->picker(0), n);
+        int i = dir ? move_index(picker_position(), n, dir) : ui_first(picker_position(), n, rows) + row;
         if (i >= n) return;
         host->set_picker(host->picker(0), i);
         if (!dir) picker_key(S1_KEY_ID_CENTER);
@@ -564,13 +543,11 @@ static void touch_quick(int area, int x, int y, int dir, int down) {
     } else if (area == CLOSE && !dir) {
         host->close();
     } else if (area == STAR && !dir) {
-        UiQuick q;
-        ui_quick_info(&q, it);
-        int bit = q.name ? star_index(q.name) : -1;
-        if (bit >= 0) s_stars[bit / 8] ^= 1u << (bit % 8);
+        S1UiQuick q;
+        host->quick(&q,it,S1_QUICK_STAR);
     } else if (area == LIST && !(it->flags & S1_UI_FLAG_DISABLED)) {
         host->set_row2(1);
-        int count = ui_choices(it), val = ui_index(it);
+        int count = ui_choices(it), val = quick_index(it);
         if (dir) {
             if (count == 0 || move_index(val, count, dir) != val) change_value(it, dir, 0);
         } else if (count) {
@@ -592,6 +569,7 @@ static void touch_quick(int area, int x, int y, int dir, int down) {
 static int stock_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t state2) {
     (void)state2;
     int menu = host->state->mode == S1_UI_MODE_MENU;
+    if (!menu && !has_quick_api()) return S1_SKIN_DELEGATE;
     /* Draw scales from LCD space; invert the normalized touch directly. */
     int x = (raw_x > 639 ? 639 : raw_x) * UI_W / 640;
     int y = (raw_y > 479 ? 479 : raw_y) * UI_H / 480;
@@ -889,6 +867,21 @@ static char *title_add(char *p, const char *end, const char *src) {
 __attribute__((noinline))
 static void menu_header(const UiMenu *m, int tab, const S1UiItem *picker, int pos, int count) {
     uint32_t color = m->focus == UI_GROUP ? MENU_FOCUS : MENU_TEXT;
+    if (!picker && m->row < m->count) {
+        const S1UiItem *it = m->items[m->row];
+        if (it->type == S1_UI_ACTION && (it->flags & S1_UI_FLAG_LOCAL) &&
+            it->u.action.ctx && host->confirming(it)) {
+            menu_text(UI_PARAMS, 30, UI_END - UI_PARAMS, 27, GOLD, it->u.action.ctx, 1);
+            return;
+        }
+    }
+    if (!picker && m->parent) for (unsigned i = 0; i <= m->row && i < m->count; ++i) {
+        const S1UiItem *it = m->items[i];
+        if (it->type == S1_UI_ACTION && (it->flags & S1_UI_FLAG_LOCAL) && it->u.action.ctx) {
+            menu_text(UI_PARAMS, 30, UI_END - UI_PARAMS, 27, GOLD, it->u.action.ctx, 1);
+            return;
+        }
+    }
     if (s_help) {
         menu_text(UI_PARAMS, 30, UI_END - UI_PARAMS, 24, color,
                   picker ? "上下选择   SET 确认   BACK 取消|Up/Down: Select   SET: Confirm   BACK: Cancel"
@@ -899,13 +892,13 @@ static void menu_header(const UiMenu *m, int tab, const S1UiItem *picker, int po
     char title[128];
     const char *end = title + sizeof(title) - 16; /* reserve space for the counter */
     char *p = title_add(title, end, host->tab_title(tab));
-    if (m->group_count) {
+    if (m->group_count && !(picker && m->parent)) {
         p = title_add(p, end, " > ");
         p = title_add(p, end, ui_group_title(m->groups[m->group]));
     }
     if (picker || m->parent) {
         p = title_add(p, end, " > ");
-        p = title_add(p, end, picker ? picker->label : host->page_title());
+        p = title_add(p, end, m->parent ? host->page_title() : picker->label);
     }
     p = title_add(p, end, "   ");
     if (!picker && m->parent && m->parent->u.subpage.fmt_summary) {
@@ -916,7 +909,19 @@ static void menu_header(const UiMenu *m, int tab, const S1UiItem *picker, int po
     } else {
         p = digits(p, pos);
         *p++ = '/';
-        digits(p, count);
+        p = digits(p, count);
+        if (picker) for (unsigned i=0;i<m->count;++i) {
+            const S1UiItem *row = m->items[i];
+            if (row->type == S1_UI_INFO && (row->flags & S1_UI_FLAG_PICKER_STATUS) &&
+                row->u.info.fmt_value && p+3 < end) {
+                p = title_add(p,end,"   ");
+                char value[96];
+                value[0] = 0;
+                row->u.info.fmt_value(value, sizeof value);
+                title_add(p,end,value);
+                break;
+            }
+        }
     }
     menu_text(UI_PARAMS, 35, UI_END - UI_PARAMS, 38, color, title, 1);
 }
@@ -984,12 +989,13 @@ static void rails(const UiMenu *m, const S1UiRuntimeState *st) {
 }
 
 /* The preview cursor changes only the ink; item focus inverts the entire row. */
-static uint32_t row_ink(int row, int current, int focused, int disabled) {
+static uint32_t row_ink(int row, int rows, int current, int focused, int disabled) {
     int solid = current && focused;
     uint32_t bg = row % 2 ? MENU_ALT : MENU_BG;
     if (solid) bg = disabled ? 0x332304FFu : MENU_FOCUS;
     if (bg != MENU_BG)
-        paint->rect(UI_LIST, ui_rows[row], UI_END - UI_LIST, ui_rows[row + 1] - ui_rows[row], bg);
+        paint->rect(UI_LIST, option_top(row, rows), UI_END - UI_LIST,
+                    option_top(row+1, rows) - option_top(row, rows), bg);
     if (disabled) return solid ? 0x828282FFu : MENU_DIM;
     return solid ? MENU_BG : current ? MENU_FOCUS : MENU_TEXT;
 }
@@ -1008,7 +1014,8 @@ static void parameter(const S1UiItem *it, int cy, uint32_t fg) {
         menu_text(902, cy, 94, 34, fg, buf, 1);
         return;
     case S1_UI_ACTION:
-        value = host->confirming(it) ? "确认?|Confirm?" : it->u.action.btn_text;
+        value = host->confirming(it) ? (it->flags & S1_UI_FLAG_LOCAL ?
+                "再按 SET 确认|SET to confirm" : "确认?|Confirm?") : it->u.action.btn_text;
         break;
     case S1_UI_INFO:
         if (it->u.info.fmt_value) it->u.info.fmt_value(buf, sizeof(buf));
@@ -1066,7 +1073,7 @@ static void quick_name(int x, int cy, int width, uint32_t color, const char *s) 
 
 __attribute__((noinline))
 static void quick_options(const S1UiItem *it) {
-    int count = ui_choices(it), current = ui_index(it);
+    int count = ui_choices(it), current = quick_index(it);
     int first = ui_first(current, count, UI_VISIBLE);
     int x = UI_QX + 8, w = 406;
     for (int i = 0; i < UI_VISIBLE && first + i < count; ++i) {
@@ -1104,30 +1111,33 @@ static void stock_menu(const S1UiRuntimeState *st) {
     rails(&m, st);
     int n = picker ? count : m.count;
     int pos = picker ? cursor : m.row;
-    int first = ui_first(pos, n, UI_ROWS);
-    for (int i = 0; i < UI_ROWS; ++i) {
+    int rows = option_rows(picker, n);
+    int first = ui_first(pos, n, rows);
+    for (int i = 0; i < rows; ++i) {
         int idx = first + i;
-        int cy = (ui_rows[i] + ui_rows[i + 1]) / 2;
+        int cy = (option_top(i, rows) + option_top(i+1, rows)) / 2;
         const S1UiItem *it = !picker && idx < n ? m.items[idx] : 0;
-        uint32_t fg = row_ink(i, idx < n && idx == pos, m.focus == UI_ITEM,
+        uint32_t fg = row_ink(i, rows, idx < n && idx == pos, m.focus == UI_ITEM,
                               it && (it->flags & S1_UI_FLAG_DISABLED));
         if (it) parameter(it, cy, fg);
         else if (picker && idx < n) menu_option(picker, idx, cy, fg);
     }
 }
 
-static void quick_header(const UiQuick *q, const S1UiItem *it, int owner, int adjust) {
+static void quick_header(const S1UiQuick *q, const S1UiItem *it, int owner, int adjust) {
     static const int8_t star[] = {0, -16, 5, -5, 17, -5, 8, 3, 11, 15, 0, 8, -11, 15, -8, 3, -17, -5, -5, -5};
     char buf[96];
     paint->rect(UI_QX, UI_QY, UI_QW, UI_QEND - UI_QY, 0x101216A6u);
     paint->rect(UI_QX, UI_QY, UI_QW, UI_QHEAD - UI_QY, 0x080A0D91u);
     paint->rect(UI_QX, UI_QY, 5, UI_QHEAD - UI_QY, GOLD);
     if (q->name) {
-        choice(q->name, ui_index(q->name), buf, sizeof(buf));
-        paint->clip_text(45, 96, 52, 17, GOLD, host->tab_title(owner), 1);
+        if (q->filtered)
+            q->name->u.picker.get_label(ui_index(q->name),buf,sizeof buf,q->name->u.picker.ctx);
+        else choice(q->name, ui_index(q->name), buf, sizeof(buf));
+        paint->clip_text(45, 96, 52, 17, GOLD, q->film ? "Film" : host->tab_title(owner), 1);
         paint->rect(102, 84, 2, 24, CHIP);
         paint->clip_text(118, 96, 228, 23, PAPER, buf, 0);
-        paint->path(378, 96, star, 10, ui_index(q->name) ? GOLD : DISABLED, q->favorite);
+        if (!q->film) paint->path(378, 96, star, 10, ui_index(q->name) ? GOLD : DISABLED, q->favorite);
     } else
         paint->clip_text(49, 96, 290, 23, PAPER, host->tab_title(owner), 0);
     paint->rect(UI_QCLOSE, 80, 1, 32, CHIP);
@@ -1137,7 +1147,10 @@ static void quick_header(const UiQuick *q, const S1UiItem *it, int owner, int ad
         paint->rect(47, 135, 122, 30, CHIP);
         paint->clip_text(47, 150, 122, 17, PAPER, buf, 1);
     }
-    if (q->dither) {
+    if (q->filtered) {
+        paint->rect(176,135,116,30,CHIP);
+        paint->clip_text(176,150,116,17,GOLD,"★ FAV",1);
+    } else if (q->dither) {
         int on = ui_index(q->dither);
         paint->rect(176, 135, 116, 30, CHIP);
         paint->clip_text(176, 150, 116, 16, on ? PAPER : MUTED, on ? "抖动 开|Dither ON" : "抖动 关|Dither OFF", 1);
@@ -1177,10 +1190,13 @@ __attribute__((noinline)) static void render_quick_bar(const S1UiRuntimeState *s
     int cur = host->cursor(), adjust = host->row2();
     if (!n) return;
     if (cur >= n) cur = n - 1;
-    UiQuick q;
-    ui_quick_info(&q, items[cur]);
+    S1UiQuick q;
+    host->quick(&q,items[cur],S1_QUICK_READ);
+    q.lut = quick_lut() != 0; /* SET closes even on a merged TOOLS row. */
     quick_header(&q, items[cur], st->active_float_idx, adjust);
-    quick_body(items[cur]);
+    if (q.empty && (items[cur]->flags & S1_UI_FLAG_FAVORITES))
+        paint->clip_text(45,322,400,18,GOLD,"暂无收藏 · Fn4 添加|No ★ Favorites - Fn4 to add",1);
+    else quick_body(items[cur]);
 
     paint->rect(UI_QX, UI_STRIP, UI_W - 2 * UI_QX, UI_STRIP_END - UI_STRIP, 0x101216ADu);
     arrow(53, 572, 0, MUTED);
@@ -1199,10 +1215,14 @@ __attribute__((noinline)) static void render_quick_bar(const S1UiRuntimeState *s
     }
     paint->rect(UI_HINT_X, UI_HINT_Y, UI_W - UI_QX - UI_HINT_X, UI_STRIP - 4 - UI_HINT_Y, 0x1012168Cu);
     paint->clip_text(496, UI_STRIP - 23, 490, 17, PAPER,
+          q.name && !q.film ? (q.filtered ?
+            "Fn3 ★ 收藏   Fn4 标星   SET 确认并关闭|Fn3 ★ FAV    Fn4 Star    SET Apply & Close" :
+            "Fn3 全部   Fn4 标星   SET 确认并关闭|Fn3 ALL    Fn4 Star    SET Apply & Close") :
           q.lut ? "SET 确认并关闭     DISP 暂隐     BACK 返回|SET Apply & Close     DISP Hide     BACK Return"
                 : "SET 选择     DISP 暂隐     BACK 返回|SET Select     DISP Hide     BACK Return",
           1);
 }
+
 
 static int draw_ready(const S1UiSkinDraw *d) {
     return d && d->clear && d->rect && d->path && d->text && d->clip_text &&
@@ -1218,11 +1238,17 @@ static int render_stock_menu(const S1UiSkinDraw *draw) {
 }
 
 static int render_stock_bar(const S1UiSkinDraw *draw) {
-    if (!draw_ready(draw)) return 0;
+    if (!has_quick_api() || !draw_ready(draw)) return 0;
     paint = draw;
     render_quick_bar(host->state);
     paint = 0;
     return 1;
+}
+
+static int stock_optical(const S1UiSkinDraw *skin, const FoOverlay *view) {
+    if (!skin) return 0;
+    FoUiDraw draw = {skin->rect, skin->path, skin->text};
+    return fo_ui_render(&draw, view);
 }
 
 static const S1UiSkinOps stock_ops = {
@@ -1249,6 +1275,8 @@ int plugin_init(const S1SdkApi *api) {
     host = h;
     int rc = sdk->ui_register_skin(STOCK_SLOT, &stock_ops);
     if (!rc) {
+        const S1OpticalV1 *o = s1_sdk_optical(api);
+        if (o && o->renderer) (void)o->renderer(stock_optical);
         s_focus = UI_MODULE;
         for (unsigned i = 0; i <= S1_UI_MAX_PLUGINS; ++i) {
             s_group[i] = 0;

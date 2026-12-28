@@ -4,8 +4,8 @@
  *
  * Architecture:
  *   - Core exclusively owns S1_SITE_UI_HEARTBEAT (0x002BD8AC, %4==0 BL 0x00584530).
- *   - On every uiTSK tick (~77.16 Hz), stock UI_DisplayUpdate() runs FIRST (zero UI lag),
- *     followed by all due periodic timers (period_ms == 0 runs every tick) and due one-shot
+ *   - Each uiTSK tick (~77.16 Hz) coalesces a shot dirty edge before stock
+ *     UI_DisplayUpdate(), followed by all due periodic timers (period_ms == 0 runs every tick) and due one-shot
  *     deferred jobs.
  *   - Uses S1_VA_RTOS_TICK_MS (1 kHz hardware clock) with automatic +13 ms/tick monotonic
  *     fallback when the 1 ms timer is static (e.g. single-core QEMU).
@@ -119,6 +119,7 @@ static uint32_t sched_sample_now_ms(int advance_fallback) {
 
 static void sched_dispatch_tick(uint32_t now_ms) {
     if (s_sched_stopping) return;
+    s1_ui_style_tick(); /* before the existing LUT preview heartbeat */
 
     /* 1. Dispatch due periodic / every-tick timers (snapshot outside lock!) */
     for (uint32_t i = 0u; i < S1_SCHED_MAX_TIMERS; ++i) {
@@ -162,9 +163,12 @@ static void sched_dispatch_tick(uint32_t now_ms) {
 extern void s1_ui_sync_stock_labels(void);
 
 static void hook_core_ui_heartbeat(void) {
-    /* Keep stock "Online Manual" -> "Lutista+ 设置" label synced before stock UI paints */
-    s1_ui_sync_stock_labels();
-    /* Always paint stock UI / Float first (zero perceived UI lag!), then service scheduled work */
+    /* Keep stock "Online Manual" -> "Lutista" label synced before stock UI paints */
+    if (!s_sched_stopping) {
+        s1_ui_sync_stock_labels();
+        s1_ui_shutter_tick();
+    }
+    /* Only the original stock callback dispatches a repaint. */
     if (s_next_ui_hb) s_next_ui_hb();
     if (s_sched_stopping) return;
     uint32_t now = sched_sample_now_ms(1);
@@ -346,6 +350,7 @@ void s1_deinit_run_all(uint32_t reason) {
 #ifdef S1_HOST_TEST
 void s1_sched_host_tick(uint32_t now_ms) {
     s_now_ms = now_ms;
+    if (!s_sched_stopping) s1_ui_shutter_tick();
     sched_dispatch_tick(now_ms);
 }
 

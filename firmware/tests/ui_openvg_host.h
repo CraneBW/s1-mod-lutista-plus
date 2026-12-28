@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+static unsigned host_display = 1;
 static int host_w = 1600, host_h = 1200, host_mode, host_bank;
 static unsigned host_ctx = 1, host_paints, host_swaps, host_calls;
 static const char *host_string;

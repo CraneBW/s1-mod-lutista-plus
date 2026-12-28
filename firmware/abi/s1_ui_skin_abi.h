@@ -18,6 +18,12 @@ typedef struct {
     void (*format_int)(const S1UiItem *, char *, uint32_t);
 } S1UiSkinDraw;
 
+typedef struct {
+    const S1UiItem *name, *strength, *mode, *dither;
+    uint8_t lut, favorite, filtered, empty, film;
+} S1UiQuick;
+enum { S1_QUICK_READ, S1_QUICK_STAR, S1_QUICK_FILTER };
+
 /* All model pointers are borrowed, not owned by a skin. */
 typedef struct {
     uint32_t abi_version, struct_size;
@@ -55,6 +61,8 @@ typedef struct {
      * current submenu entries to a S1_UI_NAV_DEPTH array and return whether
      * the core has tab focus. Entries are borrowed like items(). */
     int (*menu_path)(const S1UiItem **entries);
+    void (*quick)(S1UiQuick *, const S1UiItem *, unsigned action);
+    int (*rank)(const S1UiItem *);
 } S1UiSkinHost;
 
 enum { S1_SKIN_DELEGATE, S1_SKIN_HANDLED, S1_SKIN_CLOSE_SET };

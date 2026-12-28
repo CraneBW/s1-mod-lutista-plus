@@ -59,6 +59,7 @@ static volatile uint32_t s_shutting_down   = 0u;
 static uint32_t hook_dram_sleep_teardown(void) {
     s1_get_core_id_fn next = s_next_dram_sleep;
     if (__sync_lock_test_and_set(&s_shutting_down, 1u) == 0u) {
+        s1_ui_shutter_stop();
         s1_deinit_run_all(S1_DEINIT_POWER_OFF);
         s1_sched_shutdown();
         s1_photo_shutdown();
@@ -424,6 +425,14 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_imaging.photo_fast            = s1_photo_fast;
     g_imaging.lut_codec             = &s1_lut_codec_v1;
     g_imaging.cache                 = 0;
+    g_imaging.ui_attach_page        = s1_ui_attach_page;
+    g_imaging.monitor_publish       = s1_monitor_publish;
+    g_imaging.monitor_read          = s1_monitor_read;
+    g_imaging.monitor_applied       = s1_monitor_applied;
+    g_imaging.monitor_report        = s1_monitor_report;
+    g_imaging.monitor_status        = s1_monitor_status;
+    g_imaging.monitor_snapshot      = s1_monitor_snapshot;
+    g_imaging.optical               = sched_ok ? &s1_optical_v1 : 0;
 
     core_log_str("LUTISTA_CORE_2_5");
 

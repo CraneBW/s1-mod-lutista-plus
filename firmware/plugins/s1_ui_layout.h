@@ -43,11 +43,6 @@ typedef struct {
     uint8_t focus, group, group_count, row, count;
 } UiMenu;
 
-typedef struct {
-    const S1UiItem *name, *strength, *mode, *dither;
-    uint8_t lut, favorite;
-} UiQuick;
-
 static inline int ui_first(int cur, int count, int rows) {
     int first = cur - rows / 2;
     if (first > count - rows) first = count - rows;

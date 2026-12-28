@@ -125,6 +125,7 @@ typedef struct S1KeyRuntimeState {
 
 /* Core lifecycle API */
 int                      s1_key_init(void);
+int                      s1_key_local_confirm(void);
 void                     s1_key_set_loading_owner(int32_t owner_slot);
 uint32_t                 s1_key_remove_owner(int32_t owner_slot);
 void                     s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen);

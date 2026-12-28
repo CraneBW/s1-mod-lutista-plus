@@ -70,6 +70,10 @@ static S1KeyHoldTrack    s_hold[S1_KEY_ID_COUNT];
 static S1KeyRuntimeState s_state;
 static int32_t           s_loading_owner = -1;
 static volatile uint32_t s_phys_held[3];
+/* Only true during dispatch of the physical MENU/SET rising edge.
+ * In particular not a stale held bit during virtual or touch dispatch. */
+static int local_confirm;
+int s1_key_local_confirm(void) { return local_confirm; }
 static volatile uint32_t s_virt_held[3];
 static uint32_t          s_virt_prev[3];
 
@@ -231,7 +235,9 @@ void s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int 
             s_hold[kid].start_tick = tick;
 
             S1KeyEventInfo ev = { kid, S1_KEY_EV_PRESS, screen, tick, 0u, raw_b0, raw_b1, raw_b2 };
+            local_confirm = kid == S1_KEY_ID_CENTER && is_held;
             int rc = dispatch_event(&ev);
+            local_confirm = 0;
             if (rc == S1_KEY_CONSUME_ALL) {
                 consume_all = 1;
                 s_hold[kid].deferred = 0u;

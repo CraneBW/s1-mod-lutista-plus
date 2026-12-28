@@ -10,8 +10,12 @@
  */
 #include <stdint.h>
 #include "s1_ui_skin.h"
+#include "s1_shot_receipt.h"
+#include "s1_key_abi.h"
 #include "s1_fw_syms.h"
 #include "s1_hook.h"
+#include "s1_imaging_abi.h"
+#include "s1_optical_abi.h"
 
 /* External read-only accessors from s1_ui_mgr.c */
 extern const S1UiRuntimeState *s1_ui_get_state(void);
@@ -156,15 +160,14 @@ static uint8_t           s_evf_half_y = 0u; /* 1 = EVF 120fps 1600x600 half-heig
 
 static fn_u32_uu s_next_swap_main = 0;
 static fn_u32_uu s_next_swap_alt = 0;
+#ifndef S1_HOST_TEST
 static fn_u32_u  s_next_egl_term = 0;
 static fn_u32_uu s_next_egl_dctx0 = 0;
 static fn_u32_uu s_next_egl_dctx1 = 0;
-static S1HookId  s_hid_swap_main = S1_HOOK_INVALID_ID;
-static S1HookId  s_hid_swap_alt = S1_HOOK_INVALID_ID;
-static S1HookId  s_hid_egl_term = S1_HOOK_INVALID_ID;
-static S1HookId  s_hid_egl_dctx0 = S1_HOOK_INVALID_ID;
-static S1HookId  s_hid_egl_dctx1 = S1_HOOK_INVALID_ID;
-static uint8_t   s_pb1_hooks_installed = 0u;
+static uint32_t s_pb1_hooks_installed;
+/* Existing offline telemetry reads this symbol. Publish only the final ID. */
+static volatile S1HookId s_hid_swap_main = S1_HOOK_INVALID_ID;
+#endif
 
 /* --- Pure-integer IEEE-754 float32 conversion (Zero-FPU!) --- */
 static uint32_t i32_to_f32(int32_t v) {
@@ -301,6 +304,8 @@ static int fdl_is_sc(void) {
     return (UI_WORD(S1_FDL_BANK_ID_VA) == 2u);
 }
 
+#include "s1_ui_zh.h"
+
 /* Resolve optional "ZH|EN" bilingual literal based on live FDL font bank (zero ABI cost!) */
 static const char *resolve_bilingual(const char *src, char *tmp, uint32_t cap) {
     if (!src) return "";
@@ -308,8 +313,15 @@ static const char *resolve_bilingual(const char *src, char *tmp, uint32_t cap) {
     for (const char *p = src; *p; ++p) {
         if (*p == '|') { sep = p; break; }
     }
-    if (!sep) return src;
-    if (fdl_is_sc()) {
+    if (!fdl_is_sc()) return sep ? sep + 1 : src;
+    if (!sep) {
+        if (*src == 'l' || *src == 'a' || *src == 'A' || *src == 'O') {
+            const char *stat = ui_sc_photo_stat(src, tmp, cap);
+            if (stat) return stat;
+        }
+        return ui_sc_text(src);
+    }
+    {
         uint32_t n = (uint32_t)(sep - src);
         if (n >= cap) {
             n = cap - 1u;
@@ -317,9 +329,8 @@ static const char *resolve_bilingual(const char *src, char *tmp, uint32_t cap) {
         }
         for (uint32_t i = 0u; i < n; ++i) tmp[i] = src[i];
         tmp[n] = '\0';
-        return tmp;
+        return ui_sc_text(tmp);
     }
-    return sep + 1;
 }
 
 static int32_t estimate_text_px(const char *src, uint8_t sz) {
@@ -349,7 +360,11 @@ static void fit_cell_text(const char *src, char *dst, uint32_t cap, int32_t max_
         uint8_t c = (uint8_t)s[p];
         uint32_t clen = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u ? 2u : ((c & 0xF0u) == 0xE0u ? 3u : 4u));
         int32_t cw = (c < 0x80u) ? (((int32_t)sz * 60) / 100) : (int32_t)sz;
-        if (px + cw > max_px || p + clen >= cap) {
+        if (c == 'W' || c == 'M' || c == 'w' || c == 'm' || c == '@' || c == '%')
+            cw = sz;
+        uint32_t end = 1;
+        while (end < clen && ((uint8_t)s[p+end] & 0xc0u) == 0x80u) ++end;
+        if (end != clen || px + cw > max_px || p + clen >= cap) {
             truncated = 1;
             break;
         }
@@ -369,27 +384,30 @@ static void fit_cell_text(const char *src, char *dst, uint32_t cap, int32_t max_
     }
 }
 
-static void draw_text_ex(int32_t surf_h, int32_t x, int32_t y_pos, uint8_t sz,
+static int draw_text_ex(int32_t surf_h, int32_t x, int32_t y_pos, uint8_t sz,
                          uint32_t rgba, const char *utf8, int centered) {
-    if (!utf8 || !utf8[0] || !fdl_ready()) return;
-    char lbuf[128];
+    if (!utf8 || !utf8[0] || !fdl_ready()) return 0;
+    /* FDL consumes the translated text synchronously inside s_render_busy. */
+    static char lbuf[128];
     const char *txt = resolve_bilingual(utf8, lbuf, sizeof(lbuf));
-    if (!txt[0]) return;
+    if (!txt[0]) return 0;
     uint8_t desc[12];
     for (uint32_t i = 0u; i < 12u; ++i) desc[i] = 0u;
     desc[0] = sz;
     desc[1] = sz;
     uint32_t path = centered ? FW_TXT_CREATE_CTR(desc, txt) : FW_TXT_CREATE_LEFT(desc, txt);
-    if (!path) return;
+    if (!path) return 0;
     FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
     load_base_path_matrix(surf_h);
     FW_VG_TRANSLATE(i32_to_f32(x), i32_to_f32(surf_h - y_pos));
     FW_VG_SCALE(F32_1_0, F32_NEG_1_0);
-    (void)FW_TXT_DRAW(desc, path, rgba);
+    int rc = FW_TXT_DRAW(desc, path, rgba);
     FW_TXT_RELEASE(path);
     load_base_path_matrix(surf_h);
     FW_VG_SET_PAINT(s_paint_fill, VG_FILL_PATH);
     FW_VG_SET_PAINT(s_paint_stroke, VG_STROKE_PATH);
+    /* MC892 F737E6 returns 0 on submission and -1 on setup failure. */
+    return rc == 0;
 }
 
 static void draw_text(int32_t surf_h, int32_t x, int32_t y_top, uint8_t sz, uint32_t rgba, const char *utf8) {
@@ -397,14 +415,20 @@ static void draw_text(int32_t surf_h, int32_t x, int32_t y_top, uint8_t sz, uint
 }
 
 __attribute__((noinline))
-static void draw_text_center(int32_t surf_h, int32_t cx, int32_t cy, uint8_t sz, uint32_t rgba, const char *utf8) {
-    draw_text_ex(surf_h, cx, cy, sz, rgba, utf8, 1);
+static int draw_text_center(int32_t surf_h, int32_t cx, int32_t cy, uint8_t sz, uint32_t rgba, const char *utf8) {
+    return draw_text_ex(surf_h, cx, cy, sz, rgba, utf8, 1);
 }
 
 /* Format INT item (with optional decimal places & unit) into stack buffer */
 static void fmt_int_item(const S1UiItem *it, char *buf, uint32_t cap) {
     if (!it || !it->u.num.val || cap < 4u) { if (cap) buf[0] = '\0'; return; }
     int32_t v = *it->u.num.val;
+    /* Raw controls and remote clients keep integer thirds. */
+    const char *suffix = it->u.num.unit ? ui_sc_prefix(it->u.num.unit, "/3 EV") : 0;
+    if (suffix && !*suffix) {
+        s1_ei_offset(buf, cap, v);
+        return;
+    }
     uint32_t p = 0u;
     if (v < 0) { buf[p++] = '-'; v = -v; }
     else if (it->u.num.min < 0 && v > 0) { buf[p++] = '+'; }
@@ -460,19 +484,20 @@ static void label(int x, int cy, int width, int size, uint32_t color, const char
 }
 
 static void shape(int x, int y, const int8_t *points, int n, uint32_t color, int fill) {
-    uint8_t seg[11];
+    static const uint8_t seg[] = {SEG_MOVE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_LINE_TO,
+                                  SEG_LINE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_CLOSE};
     int16_t xy[20];
-    if (!points || n < 3 || n > 10) return;
+    if (n < 3 || n > 10) return;
     for (int i = 0; i < n; ++i) {
-        seg[i] = i ? SEG_LINE_TO : SEG_MOVE_TO;
         xy[2 * i] = sx(x + points[2 * i]);
         xy[2 * i + 1] = s_last_surf_h - sy(y + points[2 * i + 1]);
     }
-    seg[n] = SEG_CLOSE;
     set_paint_rgba(fill ? s_paint_fill : s_paint_stroke, color);
     FW_VG_PATH_DMP(0, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0, n + !fill, seg, xy,
                    fill ? VG_FILL_PATH : VG_STROKE_PATH);
 }
+
+#include "s1_ui_film_strip.h"
 
 static void skin_clear(uint32_t rgba) {
     uint32_t clr[4];
@@ -534,7 +559,6 @@ static void draw_menu_footer(int32_t surf_h, int32_t px, int32_t py, int32_t pw,
     }
 }
 
-/* Keep built-in panel frames off the stack during skin callbacks. */
 __attribute__((noinline))
 static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiRuntimeState *st) {
     /* Opaque clear strictly inside active raw framebuffer viewport (OpenVG Y=0 is bottom!).
@@ -745,6 +769,13 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         int32_t tab_w = hi ? 248 : 182;
         if (total_tabs > 0u && (int32_t)total_tabs * tab_w > avail_w)
             tab_w = avail_w / (int32_t)total_tabs;
+        /* Keep the touch grid unchanged. Eight ASCII glyphs plus both
+         * margins fit even in the narrow Phase A cells. */
+        if (total_tabs > 6u) {
+            uint8_t fit = (uint8_t)((tab_w - 8) * 10 / 53);
+            if (f_tab_a > fit) f_tab_a = fit;
+            if (f_tab_i > fit) f_tab_i = fit;
+        }
         int32_t tx = px + brand_w;
 
         for (uint8_t t = 0u; t < total_tabs && tx + tab_w <= px + pw + 4; ++t) {
@@ -825,8 +856,12 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             int32_t vi = *it->u.enm.val;
             if (vi < 0 || vi >= (int32_t)it->u.enm.count) vi = 0;
             if (it->u.enm.count > 2u) {
-                fit_cell_text(it->u.enm.opts[vi], fit_v, sizeof(fit_v), (lx + lw - 52) - vx, f_sub);
-                draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, fit_v);
+                int available = lx + lw - 52 - vx;
+                uint8_t font = f_sub;
+                while (font > 18 && estimate_text_px(it->u.enm.opts[vi], font) > available)
+                    font -= 2;
+                fit_cell_text(it->u.enm.opts[vi], fit_v, sizeof(fit_v), available, font);
+                draw_text(surf_h, vx, ry + (row_h-font)/2, font, sel ? COL_ORANGE : COL_WHITE, fit_v);
                 draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, ">");
             } else {
                 int32_t ind_x = lx + lw - (hi ? 58 : 48);
@@ -866,7 +901,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
                              cfm ? "确认|CONFIRM" : (it->u.action.btn_text ? it->u.action.btn_text : "RUN"));
         } else if (it->type == S1_UI_SUBPAGE) {
             if (it->u.subpage.fmt_summary) it->u.subpage.fmt_summary(vbuf, sizeof(vbuf));
-            fit_cell_text(vbuf[0] ? vbuf : "SUB", fit_v, sizeof(fit_v), (lx + lw - 52) - vx, f_sub);
+            fit_cell_text(vbuf[0] ? vbuf : "子菜单|SUB", fit_v, sizeof(fit_v), (lx + lw - 52) - vx, f_sub);
             draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, fit_v);
             draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, ">");
         } else if (it->type == S1_UI_INFO) {
@@ -887,12 +922,17 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
     }
 
     /* Bottom Telemetry Bar (Left badge | Centered hints | Right plugin filename) */
+    if (cur < cnt && items[cur]->type == S1_UI_ACTION &&
+        (items[cur]->flags & S1_UI_FLAG_LOCAL) && items[cur]->u.action.ctx) {
+        draw_text_center(surf_h, px+pw/2, py+ph-ftr_h/2, f_sub, COL_ORANGE, items[cur]->u.action.ctx);
+        return;
+    }
     uint32_t    ftr_col  = (sub_title || tab_foc) ? COL_ORANGE : COL_CYAN;
-    const char *ftr_tag  = sub_title ? "SUB" : (tab_foc ? "TABS" : "CORE OK");
+    const char *ftr_tag  = sub_title ? "子菜单|SUB" : (tab_foc ? "页签|TABS" : "就绪|CORE OK");
     const char *ftr_hint = sub_title
-        ? "上下:选择  左右:调值  SET:展开  BACK:返回|UP/DN:Item  L/R:Val  SET:Open  BACK:Back"
-        : (tab_foc ? "左右:切Tab  下/SET:进列表  BACK:退|L/R:Switch Tab  DN/SET:Items  BACK:Exit"
-                   : "上到顶:切Tab  左右:调值  SET:展开  BACK:退|UP:Tabs  L/R:Val  SET:Open  BACK:Exit");
+        ? "上下选择  左右调值  SET 展开  BACK 返回|UP/DN:Item  L/R:Val  SET:Open  BACK:Back"
+        : (tab_foc ? "左右切页  下或 SET 进入  BACK 退出|L/R:Switch Tab  DN/SET:Items  BACK:Exit"
+                   : "顶部按上切页  左右调值  SET 展开  BACK 退出|UP:Tabs  L/R:Val  SET:Open  BACK:Exit");
     draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, hi, f_sub, f_file,
                      ftr_col, ftr_tag, ftr_hint, s1_ui_get_tab_file(st->active_tab));
 }
@@ -937,12 +977,20 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
     int r2_is_toggle = (act->type == S1_UI_TOGGLE ||
                         (act->type == S1_UI_ENUM && act->u.enm.count <= 2u) ||
                         act->type == S1_UI_ACTION);
-    const char *flt_hint =
+    S1UiQuick quick;
+    ui_skin_host()->quick(&quick,act,S1_QUICK_READ);
+    const char *flt_hint = quick.name && !quick.film ?
+        (quick.empty ? "Fn3 全部  Fn4 添加  SET 关闭|No ★ Favorites: Fn4 Add  Fn3 ALL  SET Close" :
+         quick.filtered ? "Fn3 ★ 收藏  Fn4 标星  SET 关闭|Fn3 ★ FAV   Fn4 Star   SET Close" :
+         quick.favorite ? "Fn3 全部  Fn4 ★  SET 关闭|Fn3 ALL   Fn4 ★   SET Close" :
+                          "Fn3 全部  Fn4 标星  SET 关闭|Fn3 ALL   Fn4 Star   SET Close") :
+        s1_ui_bar_set_closes(items,cnt) ?
+        "下:调值  SET:确认并关闭  BACK:退|DN:Val  SET:Apply & Close  BACK:Exit" :
         !r2_foc      ? "左右:切项  下/SET:调值  BACK:退|L/R:Tab  DN/SET:Val  BACK:Exit"
         : r2_is_toggle ? "左右/SET:切  上:回顶栏  BACK:退|L/R/SET:Set  UP:Tab  BACK:Exit"
                        : "左右:调值  上/SET:回顶栏  BACK:退|L/R:Val  UP/SET:Tab  BACK:Exit";
     draw_text(surf_h, mx + (hi ? 545 : 395), fy + (hdr_h - (int32_t)f_sub) / 2,
-              f_sub, COL_TEXT_MUTED, flt_hint);
+              quick.empty ? f_sub-3 : f_sub, COL_TEXT_MUTED, flt_hint);
     draw_rect(surf_h, mx + fw - close_w, fy + 4, close_w - 6, hdr_h - 8, COL_BG_HDR, VG_FILL_PATH);
     draw_rect(surf_h, mx + fw - close_w, fy + 4, close_w - 6, hdr_h - 8, COL_BORDER, VG_STROKE_PATH);
     draw_text_center(surf_h, mx + fw - close_w / 2 - 3, fy + hdr_h / 2, f_sub, COL_TEXT_DIM, "X");
@@ -1008,10 +1056,10 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
                 draw_text(surf_h, cx + 10, r1_y + r1_h / 2 + 2, f_sub, val_col, fit);
             }
         } else if (items[i]->type == S1_UI_PICKER && items[i]->u.picker.val) {
-            uint16_t pcnt = s1_ui_picker_count(items[i]);
-            int32_t vi = *items[i]->u.picker.val;
-            if (pcnt > 0u && (vi < 0 || vi >= (int32_t)pcnt)) vi = 0;
-            s1_ui_picker_label(items[i], (uint16_t)vi, sv, sizeof(sv));
+            int vi = *items[i]->u.picker.val;
+            if (items[i]->flags & S1_UI_FLAG_FAVORITES)
+                items[i]->u.picker.get_label(vi,sv,sizeof sv,items[i]->u.picker.ctx);
+            else s1_ui_picker_label(items[i],vi,sv,sizeof sv);
         } else if (items[i]->type == S1_UI_INT) {
             fmt_int_item(items[i], sv, sizeof(sv));
         }
@@ -1046,8 +1094,8 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
                (act->type == S1_UI_PICKER && act->u.picker.val)) {
         uint16_t n_opts = (act->type == S1_UI_ENUM) ? act->u.enm.count : s1_ui_picker_count(act);
         if (n_opts > 0u) {
-            int32_t vi = (act->type == S1_UI_ENUM) ? *act->u.enm.val : *act->u.picker.val;
-            if (vi < 0 || vi >= (int32_t)n_opts) vi = 0;
+            int32_t vi = (act->type == S1_UI_ENUM) ? *act->u.enm.val : ui_skin_host()->rank(act);
+            if (vi >= (int32_t)n_opts) vi = 0;
             uint16_t max_vis = (n_opts > 4u) ? 4u : n_opts;
             int32_t w0 = 0;
             if (n_opts > max_vis) {
@@ -1113,7 +1161,7 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
 }
 
 __attribute__((noinline))
-static void render_progress_modal(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
+static void render_batch_progress(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
     S1UiProgressState pr;
     if (!s1_ui_get_progress(&pr)) return;
 
@@ -1184,13 +1232,21 @@ static void render_progress_modal(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
     /* Bottom Lockout Notice */
     int32_t fy = my + mh - (hi ? 54 : 42);
     draw_text_center(surf_h, mx + mw / 2, fy + (hi ? 16 : 12), f_sub, COL_TEXT_MUTED,
+                     pr.reserved ? "可随时按 BACK 取消" :
                      "按键已锁定，请等待生成完成|Controls Locked - Please Wait");
 }
 
+/* Keep legacy batch formatting buffers off the optical call chain. */
+static inline void render_progress_modal(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
+    if (!s1_ui_draw_optical(&s_draw)) render_batch_progress(surf_h, vp_w, vp_h);
+}
+
 __attribute__((noinline))
-static int render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
+static int render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h, unsigned shot) {
     uint8_t kind = 0u;
-    const char *msg = s1_ui_get_toast(&kind);
+    const char *msg = s1_ui_shutter_result(shot, &kind);
+    int shot_result = msg != 0;
+    if (!msg) msg = s1_ui_get_toast(&kind);
     if (!msg || !msg[0]) return 0;
 
     int hi = (vp_h >= 900);
@@ -1211,7 +1267,8 @@ static int render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
     int32_t pad_y    = hi ? 22 : 16;
     int32_t th       = (nlines == 2) ? (pad_y * 2 + line_h * 2 + line_gap) : (pad_y * 2 + line_h);
     int32_t tx       = (vp_w - tw) / 2;
-    int32_t ty       = vp_h / 14;
+    int32_t ty       = (kind & S1_UI_TOAST_FLAG_LOWER) ? vp_h-vp_h/7-th : vp_h/14;
+    kind &= ~S1_UI_TOAST_FLAG_LOWER;
     uint32_t bg      = (kind == S1_UI_TOAST_WARN) ? COL_TOAST_WARN : COL_TOAST_INFO;
     uint32_t bd      = (kind == S1_UI_TOAST_OK) ? COL_CYAN : COL_ORANGE;
 
@@ -1219,14 +1276,14 @@ static int render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
     draw_rect(surf_h, tx, ty, 6, th, bd, VG_FILL_PATH);
     draw_rect(surf_h, tx, ty, tw, th, bd, VG_STROKE_PATH);
     if (nlines == 1) {
-        draw_text_center(surf_h, tx + tw / 2, ty + th / 2, f_toast, COL_WHITE, l1);
+        shot_result &= draw_text_center(surf_h, tx + tw / 2, ty + th / 2, f_toast, COL_WHITE, l1);
     } else {
         int32_t cy1 = ty + pad_y + line_h / 2;
         int32_t cy2 = ty + pad_y + line_h + line_gap + line_h / 2;
-        draw_text_center(surf_h, tx + tw / 2, cy1, f_toast, COL_WHITE, l1);
-        draw_text_center(surf_h, tx + tw / 2, cy2, f_toast, COL_WHITE, l2);
+        shot_result &= draw_text_center(surf_h, tx + tw / 2, cy1, f_toast, COL_WHITE, l1);
+        shot_result &= draw_text_center(surf_h, tx + tw / 2, cy2, f_toast, COL_WHITE, l2);
     }
-    return 1;
+    return shot_result;
 }
 
 /* Lightweight Live View HUD Overlay (e.g. Trap Focus box + right-side vertical meter).
@@ -1339,31 +1396,98 @@ static void render_lv_hud(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1Ui
               (score >= thresh) ? COL_HUD_TRIG : COL_WHITE, VG_FILL_PATH);
 }
 
-static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
+#include "s1_monitor_render.h"
+
+/* No known live crop publisher on MC892 yet. The optional argument is a
+ * borrowed immutable snapshot, in logical pixels, valid for this swap. */
+#ifdef S1_HOST_TEST
+static const GuideWindow *host_window;
+#define ACTIVE_WINDOW host_window
+#else
+#define ACTIVE_WINDOW ((const GuideWindow *)0)
+#endif
+
+/* s_render_busy serializes reservations, not the original EGL calls.
+ * Keep only the surface with unreturned shot content in flight. Another
+ * valid surface can still draw while the first stock swap is stalled. */
+static uint32_t s_shot_surface[2];
+
+static int shot_surface_reserve(uint32_t surf)
+{
+    if (!surf) return 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!__atomic_load_n(s_shot_surface+i, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(s_shot_surface+i, surf, __ATOMIC_RELEASE);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void shot_surface_release(uint32_t surf)
+{
+    for (unsigned i = 0; i < 2; ++i)
+        if (__atomic_load_n(s_shot_surface+i, __ATOMIC_ACQUIRE) == surf) {
+            __atomic_store_n(s_shot_surface+i, 0, __ATOMIC_RELEASE);
+            break;
+        }
+}
+
+static unsigned ui_render_overlay(uint32_t dpy, uint32_t surf, unsigned swap_id,
+                                  const GuideWindow *window, uint32_t *monitor_swap, unsigned *shot_progress) {
+    unsigned ticket = 0;
+    unsigned shot = s1_ui_shutter_ticket();
+    unsigned observed = (shot & 7u) == S1_SHOT_RUN ? shot : 0;
+#define SDR_NOTE(event) do { if (observed) s1_ui_shot_observe(observed, (event)); } while (0)
+    SDR_NOTE(SDR_PB_MAIN + swap_id);
     const S1UiRuntimeState *st = s1_ui_get_state();
     S1UiLvHudBox lv_hud;
+    S1Monitor monitor;
+    int has_monitor = st && st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_progress(0) &&
+                      monitor_live(&monitor);
     int has_hud = (st && st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_progress(0))
                   ? s1_ui_query_lv_hud(&lv_hud) : 0;
     if (!st || (st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_toast(0) &&
-                !s1_ui_get_progress(0) && !has_hud))
-        return;
-    if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u)
-        return;
+                !s1_ui_get_progress(0) && !has_hud && !has_monitor && !shot))
+        return 0;
+    if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u) {
+        SDR_NOTE(SDR_RENDER_BUSY);
+        return 0;
+    }
 
+    int monitor_drawn = 0;
+    int shot_reserved = 0;
+    if (surf && (__atomic_load_n(s_shot_surface, __ATOMIC_ACQUIRE) == surf ||
+                 __atomic_load_n(s_shot_surface+1, __ATOMIC_ACQUIRE) == surf)) {
+        SDR_NOTE(SDR_SURFACE_BUSY);
+        goto done;
+    }
+    if (has_monitor) *monitor_swap = (uint32_t)monitor.generation << 16 | 1u;
     /* Four-gate EGL safety check */
-    if (FW_EGL_QUERY_API() != EGL_OPENVG_API) goto done;
+    if (FW_EGL_QUERY_API() != EGL_OPENVG_API) {
+        SDR_NOTE(SDR_EGL);
+        goto done;
+    }
     uint32_t cur_ctx = FW_EGL_GET_CTX();
-    if (!cur_ctx || FW_EGL_GET_SURF(EGL_DRAW) != surf) goto done;
+    if (!cur_ctx || FW_EGL_GET_SURF(EGL_DRAW) != surf) {
+        SDR_NOTE(SDR_EGL);
+        goto done;
+    }
 
     int32_t surf_w = 0, surf_h = 0;
     if (!FW_EGL_QUERY_SURF(dpy, surf, EGL_WIDTH, &surf_w) ||
         !FW_EGL_QUERY_SURF(dpy, surf, EGL_HEIGHT, &surf_h) ||
-        surf_w < 320 || surf_h < 240)
+        surf_w < 320 || surf_h < 240) {
+        SDR_NOTE(SDR_DIMENSIONS);
         goto done;
+    }
     s_last_surf_w = surf_w;
     s_last_surf_h = surf_h;
 
-    if (!ensure_gpu_assets(dpy, cur_ctx)) goto done;
+    if (!ensure_gpu_assets(dpy, cur_ctx)) {
+        SDR_NOTE(SDR_ASSETS);
+        goto done;
+    }
 
     /* Save full 18-item OpenVG state before drawing */
     int32_t  sv_mat_mode = FW_VG_GETI(VG_MATRIX_MODE);
@@ -1381,7 +1505,8 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     uint32_t sv_pf       = FW_VG_GET_PAINT(VG_FILL_PATH);
     uint32_t sv_ps       = FW_VG_GET_PAINT(VG_STROKE_PATH);
 
-    uint32_t m_path[9], m_img[9], m_fp[9], m_sp[9];
+    /* Both swap entries hold s_render_busy until every matrix is restored. */
+    static uint32_t m_path[9], m_img[9], m_fp[9], m_sp[9];
     FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);   FW_VG_GET_MAT(m_path);
     FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_IMAGE_U2S);  FW_VG_GET_MAT(m_img);
     FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_FILL_P2U);   FW_VG_GET_MAT(m_fp);
@@ -1415,43 +1540,55 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
         for (uint32_t k = 0u; k < 2u; ++k) {
             uint32_t desc = S1_PB1_OSD_DESC_VA + k * S1_PB1_OSD_DESC_STRIDE;
             uint32_t srec_va = UI_WORD(desc + 0x2Cu);
-            if (srec_va >= 0x04790000u && srec_va < 0x05000000u && (srec_va & 3u) == 0u) {
-                uint32_t rec_surf = UI_WORD(srec_va + 4u);
+            if (srec_va >= 0x04790000u && srec_va <= 0x04fffff8u && (srec_va & 3u) == 0u) {
+                uint32_t rec_surf = UI_WORD((srec_va + 4u));
                 if (rec_surf == surf) {
-                    int32_t  dw  = (int32_t)UI_WORD(desc + 0x18u);
-                    int32_t  dh  = (int32_t)UI_WORD(desc + 0x1Cu);
+                    int32_t dw = (int32_t)UI_WORD(desc + 0x18u);
+                    int32_t dh = (int32_t)UI_WORD(desc + 0x1Cu);
                     uint32_t psy = UI_WORD(desc + 0x0Cu);
                     if (dw >= 320 && dw <= surf_w && dh >= 240 && dh <= surf_h) {
                         vp_w = dw;
                         vp_h = dh;
                         if (psy == F32_0_5 && dh * 2 <= surf_h) {
                             half_y = 1u;
-                            vp_h   = dh * 2;
+                            vp_h = dh * 2;
                         }
                         matched_desc = 1;
+                        break;
                     }
-                    break;
                 }
             }
         }
         if (!matched_desc && surf_w == 1600 && surf_h == 1200) {
             uint32_t gmode = UI_WORD(S1_PB1_GUI_OUT_MODE_VA);
             if (gmode == 1u) {
-                vp_w = 1600; vp_h = 1200; half_y = 0u;
+                vp_w = 1600;
+                vp_h = 1200;
+                half_y = 0u;
             } else if (gmode == 12u) {
-                vp_w = 1600; vp_h = 1200; half_y = 1u;
+                vp_w = 1600;
+                vp_h = 1200;
+                half_y = 1u;
             } else if (gmode == 0u) {
-                vp_w = 1024; vp_h = 682;  half_y = 0u;
+                vp_w = 1024;
+                vp_h = 682;
+                half_y = 0u;
             } else {
                 uint32_t d0 = S1_PB1_OSD_DESC_VA;
-                int32_t  dw  = (int32_t)UI_WORD(d0 + 0x18u);
-                int32_t  dh  = (int32_t)UI_WORD(d0 + 0x1Cu);
+                int32_t dw = (int32_t)UI_WORD(d0 + 0x18u);
+                int32_t dh = (int32_t)UI_WORD(d0 + 0x1Cu);
                 uint32_t psy = UI_WORD(d0 + 0x0Cu);
                 if (dw >= 320 && dw <= surf_w && dh >= 240 && dh <= surf_h) {
-                    vp_w = dw; vp_h = dh;
-                    if (psy == F32_0_5 && dh * 2 <= surf_h) { half_y = 1u; vp_h = dh * 2; }
+                    vp_w = dw;
+                    vp_h = dh;
+                    if (psy == F32_0_5 && dh * 2 <= surf_h) {
+                        half_y = 1u;
+                        vp_h = dh * 2;
+                    }
                 } else {
-                    vp_w = 1024; vp_h = 682; half_y = 0u;
+                    vp_w = 1024;
+                    vp_h = 682;
+                    half_y = 0u;
                 }
             }
         }
@@ -1462,12 +1599,19 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
         vp_w = 960;
         vp_h = 640;
     }
+    unsigned mode = matched_desc ? UI_WORD(S1_PB1_GUI_OUT_MODE_VA) : ~0u;
+    int monitor_view = (mode == 0 && vp_w == 1024 && vp_h == 682 && !half_y) ||
+                       ((mode == 1 || mode == 12) && vp_w == 1600 && vp_h == 1200 && half_y == (mode == 12));
     s_evf_half_y = half_y;
     s_last_vp_w  = vp_w;
     s_last_vp_h  = vp_h;
     load_base_path_matrix(surf_h);
 
+    int shot_lcd = mode == 0 && monitor_view;
+    SDR_NOTE(shot_lcd ? SDR_LCD : SDR_NOT_LCD);
     if (s1_ui_progress_visible()) {
+        SDR_NOTE(SDR_COVERED);
+        if (matched_desc) ticket = s1_ui_optical_ticket();
         render_progress_modal(surf_h, vp_w, vp_h);
     } else {
         const S1UiSkinOps *skin = ui_active_skin();
@@ -1475,13 +1619,57 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
             if (!skin || !skin->render_menu(&s_draw)) render_menu_panel(surf_h, vp_w, vp_h, st);
         } else if (st->mode == S1_UI_MODE_FLOAT) {
             if (!skin || !skin->render_quick_bar(&s_draw)) render_two_row_float(surf_h, vp_w, vp_h, st);
-        } else if (has_hud) render_lv_hud(surf_h, vp_w, vp_h, &lv_hud);
-        (void)render_toast(surf_h, vp_w, vp_h);
+        } else if (st->mode == S1_UI_MODE_CLOSED) {
+            /* A backing surface or a fallback menu size alone is not a viewport. */
+            if (has_monitor) {
+                has_monitor = monitor_view;
+                if (has_monitor) *monitor_swap |= 4u;
+                /* Live crop provider NEEDS_CAPTURE. NULL uses this verified
+                 * logical viewport, not JPEG dimensions or the backing surface. */
+                if (has_monitor) monitor_guides(&monitor,mode,window);
+            }
+            if (has_hud) render_lv_hud(surf_h, vp_w, vp_h, &lv_hud);
+            if (has_monitor) monitor_drawn = monitor_legend(&monitor);
+        }
+        /* The same exact LCD viewport as the monitor gate. Take the
+         * newest shot snapshot here, not from the scheduling/dirty path. */
+        int shot_covered = shot_lcd && s1_ui_get_progress(0);
+        shot = shot_lcd && !shot_covered ? s1_ui_shutter_ticket() : 0;
+        if (shot && fdl_ready() && ((shot & 7u) > S1_SHOT_RUN || st->mode == S1_UI_MODE_CLOSED)) {
+            shot_reserved = shot_surface_reserve(surf);
+            if (shot == observed && !shot_reserved) SDR_NOTE(SDR_RESERVE);
+        } else if (shot_covered || st->mode != S1_UI_MODE_CLOSED) {
+            SDR_NOTE(SDR_COVERED);
+        } else if (shot && shot == observed) {
+            SDR_NOTE(SDR_FDL);
+        }
+        if (!shot_reserved) shot = 0;
+        unsigned phase = shot & 7u;
+        if (phase == S1_SHOT_PREP || phase == S1_SHOT_RUN) {
+            /* PB1 may swap either backing surface, even after a long pause.
+             * Paint the full strip on each eligible swap. Progress is only
+             * the diagnostic sample attached to a successful RUN swap. */
+            unsigned progress = phase == S1_SHOT_RUN ? s1_ui_shutter_progress(shot) : 0;
+            if (phase == S1_SHOT_PREP || progress) {
+                if (draw_shot_strip(surf_h)) {
+                    ticket = shot;
+                    *shot_progress = progress;
+                    if (shot == observed) SDR_NOTE(SDR_TEXT_OK);
+                } else if (shot == observed) {
+                    SDR_NOTE(SDR_TEXT_FAIL);
+                }
+            }
+        } else if (render_toast(surf_h, vp_w, vp_h, shot)) {
+            ticket = shot;
+        }
     }
     s_render_cnt++;
 
-    if (FW_VG_GET_ERROR() == 0x1000u) /* VG_BAD_HANDLE_ERROR */
-        reset_gpu_handles();
+    uint32_t error = FW_VG_GET_ERROR();
+    if (observed && ticket == observed && *shot_progress)
+        SDR_NOTE(error ? SDR_VG_ERROR : SDR_DRAW_OK);
+    if (error) ticket = 0;
+    if (error == 0x1000u) reset_gpu_handles(); /* VG_BAD_HANDLE_ERROR */
 
     /* Restore all 18 OpenVG states cleanly */
     FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);   FW_VG_LOAD_MAT(m_path);
@@ -1502,23 +1690,57 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     FW_VG_SETFV(VG_CLEAR_COLOR, 4, sv_clr);
     if (sv_pf) FW_VG_SET_PAINT(sv_pf, VG_FILL_PATH);
     if (sv_ps) FW_VG_SET_PAINT(sv_ps, VG_STROKE_PATH);
+    if (monitor_drawn && !error) *monitor_swap |= 2u;
 
 done:
+    if (shot_reserved && !(ticket & SHOT_TICKET_BIT)) shot_surface_release(surf);
     __sync_lock_release(&s_render_busy);
+    return ticket;
+#undef SDR_NOTE
+}
+
+static void monitor_swapped(uint32_t observation, uint32_t ok)
+{
+    if (observation)
+        s1_monitor_surface(observation >> 16, !(observation & 4u) ? S1_MON_SURF_OTHER :
+                           ok && (observation & 2u) ? S1_MON_SURF_PRESENTED : S1_MON_SURF_FAILED);
 }
 
 static uint32_t hook_swap_main(uint32_t dpy, uint32_t surf) {
     s_swap_calls++;
-    ui_render_overlay(dpy, surf);
-    return s_next_swap_main(dpy, surf);
+    uint32_t monitor_swap = 0;
+    unsigned progress = 0;
+    unsigned ticket = ui_render_overlay(dpy, surf, 0, ACTIVE_WINDOW, &monitor_swap, &progress);
+    uint32_t ok = s_next_swap_main(dpy, surf);
+    monitor_swapped(monitor_swap, ok);
+    if (ticket & SHOT_TICKET_BIT) {
+        if (ok) s1_ui_shutter_swapped(ticket, progress);
+        shot_surface_release(surf);
+        if (progress) s1_ui_shot_observe(ticket, ok ? SDR_SWAP_OK : SDR_SWAP_FAIL);
+    } else if (ticket && ok) {
+        s1_ui_optical_swapped(ticket);
+    }
+    return ok;
 }
 
 static uint32_t hook_swap_alt(uint32_t dpy, uint32_t surf) {
     s_swap_calls++;
-    ui_render_overlay(dpy, surf);
-    return s_next_swap_alt(dpy, surf);
+    uint32_t monitor_swap = 0;
+    unsigned progress = 0;
+    unsigned ticket = ui_render_overlay(dpy, surf, 1, ACTIVE_WINDOW, &monitor_swap, &progress);
+    uint32_t ok = s_next_swap_alt(dpy, surf);
+    monitor_swapped(monitor_swap, ok);
+    if (ticket & SHOT_TICKET_BIT) {
+        if (ok) s1_ui_shutter_swapped(ticket, progress);
+        shot_surface_release(surf);
+        if (progress) s1_ui_shot_observe(ticket, ok ? SDR_SWAP_OK : SDR_SWAP_FAIL);
+    } else if (ticket && ok) {
+        s1_ui_optical_swapped(ticket);
+    }
+    return ok;
 }
 
+#ifndef S1_HOST_TEST
 static uint32_t hook_egl_term(uint32_t dpy) {
     s_egl_epoch++;
     reset_gpu_handles();
@@ -1526,7 +1748,8 @@ static uint32_t hook_egl_term(uint32_t dpy) {
 }
 
 static uint32_t hook_egl_dctx0(uint32_t dpy, uint32_t ctx) {
-    if (s_gpu_ready && (ctx == s_gpu_ctx || ctx == 0u)) {
+    if (__atomic_load_n(&s_pb1_hooks_installed, __ATOMIC_ACQUIRE) &&
+        s_gpu_ready && (ctx == s_gpu_ctx || ctx == 0u)) {
         s_egl_epoch++;
         reset_gpu_handles();
     }
@@ -1534,37 +1757,177 @@ static uint32_t hook_egl_dctx0(uint32_t dpy, uint32_t ctx) {
 }
 
 static uint32_t hook_egl_dctx1(uint32_t dpy, uint32_t ctx) {
-    if (s_gpu_ready && (ctx == s_gpu_ctx || ctx == 0u)) {
+    if (__atomic_load_n(&s_pb1_hooks_installed, __ATOMIC_ACQUIRE) &&
+        s_gpu_ready && (ctx == s_gpu_ctx || ctx == 0u)) {
         s_egl_epoch++;
         reset_gpu_handles();
     }
     return s_next_egl_dctx1(dpy, ctx);
 }
 
+/* An RTOS render task can reach a patched site before installation finishes
+ * or while teardown restores the sites. Pass through until the entire set
+ * is published. The hook engine leaves the next slots valid on removal. */
+static uint32_t pb1_swap_main(uint32_t dpy, uint32_t surf) {
+    if (!__atomic_load_n(&s_pb1_hooks_installed, __ATOMIC_ACQUIRE))
+        return s_next_swap_main(dpy, surf);
+    return hook_swap_main(dpy, surf);
+}
+
+static uint32_t pb1_swap_alt(uint32_t dpy, uint32_t surf) {
+    if (!__atomic_load_n(&s_pb1_hooks_installed, __ATOMIC_ACQUIRE))
+        return s_next_swap_alt(dpy, surf);
+    return hook_swap_alt(dpy, surf);
+}
+
+typedef struct {
+    uint32_t site;
+    uint32_t stock_word;
+    fn_u32_uu replacement;
+    fn_u32_uu *next;
+} Pb1Hook;
+
+/* MC892 V2.40 little-endian BL words verified in postboot1.bin (base
+ * 0x00F50000); do not assume that an arbitrary Thumb BL is our original. */
+static const Pb1Hook s_pb1_hooks[] = {
+    {S1_SITE_PB1_EGL_DCTX_0,    0xdbf7f41cu, hook_egl_dctx0, &s_next_egl_dctx0},
+    {S1_SITE_PB1_EGL_DCTX_1,    0xdbd5f41cu, hook_egl_dctx1, &s_next_egl_dctx1},
+    {S1_SITE_PB1_EGL_SWAP_MAIN, 0xd981f424u, pb1_swap_main,  &s_next_swap_main},
+    {S1_SITE_PB1_EGL_SWAP_ALT,  0xdfa3f41cu, pb1_swap_alt,   &s_next_swap_alt},
+};
+enum { PB1_HOOKS = sizeof s_pb1_hooks / sizeof s_pb1_hooks[0] };
+enum { PB1_WAIT = 1, PB1_RETRY_MS = 100, PB1_RETRY_LIMIT = 50 };
+static S1HookId s_pb1_ids[PB1_HOOKS];
+static unsigned s_pb1_count;
+static uint32_t s_pb1_lock;
+static S1SchedId s_pb1_timer = S1_SCHED_INVALID_ID;
+static uint8_t s_pb1_left;
+static uint8_t s_pb1_started, s_pb1_stopped;
+
+static uint32_t pb1_lock(void) {
+    uint32_t cpsr;
+    __asm__ volatile("mrs %0,cpsr; cpsid i" : "=r"(cpsr) :: "memory");
+    while (__atomic_exchange_n(&s_pb1_lock, 1u, __ATOMIC_ACQUIRE))
+        __asm__ volatile("yield" ::: "memory");
+    return cpsr;
+}
+
+static void pb1_unlock(uint32_t cpsr) {
+    __atomic_store_n(&s_pb1_lock, 0u, __ATOMIC_RELEASE);
+    __asm__ volatile("msr cpsr_c,%0" :: "r"(cpsr) : "memory");
+}
+
+static void pb1_cancel(void) {
+    if (s_pb1_timer == S1_SCHED_INVALID_ID) return;
+    (void)s1_sched_del_timer(s_pb1_timer);
+    s_pb1_timer = S1_SCHED_INVALID_ID;
+}
+
+/* The hook engine restores only live domains. Keep continuation pointers
+ * for calls already in flight and do not recycle a failed rollback ID. */
+static int pb1_rollback(void) {
+    __atomic_store_n(&s_pb1_hooks_installed, 0u, __ATOMIC_RELEASE);
+    s_hid_swap_main = S1_HOOK_INVALID_ID;
+    while (s_pb1_count) {
+        int rc = s1_hook_remove(s_pb1_ids[s_pb1_count-1u]);
+        if (rc != S1_HOOK_OK) return rc;
+        --s_pb1_count;
+    }
+    return S1_HOOK_OK;
+}
+
+static int pb1_try_install(void) {
+    if (UI_WORD(S1_DOMAIN_PB1_BASE) != S1_DOMAIN_PB1_MAGIC) return PB1_WAIT;
+    for (unsigned i = 0; i < PB1_HOOKS; ++i) {
+        uint32_t word = UI_WORD(s_pb1_hooks[i].site);
+        if (!word) return PB1_WAIT; /* header seen before this code word */
+        if (word != s_pb1_hooks[i].stock_word) return S1_HOOK_ERR_CONFLICT;
+    }
+
+    for (unsigned i = 0; i < PB1_HOOKS; ++i) {
+        const Pb1Hook *h = &s_pb1_hooks[i];
+        /* Recheck immediately before calling the atomic hook installer. */
+        uint32_t word = UI_WORD(h->site);
+        int rc = !word || UI_WORD(S1_DOMAIN_PB1_BASE) != S1_DOMAIN_PB1_MAGIC ? PB1_WAIT :
+                 word != h->stock_word ? S1_HOOK_ERR_CONFLICT :
+                 s1_hook_bl(h->site, (void *)h->replacement, &s_pb1_ids[i], (void **)h->next);
+        if (rc == S1_HOOK_OK) {
+            ++s_pb1_count;
+            if (*h->next) continue;
+            rc = S1_HOOK_ERR_INVAL;
+        }
+        if (rc == S1_HOOK_ERR_PROTECTED && UI_WORD(S1_DOMAIN_PB1_BASE) != S1_DOMAIN_PB1_MAGIC)
+            rc = PB1_WAIT;
+        return pb1_rollback() == S1_HOOK_OK ? rc : S1_HOOK_ERR_CONFLICT;
+    }
+    if (UI_WORD(S1_DOMAIN_PB1_BASE) != S1_DOMAIN_PB1_MAGIC)
+        return pb1_rollback() == S1_HOOK_OK ? PB1_WAIT : S1_HOOK_ERR_CONFLICT;
+    __atomic_store_n(&s_pb1_hooks_installed, 1u, __ATOMIC_RELEASE);
+    s_hid_swap_main = s_pb1_ids[2];
+    return S1_HOOK_OK;
+}
+
+static int pb1_retryable(int rc) {
+    return rc == PB1_WAIT || rc == S1_HOOK_ERR_FULL;
+}
+
+static void pb1_retry(void *ctx) {
+    (void)ctx;
+    uint32_t cpsr = pb1_lock();
+    if (!s_pb1_stopped && s_pb1_timer != S1_SCHED_INVALID_ID && s_pb1_left) {
+        --s_pb1_left;
+        /* Do not claim a slot owner while the synchronous plugin loader is
+         * still publishing SDK state. A slow boot cannot extend the budget. */
+        int rc = UI_WORD(S1_CORE_STATE_VA) == S1_CORE_STATE_MAGIC ? pb1_try_install() : PB1_WAIT;
+        if (!pb1_retryable(rc) || !s_pb1_left) pb1_cancel();
+    }
+    pb1_unlock(cpsr);
+}
+
+static void pb1_deinit(void *ctx, uint32_t reason) {
+    (void)ctx;
+    (void)reason;
+    uint32_t cpsr = pb1_lock();
+    s_pb1_stopped = 1u;
+    pb1_cancel();
+    (void)pb1_rollback();
+    pb1_unlock(cpsr);
+}
+#endif
+
 int s1_ui_render_init(void) {
+#ifndef S1_HOST_TEST
+    uint32_t cpsr = pb1_lock();
+    if (s_pb1_started || s_pb1_stopped) {
+        pb1_unlock(cpsr);
+        return 0;
+    }
+    s_pb1_started = 1u;
+#endif
     reset_gpu_handles();
     s_egl_epoch = 0u;
     s_render_cnt = 0u;
-    s_pb1_hooks_installed = 0u;
+#ifndef S1_HOST_TEST
+    int rc = S1_HOOK_ERR_CONFLICT;
+    S1HookId egl_term;
     s1_hook_set_loading_owner(-1);
-
-    /* Hook eglTerminate in 03_program (%4==0) immediately */
-    (void)s1_hook_inline(S1_FW_EGL_TERMINATE, (void *)hook_egl_term,
-                         &s_hid_egl_term, (void **)&s_next_egl_term);
-
-    /* Hook 05_postboot1 eglSwapBuffers & eglDestroyContext (%4==0 BLs) if LOAD header is live */
-    if (UI_WORD(S1_DOMAIN_PB1_BASE) == S1_DOMAIN_PB1_MAGIC) {
-        (void)s1_hook_bl(S1_SITE_PB1_EGL_SWAP_MAIN, (void *)hook_swap_main,
-                         &s_hid_swap_main, (void **)&s_next_swap_main);
-        (void)s1_hook_bl(S1_SITE_PB1_EGL_SWAP_ALT, (void *)hook_swap_alt,
-                         &s_hid_swap_alt, (void **)&s_next_swap_alt);
-        (void)s1_hook_bl(S1_SITE_PB1_EGL_DCTX_0, (void *)hook_egl_dctx0,
-                         &s_hid_egl_dctx0, (void **)&s_next_egl_dctx0);
-        (void)s1_hook_bl(S1_SITE_PB1_EGL_DCTX_1, (void *)hook_egl_dctx1,
-                         &s_hid_egl_dctx1, (void **)&s_next_egl_dctx1);
-        s_pb1_hooks_installed = 1u;
+    if (UI_WORD(S1_FW_EGL_TERMINATE) == 0x47f0e92du && s1_deinit_register(pb1_deinit, 0) >= 0) {
+        rc = s1_hook_inline(S1_FW_EGL_TERMINATE, (void *)hook_egl_term,
+                            &egl_term, (void **)&s_next_egl_term);
+        if (rc == S1_HOOK_OK && s_next_egl_term) {
+            rc = pb1_try_install();
+            if (pb1_retryable(rc)) {
+                s_pb1_left = PB1_RETRY_LIMIT;
+                s_pb1_timer = s1_sched_add_timer(PB1_RETRY_MS, pb1_retry, 0);
+                if (s_pb1_timer != S1_SCHED_INVALID_ID) rc = S1_HOOK_OK;
+            }
+        }
     }
+    pb1_unlock(cpsr);
+    return rc;
+#else
     return 0;
+#endif
 }
 
 uint32_t s1_ui_render_get_count(void) {

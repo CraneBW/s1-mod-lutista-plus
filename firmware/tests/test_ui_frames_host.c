@@ -303,7 +303,7 @@ static void preview(void) {
     assert(s_flt_str1 == 65 && opens == io);
     frame("intensity");
     close_set(0, 1);
-    assert(!s_stars[0]);
+    assert(lut_marks.bits[0] == (1u << 5));
     tick += 100;
     packet(0, 1, 0x400, 1);
     frame("closed");
@@ -600,7 +600,7 @@ static void floats(void) {
     dial(2);
     tap(378, 96);
     for (int i = 0; i < 6; ++i) dial(8);
-    assert(!s_free_l1_idx && !s_stars[0]);
+    assert(!s_free_l1_idx && lut_marks.bits[0] == (1u << 5));
     frame("empty-bar");
     close_set(0, 1);
 }
@@ -692,9 +692,7 @@ static void fallback(void) {
     open_bar(0x80000);
     frame("builtin-bar");
     assert(host_calls > 10);
-    key(0x10);
-    assert(s_ui.mode == S1_UI_MODE_FLOAT && s_float_row2_focus);
-    s1_ui_close();
+    close_set(0, 1);
 
     /* Test optional callbacks and both runtime fallback paths. */
     static const S1UiSkinOps alt = {

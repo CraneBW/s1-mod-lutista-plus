@@ -14,7 +14,7 @@
  *        - BACK: close float + flush KV
  *        - HALF shutter: instant close + PASS shutter to stock (zero capture delay!)
  *   5. Auto KV persistence via s1_kv for S1_UI_FLAG_PERSIST items + float settings
- *      + CORE global float master switch (flushed synchronously on close, NEVER in render!).
+ *      + CORE global float master switch (defer shutter exits, NEVER in render).
  */
 #include <stdint.h>
 #include "s1_ui_abi.h"
@@ -24,6 +24,8 @@
 #include "s1_fw_syms.h"
 #include "s1_hook.h"
 #include "s1_ui_skin.h"
+#include "s1_imaging_abi.h"
+#include "s1_monitor_state.h"
 
 #define S1_UI_MAX_MERGED_ITEMS 32u
 
@@ -76,6 +78,26 @@ static const char *const S_HOTKEY_OPTS[S1_UI_HOTKEY_OPT_COUNT] = {
 
 static S1UiRuntimeState s_ui;
 static S1UiPluginRec    s_plugins[S1_UI_MAX_PLUGINS];
+/* Attachments never consume a tab or inherit the parent storage namespace.
+ * Keep original item addresses: plugins can change their visibility at runtime. */
+typedef struct {
+    S1UiItem row;
+    S1KvHandle kv;
+    uint8_t parent, monitor;
+} UiAttachment;
+
+static UiAttachment attached[S1_UI_MAX_PLUGINS];
+static uint8_t attached_count;
+
+static const UiAttachment *ui_attachment(unsigned tab, unsigned index) {
+    for (unsigned i = 0; i < attached_count; ++i) {
+        if (attached[i].parent != tab) continue;
+        if (!index) return &attached[i];
+        --index;
+    }
+    return 0;
+}
+
 static S1UiNavFrame     s_nav[S1_UI_NAV_DEPTH];
 static S1UiMenuPosition s_menu_position;
 static S1UiToast        s_toast;
@@ -165,6 +187,8 @@ static int skin_code(uintptr_t pc) {
 }
 #endif
 
+#include "s1_optical.h"
+
 int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
     if (owner_slot < 0 || owner_slot >= (int32_t)S1_PLUGIN_MAX_SLOTS ||
         owner_slot != s_loading_slot || !ops || ui_active_skin()) return -1;
@@ -195,6 +219,7 @@ int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
 void ui_unregister_skin(int32_t owner_slot) {
     if (owner_slot < 0 || owner_slot != __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&s_skin_owner, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&optical_render, 0, __ATOMIC_RELEASE);
     ui_reset_touch_state();
     s_ui.dirty = 1;
 }
@@ -327,9 +352,13 @@ static void fmt_core_tick(char *buf, uint32_t cap) {
     (void)ui_append_u32(buf, p, cap, s_last_tick);
 }
 
+static int ui_flush_all_kv(int manual);
+static void ui_close(int shutter);
+static unsigned save_pending, save_queued, save_epoch, save_retries;
+
 static int act_core_save(void *ctx) {
     (void)ctx;
-    int rc = s1_kv_flush();
+    int rc = ui_flush_all_kv(1);
     s1_ui_show_toast(rc == S1_KV_OK ? "全部配置已写入 S1_UD_A/B.BIN" : "KV 写入失败",
                      rc == S1_KV_OK ? S1_UI_TOAST_OK : S1_UI_TOAST_WARN);
     return rc;
@@ -379,9 +408,15 @@ static int ui_is_full_list_item(const S1UiItem *it) {
     return 0;
 }
 
+uint16_t s1_ui_picker_count(const S1UiItem *it);
+static void ui_commit_full_list_item(const S1UiItem *it, int32_t idx);
+#include "s1_quick.h"
+
 static void ui_commit_full_list_item(const S1UiItem *it, int32_t idx) {
-    if (!it) return;
+    if (!it || (it->flags & (S1_UI_FLAG_DISABLED | S1_UI_FLAG_HIDDEN))) return;
     if (it->type == S1_UI_PICKER && it->u.picker.val) {
+        idx = raw_index(it,idx);
+        if (idx < 0 || (unsigned)idx >= raw_count(it)) return;
         *it->u.picker.val = idx;
         if (it->u.picker.on_change) it->u.picker.on_change(idx);
     } else if (it->type == S1_UI_ENUM && it->u.enm.val) {
@@ -394,8 +429,11 @@ uint16_t s1_ui_picker_count(const S1UiItem *it) {
     if (!it) return 0u;
     if (it->type == S1_UI_ENUM) return it->u.enm.count;
     if (it->type != S1_UI_PICKER) return 0u;
-    if (it->u.picker.get_count) return it->u.picker.get_count(it->u.picker.ctx);
-    return it->u.picker.count;
+    unsigned n = raw_count(it);
+    if (!filtered(it)) return n;
+    unsigned count = 0;
+    for (unsigned i=1;i<n;++i) count += !!marked(it,i);
+    return count;
 }
 
 void s1_ui_picker_label(const S1UiItem *it, uint16_t idx, char *buf, uint32_t cap) {
@@ -409,7 +447,8 @@ void s1_ui_picker_label(const S1UiItem *it, uint16_t idx, char *buf, uint32_t ca
     }
     if (it->type != S1_UI_PICKER) return;
     if (it->u.picker.get_label) {
-        it->u.picker.get_label(idx, buf, cap, it->u.picker.ctx);
+        int raw = raw_index(it,idx);
+        if (raw >= 0) it->u.picker.get_label(raw, buf, cap, it->u.picker.ctx);
         return;
     }
     uint16_t cnt = it->u.picker.count;
@@ -647,11 +686,58 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
     ui_persist_items_list(rec->kv, rec->desc->main_items, rec->desc->main_count, save, 0u);
 }
 
-static void ui_flush_all_kv(void) {
+static int ui_flush_all_kv(int manual) {
+    save_pending = 0;
     if (s_core_kv >= 0) (void)s1_kv_set_i32(s_core_kv, "_g_flt", s_global_float_en ? 1 : 0);
     for (uint8_t i = 0u; i < s_ui.plugin_count; ++i)
         ui_persist_plugin_items(&s_plugins[i], 1);
-    (void)s1_kv_flush();
+    for (unsigned i = 0; i < attached_count; ++i)
+        if (attached[i].kv >= 0) ui_persist_items_list(attached[i].kv, &attached[i].row, 1, 1, 0);
+    if (manual) {
+        static S1MonitorSnapshotFile snapshot;
+        if (!copy_monitor_snapshot(&snapshot))
+            (void)s1_kv_set_blob(s_core_kv, S1_MON_SNAP_KEY, &snapshot, sizeof snapshot);
+        sdr_save(s_core_kv);
+    }
+    return s1_kv_flush();
+}
+
+/* Keep live controls and the remembered position in RAM. A shutter
+ * press never walks the controls, serializes KV or starts media I/O.
+ * One delayed save after release coalesces changes. No periodic timer,
+ * inline fallback, or attempt to finish a write during shutdown. */
+static void save_idle(void *ctx);
+
+static int shutter_held(void) {
+    return s1_key_is_phys_held(S1_KEY_ID_SHUTTER_HALF) ||
+           s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL);
+}
+
+static void queue_save(void) {
+    if (!save_queued && save_pending && !shutter_held())
+        save_queued = !s1_sched_post_deferred(750, save_idle, (void *)(uintptr_t)save_epoch);
+}
+
+static void save_idle(void *ctx) {
+    save_queued = 0;
+    if (!save_pending || s_ui.mode != S1_UI_MODE_CLOSED || shutter_held()) return;
+    if ((uintptr_t)ctx != save_epoch) {
+        queue_save(); /* a newer shutter release needs its own quiet window */
+        return;
+    }
+    if (s_prog.active || s1_photo_config_busy() || !s1_fs_media_try()) {
+        /* Bounded deferral only. Queue full or prolonged activity leaves
+         * RAM pending until the next normal close or explicit CORE save. */
+        if (save_retries) {
+            --save_retries;
+            queue_save();
+        }
+        return;
+    }
+    int rc = ui_flush_all_kv(0);
+    s1_fs_media_release();
+    if (rc != S1_KV_OK)
+        s1_ui_show_toast("配置未保存，请在 CORE 重试|Not saved. Retry in CORE", S1_UI_TOAST_WARN);
 }
 
 static uint16_t ui_collect_merged_float(int32_t hk_idx, const S1UiItem **out_ptrs,
@@ -664,9 +750,15 @@ static uint16_t ui_collect_merged_float(int32_t hk_idx, const S1UiItem **out_ptr
             continue;
         if (!r->float_en || r->float_hotkey != hk_idx)
             continue;
-        for (uint16_t i = 0u; i < r->desc->float_count && n < max_ptrs; ++i) {
-            if (r->desc->float_items[i].flags & S1_UI_FLAG_HIDDEN) continue;
-            if (out_ptrs)   out_ptrs[n]   = &r->desc->float_items[i];
+        int project = bar_film && bar_lut == r->desc->float_items;
+        int film = project && bar_value == 2;
+        unsigned count = film ? 5 : r->desc->float_count;
+        for (uint16_t i = 0u; i < count && n < max_ptrs; ++i) {
+            static const uint8_t film_rows[] = {1,0,2,5,3};
+            const S1UiItem *it = project && i == 1 ? &bar_mode :
+                film ? bar_film+film_rows[i] : &r->desc->float_items[i];
+            if (it->flags & S1_UI_FLAG_HIDDEN) continue;
+            if (out_ptrs)   out_ptrs[n]   = it;
             if (out_owners) out_owners[n] = p;
             n++;
         }
@@ -708,6 +800,7 @@ static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
     if (!s_global_float_en) return S1_KEY_PASS;
     if (hk_idx < 0 || hk_idx >= (int32_t)S1_UI_HOTKEY_OPT_COUNT) return S1_KEY_PASS;
 
+    bar_sync_mode();
     uint16_t cnt = ui_collect_merged_float(hk_idx, 0, 0, S1_UI_MAX_MERGED_ITEMS);
     if (cnt == 0u) return S1_KEY_PASS;
 
@@ -718,11 +811,11 @@ static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
     s_ui.mode = S1_UI_MODE_FLOAT;
     s_ui.disp_peek = 0u;
     s_ui.open_float_cnt++;
+    skin_mode_changed();
     s_confirm_item = 0;
     s_float_row2_focus = 0u;
     ui_reset_touch_state();
     s1_key_set_ui_intercept(0u);
-    skin_mode_changed();
     s1_ui_invalidate();
     return S1_KEY_CONSUME;
 }
@@ -786,6 +879,8 @@ static uint16_t menu_items(uint8_t depth, const S1UiItem **out_ptrs, uint16_t ma
         if (r->desc->main_items[i].flags & S1_UI_FLAG_HIDDEN) continue;
         out_ptrs[n++] = &r->desc->main_items[i];
     }
+    for (unsigned i = 0; i < attached_count && n < max_ptrs; ++i)
+        if (attached[i].parent == s_ui.active_tab) out_ptrs[n++] = &attached[i].row;
     if (r->desc->float_items && r->desc->float_count > 0u) {
         if (n < max_ptrs) out_ptrs[n++] = &r->inj_float_en;
         if (n < max_ptrs) out_ptrs[n++] = &r->inj_float_key;
@@ -848,9 +943,9 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
         uint16_t pcnt = s1_ui_picker_count(it);
         if (pcnt > 0u) {
             int32_t n = (int32_t)pcnt;
-            int32_t nv = (*it->u.picker.val + (dir > 0 ? 1 : -1) + n) % n;
-            *it->u.picker.val = nv;
-            if (it->u.picker.on_change) it->u.picker.on_change(nv);
+            int rank = bar_rank(it);
+            if (rank < 0 && dir < 0) rank = 0;
+            ui_commit_full_list_item(it,(rank + (dir > 0 ? 1 : -1) + n) % n);
         }
     } else if (it->type == S1_UI_INT && it->u.num.val) {
         int32_t step = it->u.num.step > 0 ? it->u.num.step : 1;
@@ -864,6 +959,7 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
         if (nv != *it->u.num.val) {
             *it->u.num.val = nv;
             if (it->u.num.on_change) it->u.num.on_change(nv);
+            if (s_ui.mode == S1_UI_MODE_FLOAT) bar_sync_mode();
         }
     }
     s_ui.dirty = 1u;
@@ -897,11 +993,24 @@ static void trigger_item(const S1UiItem *it) {
         s_nav[s_ui.nav_depth].entry = it;
         s_nav[s_ui.nav_depth].cursor = 0u;
         s_ui.nav_depth++;
+        optical_enter(it->u.subpage.page);
         s_ui.dirty = 1u;
     } else if (it->type == S1_UI_ACTION && it->u.action.on_trigger) {
+        if ((it->flags & S1_UI_FLAG_LOCAL) && !s1_key_local_confirm()) {
+            s_confirm_item = 0;
+            return;
+        }
         if ((it->flags & S1_UI_FLAG_CONFIRM) && s_confirm_item != it) {
+            /* A later explicit confirmation owns the prompt area. Acknowledge
+             * only the previous terminal ticket; do not retire PREP/RUN or a
+             * later completion published while this key was being handled. */
+            unsigned ticket = s1_ui_shutter_ticket();
+            if ((ticket & 7u) == S1_SHOT_DONE || (ticket & 7u) == S1_SHOT_ABORT)
+                __atomic_store_n(&shot_retired, ticket, __ATOMIC_RELEASE);
             s_confirm_item = it;
-            s1_ui_show_toast("再按一次 MENU/SET 确认|Press MENU/SET again to confirm", S1_UI_TOAST_WARN);
+            if (!(it->flags & S1_UI_FLAG_LOCAL))
+                s1_ui_show_toast("再按一次 MENU/SET 确认|Press MENU/SET again to confirm", S1_UI_TOAST_WARN);
+            s1_ui_invalidate();
             return;
         }
         s_confirm_item = 0;
@@ -971,6 +1080,13 @@ static void skin_text_key(uint16_t k, int row, int col) {
 static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     (void)ctx;
     if (ev->ev_type == S1_KEY_EV_RELEASE) {
+        if (ev->key_id == S1_KEY_ID_SHUTTER_HALF || ev->key_id == S1_KEY_ID_SHUTTER_FULL) {
+            if (save_pending) {
+                ++save_epoch;
+                queue_save();
+            }
+            return S1_KEY_PASS;
+        }
         if (ev->key_id != s_set_tail) return S1_KEY_PASS;
         if (!s1_key_is_phys_held(ev->key_id)) s_set_tail = 0;
         return S1_KEY_CONSUME;
@@ -985,6 +1101,8 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
         s_ui.dirty = 1u;
     }
     /* Hard input lockout while blocking progress modal is active (e.g. batch LUT cache build) */
+    if (s_prog.active && optical_visible && (ev->key_id == S1_KEY_ID_SHUTTER_HALF ||
+        ev->key_id == S1_KEY_ID_SHUTTER_FULL)) return S1_KEY_PASS;
     if (s_prog.active)
         return S1_KEY_CONSUME_ALL;
     if (s_ui.mode == S1_UI_MODE_CLOSED) return S1_KEY_PASS;
@@ -992,7 +1110,7 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     uint16_t k = ev->key_id;
     /* HALF/FULL shutter: close IMMEDIATELY and PASS to stock (zero capture delay!) */
     if (k == S1_KEY_ID_SHUTTER_HALF || k == S1_KEY_ID_SHUTTER_FULL) {
-        s1_ui_close();
+        ui_close(1);
         return S1_KEY_PASS;
     }
 
@@ -1000,6 +1118,17 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
         s_confirm_item = 0;
 
     const S1UiSkinOps *skin = ui_active_skin();
+    if (s_ui.mode == S1_UI_MODE_FLOAT && (k == S1_KEY_ID_FN3 || k == S1_KEY_ID_FN4)) {
+        if (ev->ev_type == S1_KEY_EV_PRESS && !s_ui.disp_peek) {
+            const S1UiItem *list[S1_UI_MAX_MERGED_ITEMS];
+            unsigned n = s1_ui_get_active_items(list,S1_UI_MAX_MERGED_ITEMS);
+            unsigned i = s1_ui_get_active_cursor();
+            S1UiQuick q;
+            if (i < n) bar_info(&q,list[i],k == S1_KEY_ID_FN3 ? S1_QUICK_FILTER : S1_QUICK_STAR);
+            s1_ui_invalidate();
+        }
+        return S1_KEY_CONSUME_ALL;
+    }
     if (skin && skin->menu_key_override) {
         int center = k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER;
         if (center && ev->ev_type != S1_KEY_EV_PRESS) return S1_KEY_CONSUME_ALL;
@@ -1026,6 +1155,13 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     const S1UiItem *focused = (cnt > 0u) ? items[cur] : 0;
 
     if (s_ui.mode == S1_UI_MODE_FLOAT) {
+        if ((k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) && s1_ui_bar_set_closes(items,cnt)) {
+            if (ev->ev_type == S1_KEY_EV_PRESS) {
+                s_set_tail = k;
+                s1_ui_close();
+            }
+            return S1_KEY_CONSUME_ALL;
+        }
         /* Unified 2-Row Float Mapping:
          *   Rear Control Wheel: ALWAYS equivalent to LEFT / RIGHT (CCW=LEFT, CW=RIGHT)
          *   Front/Rear Dials (ALWAYS active regardless of D-pad row focus):
@@ -1227,6 +1363,7 @@ static void touch_set_int_from_x(const S1UiItem *it, int32_t vx, int32_t bar_x, 
     if (nv != *it->u.num.val) {
         *it->u.num.val = nv;
         if (it->u.num.on_change) it->u.num.on_change(nv);
+        if (s_ui.mode == S1_UI_MODE_FLOAT) bar_sync_mode();
         s_ui.dirty = 1u;
     }
 }
@@ -1238,6 +1375,7 @@ static void touch_set_int_from_x(const S1UiItem *it, int32_t vx, int32_t bar_x, 
  * Returns 1 if touch was consumed (suppress stock), 0 to pass through to stock firmware. */
 __attribute__((noinline))
 int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t state2) {
+    (void)state2;
     if (s_prog.active) {
         ui_reset_touch_state();
         return 1;
@@ -1371,7 +1509,7 @@ int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t sta
                                (act->type == S1_UI_PICKER && act->u.picker.val)) {
                         uint16_t n_opts = (act->type == S1_UI_ENUM) ? act->u.enm.count : s1_ui_picker_count(act);
                         if (n_opts > 0u) {
-                            int32_t vi = (act->type == S1_UI_ENUM) ? *act->u.enm.val : *act->u.picker.val;
+                            int32_t vi = (act->type == S1_UI_ENUM) ? *act->u.enm.val : bar_rank(act);
                             if (vi < 0 || vi >= (int32_t)n_opts) vi = 0;
                             uint16_t max_vis = (n_opts > 4u) ? 4u : n_opts;
                             int32_t w0 = 0;
@@ -1393,8 +1531,7 @@ int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t sta
                                             *act->u.enm.val = target;
                                             if (act->u.enm.on_change) act->u.enm.on_change(target);
                                         } else {
-                                            *act->u.picker.val = target;
-                                            if (act->u.picker.on_change) act->u.picker.on_change(target);
+                                            ui_commit_full_list_item(act,target);
                                         }
                                         break;
                                     }
@@ -1685,6 +1822,8 @@ static void ui_on_online_manual_open(uint32_t mode, uint32_t flag) {
 #endif
 
 int s1_ui_init(void) {
+    save_pending = save_queued = 0;
+    ++save_epoch;
     ui_skin_shutdown();
     s_menu_position.valid = 0u;
     s_set_tail = 0;
@@ -1694,6 +1833,15 @@ int s1_ui_init(void) {
     s_ui.active_tab = 0u;
     s_ui.active_float_idx = 0u;
     s_ui.plugin_count = 0u;
+    attached_count = 0;
+    optical_visible = optical_lock = 0;
+    shutter_ui_init();
+    external_pages[0].event = 0;
+    external_pages[0].page = 0;
+    bar_lut = bar_film = 0;
+    filter_favorites = 0;
+    monitor_state = monitor_surface = 0;
+    monitor_reason = S1_MON_NO_OWNER; /* until Slot 0 registers or reports a dependency */
     s_ui.nav_depth = 0u;
     s_ui.global_float_en = 1u;
     s_ui.dirty = 0u;
@@ -1845,8 +1993,53 @@ void s1_ui_set_loading_owner(int32_t slot, const char *file_name) {
     ui_str_copy(s_loading_file, sizeof(s_loading_file), file_name ? file_name : "");
 }
 
+static int same_title(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+
+int s1_ui_attach_page(unsigned version, const char *parent, const S1UiPage *page) {
+    if (version != S1_UI_PAGE_V1 || !parent || !page || !page->title || !page->items ||
+        !page->count || page->count > S1_UI_MAX_MERGED_ITEMS || s_loading_slot < 0 ||
+        s_loading_slot >= (int32_t)S1_PLUGIN_MAX_SLOTS || !s_loading_file[0] ||
+        s_ui.plugin_count + attached_count >= S1_UI_MAX_PLUGINS ||
+        !(same_title(parent,"LUT") || same_title(parent,"UNLOCK") || same_title(parent,"TOOLS")))
+        return -1;
+    unsigned tab = 0;
+    while (tab < s_ui.plugin_count && !same_title(parent, s_plugins[tab].desc->tab_title)) ++tab;
+    if (tab == s_ui.plugin_count) return -1;
+    const S1UiPluginDesc *d = s_plugins[tab].desc;
+    unsigned n = d->main_count + (d->float_count ? 2 : 0);
+    for (unsigned i = 0; i < attached_count; ++i) {
+        if (attached[i].parent != tab) continue;
+        if (same_title(attached[i].row.label, page->title)) return -1;
+        ++n;
+    }
+    if (n >= S1_UI_MAX_MERGED_ITEMS) return -1;
+    /* Put Film before the monitoring pages, independent of load order. */
+    unsigned monitor = same_title(parent,"LUT") && (s_loading_slot == 1 || s_loading_slot == 2);
+    unsigned pos = attached_count;
+    if (!monitor && same_title(parent,"LUT")) {
+        for (unsigned i = 0; i < attached_count; ++i)
+            if (attached[i].monitor) { pos = i; break; }
+        for (unsigned i = attached_count; i > pos; --i) attached[i] = attached[i-1];
+    }
+    UiAttachment *a = &attached[pos];
+    a->monitor = monitor;
+    a->parent = tab;
+    a->kv = s1_kv_open_internal(s_loading_file, 0);
+    a->row.type = S1_UI_SUBPAGE;
+    a->row.label = page->title;
+    a->row.u.subpage.page = page;
+    if (a->kv >= 0) ui_persist_items_list(a->kv, &a->row, 1, 0, 0);
+    if (s_loading_slot == 7 && same_title(s_loading_file,"FILM_SIM.S1P"))
+        bar_attach(d,page);
+    ++attached_count;
+    return 0;
+}
+
 int s1_ui_register_plugin(const S1UiPluginDesc *desc) {
-    if (!desc || !desc->tab_title || s_ui.plugin_count >= S1_UI_MAX_PLUGINS)
+    if (!desc || !desc->tab_title || s_ui.plugin_count + attached_count >= S1_UI_MAX_PLUGINS)
         return -1;
 
     uint8_t idx = s_ui.plugin_count++;
@@ -1856,6 +2049,7 @@ int s1_ui_register_plugin(const S1UiPluginDesc *desc) {
     ui_str_copy(r->file_name, sizeof(r->file_name), s_loading_file[0] ? s_loading_file : desc->tab_title);
     r->kv = s1_kv_open_internal(r->file_name, 0u);
     r->desc = desc;
+    if (r->owner_slot == 0 && same_title(r->file_name,"LUT.S1P")) bar_bind(desc);
     r->float_en = desc->default_float_en ? 1 : 0;
     r->float_hotkey = default_hotkey_to_opt_idx(desc->default_hotkey);
     r->menu_cursor = 0u;
@@ -1888,20 +2082,32 @@ int s1_ui_register_plugin(const S1UiPluginDesc *desc) {
 }
 
 static uint32_t ui_now_tick_ms(void) {
-#ifdef S1_HOST_TEST
+#if defined(S1_HOST_TEST) && defined(S1_UI_TEST_TICK)
+    /* The joint display replay advances the UI clock on idle scans too. */
+    return S1_UI_TEST_TICK();
+#elif defined(S1_HOST_TEST)
     return s_last_tick;
 #else
     return *(const volatile uint32_t *)(uintptr_t)S1_RAM_UI_TICK;
 #endif
 }
 
-#define S1_RAM_MENU_DIRTY 0x026D22D8u /* Verified 03_program.bin @ 0x00584254 / 0x00584372 */
-
 static void ui_mark_menu_dirty_fast(void) {
     s_ui.dirty = 1u;
 #ifndef S1_HOST_TEST
     *(volatile uint32_t *)(uintptr_t)S1_RAM_MENU_DIRTY = 1u;
 #endif
+}
+
+/* Only uiTSK292 writes this shot request, before the stock display update.
+ * Same MC892 dirty word as the menu path; do not clear the stock pending
+ * acknowledgement or force a display call from CDU/PB1. */
+static int ui_request_shot_paint(void) {
+#ifndef S1_HOST_TEST
+    if (*(const volatile uint32_t *)(uintptr_t)S1_RAM_MENU_DIRTY) return 0;
+#endif
+    ui_mark_menu_dirty_fast();
+    return 1;
 }
 
 void s1_ui_show_toast(const char *msg, uint8_t kind) {
@@ -1968,11 +2174,13 @@ int s1_ui_get_progress(S1UiProgressState *out) {
         uint8_t *d = (uint8_t *)out;
         const uint8_t *s = (const uint8_t *)&s_prog;
         for (uint32_t i = 0u; i < (uint32_t)sizeof(s_prog); ++i) d[i] = s[i];
+        out->reserved = __atomic_load_n(&optical_visible, __ATOMIC_ACQUIRE);
     }
     return 1;
 }
 
 void s1_ui_invalidate(void) {
+    if (s_ui.mode == S1_UI_MODE_FLOAT) bar_sync_mode();
     s_ui.dirty = 1u;
 #ifndef S1_HOST_TEST
     typedef void (*fw_commit_ui_fn)(void);
@@ -2062,7 +2270,7 @@ static void restore_menu(void) {
 }
 
 void s1_ui_open_menu(void) {
-    if (s_ui.mode == S1_UI_MODE_MENU || (s_ui.mode != S1_UI_MODE_CLOSED && ui_active_skin())) return;
+    if (s_ui.mode != S1_UI_MODE_CLOSED) return;
     s_ui.mode = S1_UI_MODE_MENU;
     s_ui.disp_peek = 0u;
     s_ui.nav_depth = 0u;
@@ -2072,6 +2280,7 @@ void s1_ui_open_menu(void) {
     s_txt_cb = 0;
     s_txt_ctx = 0;
     restore_menu();
+    if (s_ui.nav_depth) optical_enter(s_nav[0].page);
     s_float_row2_focus = 0u;
     ui_reset_touch_state();
     s1_key_set_ui_intercept(1u);
@@ -2080,7 +2289,7 @@ void s1_ui_open_menu(void) {
     s1_ui_invalidate();
 }
 
-void s1_ui_close(void) {
+static void ui_close(int shutter) {
     if (s_ui.mode == S1_UI_MODE_CLOSED) return;
     if (s_ui.mode == S1_UI_MODE_MENU) {
         remember_menu();
@@ -2101,8 +2310,17 @@ void s1_ui_close(void) {
     for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) s_float_hk_cursor[k] = 0u;
     ui_reset_touch_state();
     s1_key_set_ui_intercept(s_prog.active ? 1u : 0u);
-    ui_flush_all_kv();
+    if (shutter) {
+        save_pending = 1;
+        save_retries = 2;
+    } else {
+        (void)ui_flush_all_kv(0);
+    }
     s1_ui_invalidate();
+}
+
+void s1_ui_close(void) {
+    ui_close(0);
 }
 
 int s1_ui_open_text_input(const char *title, const char *initial, uint8_t max_len,
@@ -2250,11 +2468,13 @@ static void uj_str(UiJsonWr *w, const char *s, int strip_pipe) {
 }
 
 static void uj_emit_items(UiJsonWr *w, const S1UiItem *items, uint16_t count,
-                          const char *pfx, uint8_t depth) {
+                          const char *pfx, uint8_t depth, unsigned tab) {
     uj_putc(w, '[');
     uint32_t emitted = 0u;
-    for (uint16_t i = 0u; i < count; ++i) {
-        const S1UiItem *it = &items[i];
+    for (unsigned i = 0; ; ++i) {
+        const UiAttachment *a = !depth && i >= count ? ui_attachment(tab, i-count) : 0;
+        if (i >= count && !a) break;
+        const S1UiItem *it = a ? &a->row : &items[i];
         if (it->flags & S1_UI_FLAG_HIDDEN) continue;
         if (w->pos + 128u >= w->cap) break;
 
@@ -2325,7 +2545,7 @@ static void uj_emit_items(UiJsonWr *w, const S1UiItem *items, uint16_t count,
             }
             if (depth < 2u) {
                 uj_puts(w, ",\"items\":");
-                uj_emit_items(w, it->u.subpage.page->items, it->u.subpage.page->count, ipath, (uint8_t)(depth + 1u));
+                uj_emit_items(w, it->u.subpage.page->items, it->u.subpage.page->count, ipath, (uint8_t)(depth + 1u), tab);
             }
         }
         uj_putc(w, '}');
@@ -2348,7 +2568,7 @@ uint32_t s1_ui_export_tree_json(char *buf, uint32_t cap) {
         uj_puts(&w, ",\"title\":"); uj_str(&w, rec->desc->tab_title, 1);
         uj_puts(&w, ",\"file\":");  uj_str(&w, rec->file_name, 0);
         uj_puts(&w, ",\"items\":");
-        uj_emit_items(&w, rec->desc->main_items, rec->desc->main_count, "", 0u);
+        uj_emit_items(&w, rec->desc->main_items, rec->desc->main_count, "", 0u, i);
         uj_putc(&w, '}');
     }
     uj_putc(&w, ']');
@@ -2356,12 +2576,12 @@ uint32_t s1_ui_export_tree_json(char *buf, uint32_t cap) {
     return w.pos;
 }
 
-static void ui_remote_persist(const S1UiPluginRec *rec, const S1UiItem *it, int32_t v) {
-    if (!rec || !it || !(it->flags & S1_UI_FLAG_PERSIST) || it->persist_id == 0u) return;
-    if (rec->kv == S1_KV_INVALID_HANDLE) return;
+static void ui_remote_persist(S1KvHandle kv, const S1UiItem *it, int32_t v) {
+    if (!it || !(it->flags & S1_UI_FLAG_PERSIST) || it->persist_id == 0u) return;
+    if (kv == S1_KV_INVALID_HANDLE) return;
     char key[16];
     make_persist_key(it->persist_id, key);
-    (void)s1_kv_set_i32(rec->kv, key, v);
+    (void)s1_kv_set_i32(kv, key, v);
 }
 
 int s1_ui_remote_invoke(uint32_t plugin_idx, const char *path, int32_t val) {
@@ -2369,6 +2589,7 @@ int s1_ui_remote_invoke(uint32_t plugin_idx, const char *path, int32_t val) {
     const S1UiPluginRec *rec = &s_plugins[plugin_idx];
     if (!rec->in_use || !rec->desc) return -1;
 
+    S1KvHandle kv = rec->kv;
     const S1UiItem *items = rec->desc->main_items;
     uint16_t count = rec->desc->main_count;
     const S1UiItem *target = 0;
@@ -2381,8 +2602,13 @@ int s1_ui_remote_invoke(uint32_t plugin_idx, const char *path, int32_t val) {
             idx = idx * 10u + (uint32_t)(*p - '0');
             p++;
         }
-        if (idx >= count || !items) return -3;
-        target = &items[idx];
+        if (idx < count && items) target = &items[idx];
+        else {
+            const UiAttachment *a = depth ? 0 : ui_attachment(plugin_idx, idx-count);
+            if (!a) return -3;
+            target = &a->row;
+            kv = a->kv;
+        }
         if (*p == '\0') break;
         if (*p != '.') return -2;
         p++;
@@ -2391,19 +2617,19 @@ int s1_ui_remote_invoke(uint32_t plugin_idx, const char *path, int32_t val) {
         count = target->u.subpage.page->count;
     }
 
-    if (!target || (target->flags & S1_UI_FLAG_DISABLED)) return -5;
+    if (!target || (target->flags & (S1_UI_FLAG_DISABLED | S1_UI_FLAG_LOCAL))) return -5;
 
     if (target->type == S1_UI_TOGGLE && target->u.toggle.val) {
         int32_t nv = val ? 1 : 0;
         *target->u.toggle.val = nv;
-        ui_remote_persist(rec, target, nv);
+        ui_remote_persist(kv, target, nv);
         if (target->u.toggle.on_change) target->u.toggle.on_change(nv);
     } else if (target->type == S1_UI_ENUM && target->u.enm.val && target->u.enm.count > 0u) {
         int32_t nv = val;
         if (nv < 0) nv = 0;
         if (nv >= (int32_t)target->u.enm.count) nv = (int32_t)target->u.enm.count - 1;
         *target->u.enm.val = nv;
-        ui_remote_persist(rec, target, nv);
+        ui_remote_persist(kv, target, nv);
         if (target->u.enm.on_change) target->u.enm.on_change(nv);
     } else if (target->type == S1_UI_PICKER && target->u.picker.val) {
         uint16_t cnt = target->u.picker.get_count
@@ -2414,14 +2640,14 @@ int s1_ui_remote_invoke(uint32_t plugin_idx, const char *path, int32_t val) {
         if (nv < 0) nv = 0;
         if (nv >= (int32_t)cnt) nv = (int32_t)cnt - 1;
         *target->u.picker.val = nv;
-        ui_remote_persist(rec, target, nv);
+        ui_remote_persist(kv, target, nv);
         if (target->u.picker.on_change) target->u.picker.on_change(nv);
     } else if (target->type == S1_UI_INT && target->u.num.val) {
         int32_t nv = val;
         if (nv < target->u.num.min) nv = target->u.num.min;
         if (nv > target->u.num.max) nv = target->u.num.max;
         *target->u.num.val = nv;
-        ui_remote_persist(rec, target, nv);
+        ui_remote_persist(kv, target, nv);
         if (target->u.num.on_change) target->u.num.on_change(nv);
     } else if (target->type == S1_UI_ACTION && target->u.action.on_trigger) {
         s_rtxt_pending = 0u;
@@ -2437,6 +2663,7 @@ int s1_ui_remote_invoke(uint32_t plugin_idx, const char *path, int32_t val) {
         return -7;
     }
 
+    if (s_ui.mode == S1_UI_MODE_FLOAT) bar_sync_mode();
     s1_ui_invalidate();
     return 0;
 }
@@ -2503,11 +2730,6 @@ static void skin_select_tab(uint8_t tab, uint8_t depth, int tab_focus) {
     s_ui.dirty = 1;
 }
 
-static void skin_commit(const S1UiItem *it, int32_t idx) {
-    if (it && !(it->flags & (S1_UI_FLAG_DISABLED | S1_UI_FLAG_HIDDEN)))
-        ui_commit_full_list_item(it, idx);
-}
-
 static void skin_row2(int active) { s_float_row2_focus = !!active; }
 static void skin_peek(void) { s_ui.disp_peek ^= 1; }
 static void skin_cancel(void) { s_confirm_item = 0; }
@@ -2536,8 +2758,9 @@ const S1UiSkinHost *ui_skin_host(void) {
         .select_tab = skin_select_tab, .set_cursor = set_active_cursor, .set_row2 = skin_row2,
         .peek = skin_peek, .cancel_confirm = skin_cancel, .set_picker = skin_picker,
         .text_key = skin_text_key, .trigger = trigger_item, .adjust = adjust_item,
-        .commit = skin_commit, .slider = touch_set_int_from_x,
-        .invalidate = s1_ui_invalidate, .close = s1_ui_close, .menu_path = skin_menu_path
+        .commit = ui_commit_full_list_item, .slider = touch_set_int_from_x,
+        .invalidate = s1_ui_invalidate, .close = s1_ui_close, .menu_path = skin_menu_path,
+        .quick = bar_info, .rank = bar_rank
     };
     return &host;
 }

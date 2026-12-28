@@ -53,7 +53,8 @@ def capture():
         exe = Path(tmp) / "frames"
         core = [ROOT / "firmware/core" / f"s1_{c}.c"
                 for c in ("key", "kv", "heap", "hook", "style", "photo", "sched", "fs", "lut_codec")]
-        subprocess.run([*flags, "-Wl,--gc-sections", *core, *objects, "-o", exe],
+        subprocess.run([*flags, "-Wl,--gc-sections", *core, *objects, "-DFO_RENDER_ONLY",
+                        ROOT / "features/film_optical/film_develop_ui.c", "-o", exe],
                        cwd=tmp, check=True)
 
         def run(*args):

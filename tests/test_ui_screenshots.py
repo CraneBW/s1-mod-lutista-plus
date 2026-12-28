@@ -269,15 +269,16 @@ class Screenshots(unittest.TestCase):
                         self.assertEqual(out.getpixel(xy), expected.getpixel((0, 0)))
 
     def test_fallback_menu(self):
-        for frames in self.frames.values():
+        for lang, frames in self.frames.items():
             menu = frames["builtin"][1]
             self.assertEqual(menu[0], "C 080a0eff 0 0 1024 682")
             self.assertEqual(menu, frames["declined"][1])
             self.assertEqual(menu, frames["unplugged"][1])
             self.assertEqual(frames["stock-full"][1][0], "C 010101ff 0 0 1024 682")
-            self.assertTrue(any("REMOTE > " in line for line in frames["stock-remote"][1]))
-            self.assertEqual([c.split()[-1] for c in menu if c.startswith("T ")][2:8],
-                             ["LUT", "UNLOCK", "TOOLS", "REMOTE", "BACKUP", "CORE"])
+            tabs = (["LUT", "扩展", "工具", "遥控", "备份", "系统"] if lang == "zh" else
+                    ["LUT", "UNLOCK", "TOOLS", "REMOTE", "BACKUP", "CORE"])
+            self.assertTrue(any(tabs[3] + " > " in line for line in frames["stock-remote"][1]))
+            self.assertEqual([c.split()[-1] for c in menu if c.startswith("T ")][2:8], tabs)
 
     def test_fallback_quick_bar(self):
         for frames in self.frames.values():

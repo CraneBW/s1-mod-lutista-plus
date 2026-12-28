@@ -28,6 +28,9 @@ LINUX_DIR = ROOT / "firmware/linux"
 TEST_DIR = ROOT / "firmware/tests"
 BUILD_DIR = ROOT / "build"
 SD_OUT = ROOT / "out/sd_card"
+OPTICAL = ROOT / "features/film_optical"
+HOST_CORE = [str(CORE_DIR / f"s1_{part}.c") for part in (
+    "hook", "kv", "key", "ui_mgr", "fs", "heap", "style", "photo", "lut_codec", "sched")]
 
 S1_DK_HDR_MAGIC = 0x4B443153
 S1_PLUGIN_HDR_MAGIC = 0x4C503153
@@ -82,16 +85,8 @@ def run_host_tests(name: str = "test_lutista_host") -> None:
     cmd = [
         "gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-DS1_HOST_TEST",
         f"-I{ABI_DIR}", f"-I{CORE_DIR}", f"-I{PLUG_DIR}", f"-I{BUILD_DIR}",
-        str(CORE_DIR / "s1_hook.c"),
-        str(CORE_DIR / "s1_kv.c"),
-        str(CORE_DIR / "s1_key.c"),
-        str(CORE_DIR / "s1_ui_mgr.c"),
-        str(CORE_DIR / "s1_fs.c"),
-        str(CORE_DIR / "s1_heap.c"),
-        str(CORE_DIR / "s1_style.c"),
-        str(CORE_DIR / "s1_photo.c"),
-        str(CORE_DIR / "s1_lut_codec.c"),
-        str(CORE_DIR / "s1_sched.c"),
+        *HOST_CORE,
+        "-DFO_RENDER_ONLY", str(OPTICAL / "film_develop_ui.c"),
         str(TEST_DIR / f"{name}.c"),
         "-o", str(bin_path),
     ]
@@ -110,16 +105,7 @@ def run_lut_host_tests() -> None:
     cmd = [
         "gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-DS1_HOST_TEST",
         f"-I{ABI_DIR}", f"-I{CORE_DIR}", f"-I{PLUG_DIR}",
-        str(CORE_DIR / "s1_hook.c"),
-        str(CORE_DIR / "s1_kv.c"),
-        str(CORE_DIR / "s1_key.c"),
-        str(CORE_DIR / "s1_ui_mgr.c"),
-        str(CORE_DIR / "s1_fs.c"),
-        str(CORE_DIR / "s1_heap.c"),
-        str(CORE_DIR / "s1_style.c"),
-        str(CORE_DIR / "s1_photo.c"),
-        str(CORE_DIR / "s1_lut_codec.c"),
-        str(CORE_DIR / "s1_sched.c"),
+        *HOST_CORE,
         str(TEST_DIR / "test_lut_plugin_host.c"),
         "-o", str(bin_path),
     ]
@@ -133,11 +119,7 @@ def run_unlock_host_tests() -> None:
     cmd = [
         "gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-DS1_HOST_TEST",
         f"-I{ABI_DIR}", f"-I{CORE_DIR}", f"-I{PLUG_DIR}",
-        str(CORE_DIR / "s1_hook.c"),
-        str(CORE_DIR / "s1_kv.c"),
-        str(CORE_DIR / "s1_key.c"),
-        str(CORE_DIR / "s1_ui_mgr.c"),
-        str(CORE_DIR / "s1_sched.c"),
+        *HOST_CORE,
         str(TEST_DIR / "test_unlock_plugin_host.c"),
         "-o", str(bin_path),
     ]
@@ -151,11 +133,7 @@ def run_tools_host_tests() -> None:
     cmd = [
         "gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-DS1_HOST_TEST",
         f"-I{ABI_DIR}", f"-I{CORE_DIR}", f"-I{PLUG_DIR}",
-        str(CORE_DIR / "s1_hook.c"),
-        str(CORE_DIR / "s1_kv.c"),
-        str(CORE_DIR / "s1_key.c"),
-        str(CORE_DIR / "s1_ui_mgr.c"),
-        str(CORE_DIR / "s1_sched.c"),
+        *HOST_CORE,
         str(TEST_DIR / "test_tools_plugin_host.c"),
         "-o", str(bin_path),
     ]
@@ -220,7 +198,9 @@ def build_blob(
     allow_neon: bool = False,
     max_stack: int = 1024,
 ) -> None:
-    cflags = CFLAGS_NEON if allow_neon else CFLAGS_SOFT
+    cflags = list(CFLAGS_NEON if allow_neon else CFLAGS_SOFT)
+    if name == "UI_STOCK":
+        cflags.append("-DFO_RENDER_ONLY")
     ld_path = BUILD_DIR / f"{name}.ld"
     elf_path = BUILD_DIR / f"{name}.elf"
     raw_path = BUILD_DIR / f"{name}.raw"
@@ -250,8 +230,8 @@ SECTIONS {{
 
     payload = raw_path.read_bytes()
     bss_size = get_bss_span(elf_path, base_va, len(payload))
-    if not payload or len(payload) + bss_size > max_size:
-        raise RuntimeError(f"{name}: size {len(payload)}+{bss_size} exceeds {max_size}")
+    if not payload or len(payload) + bss_size >= max_size:
+        raise RuntimeError(f"{name}: size {len(payload)}+{bss_size} must fit below {max_size}")
 
     entry_va = get_symbol_va(elf_path, entry_sym) | 1
     crc = zlib.crc32(payload) & 0xFFFFFFFF
@@ -529,7 +509,7 @@ def main() -> None:
 
     build_blob(
         name="UI_STOCK",
-        sources=[PLUG_DIR / "ui_stock_plugin.c"],
+        sources=[PLUG_DIR / "ui_stock_plugin.c", OPTICAL / "film_develop_ui.c"],
         base_va=S1_PLUGIN_ARENA_VA + 6 * S1_PLUGIN_SLOT_SIZE,
         max_size=S1_PLUGIN_SLOT_SIZE,
         entry_section=".text.plugin_init",

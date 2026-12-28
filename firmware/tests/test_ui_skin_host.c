@@ -116,6 +116,10 @@ static void test_menu_position(const S1UiSkinSdk *api, int stock) {
         s1_ui_set_loading_owner(6, "UI_STOCK.S1P");
         assert(!plugin_init(&api->base));
     }
+    /* Establish a clean KV snapshot. A first-ever save after shutter
+     * release writes the module defaults, unrelated to navigation. */
+    s1_ui_open_menu();
+    s1_ui_close();
     s1_ui_open_menu();
     assert(ui_skin_host()->state->plugin_count + 1 == 6 && s1_ui_is_tab_focused());
     menu_key_packet(K_RIGHT, 0);
@@ -154,7 +158,9 @@ static void test_menu_position(const S1UiSkinSdk *api, int stock) {
     uint16_t cursor = 0;
     assert(ui_skin_host()->picker(&cursor) == &leaf_rows[9] && cursor == 15);
     menu_key_packet(K_UP, 0);
+    unsigned before_half = writes;
     menu_key_packet(K_HALF, K_HALF);
+    assert(writes == before_half);
     assert(ui_skin_host()->state->mode == S1_UI_MODE_CLOSED);
     unsigned old_writes = writes;
     nav_tick += 100;
