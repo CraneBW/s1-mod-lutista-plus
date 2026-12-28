@@ -1777,7 +1777,7 @@ static uint32_t tf_u32_app(char *dst, uint32_t pos, uint32_t cap, uint32_t v) {
 }
 
 static uint32_t tf_hex8_app(char *dst, uint32_t pos, uint32_t cap, uint32_t v) {
-    static const char k_hex[16] = "0123456789ABCDEF";
+    static const char k_hex[] = "0123456789ABCDEF";
     for (int sh = 28; sh >= 0 && pos + 1u < cap; sh -= 4)
         dst[pos++] = k_hex[(v >> sh) & 0xFu];
     if (cap > 0u) dst[pos] = '\0';

@@ -1654,7 +1654,7 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
                     p = append_str(buf, p, cap, "x");
                     p = append_u32(buf, p, cap, pst.last_err_h);
                     p = append_str(buf, p, cap, "@");
-                    static const char k_hx[16] = "0123456789ABCDEF";
+                    static const char k_hx[] = "0123456789ABCDEF";
                     for (int sh = 28; sh >= 0 && p + 1u < cap; sh -= 4)
                         buf[p++] = k_hx[(pst.last_err_y_dma >> sh) & 0xFu];
                     if (cap > 0u) buf[p] = '\0';

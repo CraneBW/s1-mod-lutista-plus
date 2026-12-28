@@ -206,7 +206,7 @@ typedef struct TxtWriter {
 static void tw_putc(TxtWriter *w, char c) { if (w->pos + 1u < w->cap) w->buf[w->pos++] = c; }
 static void tw_puts(TxtWriter *w, const char *s) { while (*s) tw_putc(w, *s++); }
 static void tw_hex32(TxtWriter *w, uint32_t v) {
-    static const char hex[16] = "0123456789ABCDEF";
+    static const char hex[] = "0123456789ABCDEF";
     tw_puts(w, "0x");
     for (int sh = 28; sh >= 0; sh -= 4) tw_putc(w, hex[(v >> sh) & 0xFu]);
 }
@@ -643,8 +643,8 @@ static void service_bridge_rpc(volatile S1BridgeCtrl *ctrl) {
                 uint32_t hits[4];
                 uint32_t nhits = 0u;
                 uint32_t scan_off = 0u;
-                static const char k_pfx[12] = "<xmp:Rating>";
-                static const char k_sfx[13] = "</xmp:Rating>";
+                static const char k_pfx[] = "<xmp:Rating>";
+                static const char k_sfx[] = "</xmp:Rating>";
                 while (scan_off < 131072u && nhits < 4u) {
                     uint32_t want = 131072u - scan_off;
                     if (want > rcap) want = rcap;
