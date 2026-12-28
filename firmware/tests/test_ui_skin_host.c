@@ -9,6 +9,11 @@
 
 extern int s1_ui_init(void);
 extern void s1_ui_set_loading_owner(int32_t, const char *);
+extern int s1_ui_on_touch(uint16_t, uint16_t, uint16_t, uint16_t);
+extern int s1_ui_is_tab_focused(void);
+extern const char *s1_ui_get_toast(uint8_t *);
+extern void s1_kv_host_set_io(int (*rd)(const char *, uint8_t *, uint32_t, uint32_t *),
+                              int (*wr)(const char *, const uint8_t *, uint32_t));
 static int32_t enabled = 1;
 static const S1UiItem items[] = {
     {.type = S1_UI_TOGGLE, .label = "LUT", .u.toggle = {&enabled, 0}}
@@ -35,6 +40,211 @@ static void press_set(uint32_t tick) {
     uint32_t pkt[22] = {0x10, 0x10};
     s1_key_process_packet(pkt, tick, S1_KEY_SCOPE_LIVEVIEW);
     assert(!pkt[1] && enabled == 1);
+}
+
+/* Exercise the same button packets and touch window as the camera. */
+enum { K_RIGHT = 0x02, K_UP = 0x04, K_DOWN = 0x08, K_SET = 0x10, K_BACK = 0x80, K_HALF = 0x100 };
+static uint32_t nav_tick;
+static unsigned writes, actions, texts, choices;
+static int32_t chosen;
+static S1UiItem root_rows[4], middle_rows[12], leaf_rows[12];
+static S1UiPage leaf = {"Leaf", leaf_rows, 12}, middle = {"Middle", middle_rows, 12};
+static S1UiPage replacement = {"Replacement", 0, 0};
+
+static int kv_write(const char *name, const uint8_t *buf, uint32_t n) {
+    (void)name; (void)buf; (void)n;
+    ++writes;
+    return 0;
+}
+
+static uint16_t choice_count(void *ctx) { (void)ctx; return choices; }
+static int confirm_action(void *ctx) { (void)ctx; ++actions; return 0; }
+static void text_done(int yes, const char *value, void *ctx) {
+    (void)yes; (void)value; (void)ctx;
+    ++texts;
+}
+
+static void menu_key_packet(unsigned mask, unsigned remaining) {
+    uint32_t pkt[22] = {mask, mask};
+    uint8_t scope = ui_skin_host()->state->mode == S1_UI_MODE_MENU ? S1_KEY_SCOPE_MENU : S1_KEY_SCOPE_LIVEVIEW;
+    s1_key_process_packet_ex(pkt, ++nav_tick, scope, 1);
+    assert(pkt[1] == remaining);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[3] = mask;
+    s1_key_process_packet_ex(pkt, ++nav_tick, scope, 1);
+}
+
+static void menu_row(uint8_t tab, uint8_t depth, const S1UiItem *selected) {
+    const S1UiRuntimeState *state = ui_skin_host()->state;
+    assert(state->mode == S1_UI_MODE_MENU && state->active_tab == tab && state->nav_depth == depth);
+    const S1UiItem *rows[UI_CAP];
+    unsigned n = ui_skin_host()->items(rows, UI_CAP), cursor = ui_skin_host()->cursor();
+    assert(cursor < n && rows[cursor] == selected);
+}
+
+static void test_menu_position(const S1UiSkinSdk *api, int stock) {
+    static S1UiItem unlock_rows[8];
+    static const S1UiPluginDesc unlock = {
+        .tab_title = "UNLOCK", .main_items = unlock_rows, .main_count = 8,
+    };
+    static const S1UiPluginDesc tools = {
+        .tab_title = "TOOLS", .main_items = root_rows, .main_count = 4,
+    };
+    root_rows[2] = (S1UiItem){.type = S1_UI_SUBPAGE, .label = "Middle", .u.subpage = {&middle, 0}};
+    middle_rows[9] = (S1UiItem){.type = S1_UI_SUBPAGE, .label = "Leaf", .u.subpage = {&leaf, 0}};
+    leaf_rows[9] = (S1UiItem){.type = S1_UI_PICKER, .label = "List",
+        .u.picker = {.val = &chosen, .get_count = choice_count}};
+    leaf_rows[10] = (S1UiItem){.type = S1_UI_ACTION, .label = "Confirm",
+        .flags = S1_UI_FLAG_CONFIRM, .u.action = {0, confirm_action, 0}};
+    choices = 16;
+    chosen = 15;
+    leaf.count = 12;
+    s1_kv_host_set_io(0, kv_write);
+    s1_kv_init(0);
+    assert(!s1_key_init() && !s1_ui_init());
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&desc) == 0);
+    s1_ui_set_loading_owner(1, "UNLOCK.S1P");
+    assert(s1_ui_register_plugin(&unlock) == 1);
+    s1_ui_set_loading_owner(2, "TOOLS.S1P");
+    assert(s1_ui_register_plugin(&tools) == 2);
+    s1_ui_set_loading_owner(3, "REMOTE.S1P");
+    assert(s1_ui_register_plugin(&tools) == 3);
+    s1_ui_set_loading_owner(4, "BACKUP.S1P");
+    assert(s1_ui_register_plugin(&tools) == 4);
+    if (stock) {
+        s1_ui_set_loading_owner(6, "UI_STOCK.S1P");
+        assert(!plugin_init(&api->base));
+    }
+    s1_ui_open_menu();
+    assert(ui_skin_host()->state->plugin_count + 1 == 6 && s1_ui_is_tab_focused());
+    menu_key_packet(K_RIGHT, 0);
+    if (stock) {
+        menu_key_packet(K_SET, 0);
+        menu_key_packet(K_SET, 0);
+        menu_key_packet(K_DOWN, 0);
+        menu_row(1, 0, &unlock_rows[1]);
+        s1_ui_close();
+        unlock_rows[1].flags = S1_UI_FLAG_DISABLED;
+        s1_ui_open_menu();
+        menu_row(1, 0, &unlock_rows[0]); /* keep Video even though Cards has a closer flat row */
+        assert(s_group[1] == VIDEO);
+        menu_key_packet(K_BACK, 0);
+        menu_key_packet(K_BACK, 0);
+        unlock_rows[1].flags = 0;
+    }
+    menu_key_packet(K_RIGHT, 0);
+    if (stock) {
+        menu_key_packet(K_SET, 0);
+        menu_key_packet(K_DOWN, 0);
+        menu_key_packet(K_HALF, K_HALF);
+        s1_ui_open_menu();
+        assert(s_focus == UI_GROUP && s_group[2] == FOCUS);
+        menu_key_packet(K_SET, 0);
+    } else {
+        for (int i = 0; i < 3; ++i) menu_key_packet(K_DOWN, 0);
+    }
+    menu_row(2, 0, &root_rows[2]);
+    menu_key_packet(K_SET, 0);
+    for (int i = 0; i < 3; ++i) menu_key_packet(K_UP, 0);
+    menu_key_packet(K_SET, 0);
+    for (int i = 0; i < 3; ++i) menu_key_packet(K_UP, 0);
+    menu_row(2, 2, &leaf_rows[9]);
+    menu_key_packet(K_SET, 0);
+    uint16_t cursor = 0;
+    assert(ui_skin_host()->picker(&cursor) == &leaf_rows[9] && cursor == 15);
+    menu_key_packet(K_UP, 0);
+    menu_key_packet(K_HALF, K_HALF);
+    assert(ui_skin_host()->state->mode == S1_UI_MODE_CLOSED);
+    unsigned old_writes = writes;
+    nav_tick += 100;
+    open_bar(nav_tick);
+    nav_tick += 100;
+    menu_key_packet(K_DOWN, 0);
+    menu_key_packet(K_BACK, 0);
+    choices = 12;
+    middle_rows[0].flags = leaf_rows[0].flags = S1_UI_FLAG_HIDDEN;
+    s1_ui_open_menu();
+    menu_row(2, 2, &leaf_rows[9]);
+    assert(ui_skin_host()->cursor() == 8); /* same row, not the old flat index */
+    assert(ui_skin_host()->picker(&cursor) == &leaf_rows[9] && cursor == 11 && chosen == 15);
+    /* Tap the first visible choice of the recentered (7 or 8 row) window. */
+    assert(s1_ui_on_touch(325, 81, 1, 0) && s1_ui_on_touch(325, 81, 2, 0));
+    assert(!ui_skin_host()->picker(0) && chosen == (stock ? 4 : 5));
+    assert(writes == old_writes);
+
+    menu_key_packet(K_SET, 0);
+    s1_ui_close();
+    choices = 0;
+    s1_ui_open_menu();
+    menu_row(2, 2, &leaf_rows[9]);
+    assert(!ui_skin_host()->picker(0));
+    choices = 12;
+    menu_key_packet(K_SET, 0);
+    s1_ui_close();
+    leaf_rows[9].flags = S1_UI_FLAG_DISABLED;
+    s1_ui_open_menu();
+    menu_row(2, 2, &leaf_rows[10]);
+    assert(!ui_skin_host()->picker(0));
+
+    menu_key_packet(K_SET, 0);
+    assert(ui_skin_host()->confirming(&leaf_rows[10]) && !actions);
+    menu_key_packet(K_HALF, K_HALF);
+    s1_ui_open_menu();
+    menu_row(2, 2, &leaf_rows[10]);
+    assert(!ui_skin_host()->confirming(&leaf_rows[10]) && !s1_ui_get_toast(0));
+    menu_key_packet(K_SET, 0);
+    assert(!actions);
+    assert(!s1_ui_open_text_input("Name", "INPUT", 15, text_done, 0));
+    menu_key_packet(K_HALF, K_HALF);
+    leaf.count = 10; /* old row is gone, and its nearest predecessor is disabled */
+    s1_ui_open_menu();
+    menu_row(2, 2, &leaf_rows[8]);
+    assert(!texts && !ui_skin_host()->text_input(0, 0, 0, 0, 0) && !ui_skin_host()->picker(0));
+
+    if (stock) {
+        s1_ui_close();
+        s1_deinit_run_owner(6, S1_DEINIT_ROLLBACK);
+        assert(!ui_active_skin());
+        s1_ui_open_menu();
+        menu_row(2, 2, &leaf_rows[8]);
+        /* Re-register on the live built-in page, not a fresh tab. */
+        assert(!plugin_init(&api->base));
+        UiMenu projection;
+        ui_project(&projection);
+        assert(projection.parent == &middle_rows[9] && *anchor() == &leaf_rows[8]);
+    }
+    menu_key_packet(K_BACK, 0);
+    menu_row(2, 1, &middle_rows[9]);
+    menu_key_packet(K_SET, 0);
+    s1_ui_close();
+    middle_rows[9].u.subpage.page = &replacement;
+    s1_ui_open_menu();
+    menu_row(2, 1, &middle_rows[9]); /* never resume the replacement page */
+    middle_rows[9].u.subpage.page = &leaf;
+    menu_key_packet(K_SET, 0);
+    s1_ui_close();
+    middle_rows[9].flags = S1_UI_FLAG_DISABLED;
+    s1_ui_open_menu();
+    menu_row(2, 1, &middle_rows[10]);
+    s1_ui_close();
+    root_rows[2].flags = S1_UI_FLAG_HIDDEN;
+    s1_ui_open_menu();
+    menu_row(2, 0, &root_rows[3]);
+    s1_ui_close();
+
+    assert(!s1_key_init() && !s1_ui_init() && !ui_active_skin());
+    s1_ui_open_menu();
+    assert(s1_ui_is_tab_focused() && !ui_skin_host()->state->active_tab && !ui_skin_host()->state->nav_depth &&
+           !ui_skin_host()->cursor() && !ui_skin_host()->picker(0));
+    s1_ui_close();
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&desc) == 0);
+    s1_ui_open_menu();
+    assert(ui_skin_host()->state->active_tab == 1 && !strcmp(ui_skin_host()->tab_title(1), "CORE"));
+    s1_ui_close();
+    middle_rows[0].flags = leaf_rows[0].flags = root_rows[2].flags = 0;
+    puts(stock ? "[PASS] test_menu_position_stock" : "[PASS] test_menu_position_builtin");
 }
 
 int main(void) {
@@ -111,5 +321,16 @@ int main(void) {
     assert(!ui_active_skin());
     assert(!s1_ui_init() && !ui_active_skin());
     puts("[PASS] test_skin_dram_sleep_and_wake");
+
+    /* New skin may still be loaded by an ABI-1 host without the tail. */
+    incomplete = *ui_skin_host();
+    incomplete.struct_size = offsetof(S1UiSkinHost, menu_path);
+    incomplete.menu_path = 0;
+    api.ui_skin_host = partial;
+    assert(!plugin_init(&api.base));
+    ui_unregister_skin(6);
+    api.ui_skin_host = ui_skin_host;
+    test_menu_position(&api, 0);
+    test_menu_position(&api, 1);
     return 0;
 }
