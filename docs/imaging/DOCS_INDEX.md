@@ -9,7 +9,7 @@
 | [扩展 SDK](../../firmware/abi/s1_imaging_abi.h) 和 [页面注册](../../firmware/core/s1_ui_mgr.c) | 保持旧 SDK 前缀，按结构长度判断服务。附加页保存自己的设置，不增加一级页签 |
 | [照片分派](../../firmware/core/s1_photo.c) 和 [LUT 提供方](../../firmware/plugins/lut_plugin.c) | LUT 与胶片互斥，照片处理中拒绝配置替换。旧版 .S1L 的读取兼容性与新生成文件的校验 |
 | [独立胶片引擎](../../features/film_optical/README.md) 和 [设备端胶片模块](../../firmware/plugins/film_sim_plugin.c) | 日常调色、光谱模型、外置配方、缓存和单张冲印 |
-| [长按分派](../../firmware/core/s1_key.c)、[光学接口](../../firmware/abi/s1_optical_abi.h) 和 [菜单](../../firmware/core/s1_ui_mgr.c) | 快捷键沿用浮窗九项映射，检查按键冲突和配置恢复。旧版插件不显示预约键 |
+| [长按分派](../../firmware/core/s1_key.c)、[光学接口](../../firmware/abi/s1_optical_abi.h) 和 [菜单](../../firmware/core/s1_ui_mgr.c) | 快捷键沿用浮窗九项映射，检查按键冲突、系统与 LUT 总开关同步和配置恢复。旧版插件不显示预约键 |
 | [按键测试](../../firmware/tests/test_lutista_host.c) 和 [冲印测试](../../firmware/tests/test_film_controls.c) | 构建时检查长按和松手、取景限制、预约与取消、准备任务复用、拍摄后保护 |
 | [快门状态机](../../firmware/plugins/film_shutter.h) 和 [冲洗画面](../../firmware/core/s1_ui_film_strip.h) | 配方变动、自动准备、显式预约、单次消费和结果提示 |
 | [EI](../../firmware/plugins/unlock_monitor.h) 和 [伪色与构图](../../firmware/plugins/tools_monitor.h) | 分别发布参数，互不清空对方的选择 |
