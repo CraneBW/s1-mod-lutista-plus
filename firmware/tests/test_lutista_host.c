@@ -365,11 +365,15 @@ static void test_develop_hotkey(void) {
     host->adjust(assist_en, 1, 0); /* but enabling it is rejected */
     assert(*assist->u.picker.val == 2 && !*assist_en->u.toggle.val);
     host->select_tab(2, 0, 0);
-    const S1UiItem *global = develop_find("全局 Live View 浮窗总开关|Global Quick Float");
+    const S1UiItem *global = develop_find("浮窗总开关|Global Quick Float");
     host->adjust(global, 1, 0);
     host->select_tab(1, 0, 0);
     host->adjust(assist_en, 1, 0);
     assert(*assist_en->u.toggle.val); /* global off: Assist can't fire */
+    host->select_tab(0, 0, 0);
+    assert(develop_find("浮窗总开关|Global Quick Float") == global);
+    host->adjust(global, 1, 0); /* LUT entry must reject the same conflict */
+    assert(!host->state->global_float_en && strstr(s1_ui_get_toast(0), "不能相同"));
     host->select_tab(2, 0, 0);
     host->adjust(global, 1, 0);
     assert(!host->state->global_float_en && strstr(s1_ui_get_toast(0), "不能相同"));
@@ -484,6 +488,127 @@ static void test_develop_hotkey(void) {
     printf("[PASS] Develop hotkey: nine bindings, conflicts, KV, physical hold, release and capacity\n");
 }
 
+static const char *const float_peers[] = {"TOOLS.S1P", "REMOTE.S1P"};
+
+static void boot_wb_joy_config(void) {
+    s1_kv_init(0);
+    assert(!s1_key_init() && !s1_ui_init());
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&G_LUT_DESC) == 0);
+    for (unsigned i = 0; i < 2; ++i) {
+        s1_ui_set_loading_owner(i + 1, float_peers[i]);
+        assert(s1_ui_register_plugin(&G_AST_DESC) == (int)i + 1);
+    }
+    s1_ui_set_loading_owner(7, "FILM_SIM.S1P");
+    assert(!s1_ui_attach_page(S1_UI_PAGE_V1, "LUT", &develop_page));
+    assert(!s1_optical_v1.bind(&develop_page, develop_page_event));
+    assert(!s1_optical_v1.bind_develop_key(&develop_page, develop_test_action));
+    s1_ui_set_loading_owner(-1, 0);
+}
+
+static uint32_t wb_joy_packet(unsigned tick, unsigned bank, uint32_t held,
+                             uint32_t press, uint32_t repeat, uint32_t release) {
+    uint32_t pkt[22] = {0};
+    pkt[bank] = held;
+    pkt[bank+1] = press;
+    pkt[bank+2] = repeat;
+    pkt[bank+3] = release;
+    s1_key_process_packet_ex(pkt, tick, S1_KEY_SCOPE_LIVEVIEW, 1);
+    return pkt[bank+1];
+}
+
+static void test_restored_wb_float(void) {
+    enum { WB = 0x1000000, JOY = 0x10, JOY_BANK = 8 };
+    const S1UiSkinHost *host = ui_skin_host();
+    const S1UiItem *rows[32];
+    mock_fs_reset();
+    s1_kv_host_set_io(mock_fs_read, mock_fs_write);
+    s1_kv_init(0);
+    S1KvHandle core = s1_kv_open_internal(S1_KV_SYS_MOD_NAME, 1);
+    S1KvHandle lut = s1_kv_open_internal("LUT.S1P", 0);
+    assert(!s1_kv_set_i32(core, "_g_flt", 0) && !s1_kv_set_i32(core, "_dev_hk", 9));
+    assert(!s1_kv_set_i32(lut, "_flt_en", 1) && !s1_kv_set_i32(lut, "_flt_hk", 4));
+    for (unsigned i = 0; i < 2; ++i) {
+        S1KvHandle peer = s1_kv_open_internal(float_peers[i], 0);
+        assert(!s1_kv_set_i32(peer, "_flt_en", 0));
+    }
+    assert(!s1_kv_flush());
+
+    develop_calls = 0;
+    boot_wb_joy_config();
+    assert(!host->state->global_float_en && !s1_ui_get_toast(0));
+    assert(s1_key_get_state()->active_hooks == 2); /* UI interceptor and Develop, no Float */
+    assert(wb_joy_packet(10, 0, WB, WB, 0, 0) == WB);
+    wb_joy_packet(50, 0, WB, 0, WB, 0);
+    wb_joy_packet(51, 0, 0, 0, 0, WB);
+    assert(!host->state->open_float_cnt && !develop_calls);
+    assert(!wb_joy_packet(100, JOY_BANK, JOY, JOY, 0, 0));
+    wb_joy_packet(140, JOY_BANK, 0, 0, 0, JOY);
+    assert(develop_calls == 1 && !host->state->open_float_cnt);
+
+    s1_ui_open_menu();
+    unsigned n = host->items(rows, 32);
+    assert(n == G_LUT_DESC.main_count + 1u + 4u); /* Film subpage and four shortcuts */
+    const S1UiItem *global = rows[n-4], *local = rows[n-3], *key = rows[n-2], *dev = rows[n-1];
+    assert(global == host->module(3, 0)->main_items);
+    assert(!*global->u.toggle.val && *local->u.toggle.val &&
+           *key->u.picker.val == 4 && *dev->u.picker.val == 9);
+    host->trigger(local);
+    host->trigger(local);
+    assert(*local->u.toggle.val && !strcmp(s1_ui_get_toast(0), "浮窗总开关已关闭|Global Quick Float is OFF"));
+    host->commit(key, 5);
+    assert(*key->u.picker.val == 5 && !strcmp(s1_ui_get_toast(0), "浮窗总开关已关闭|Global Quick Float is OFF"));
+    host->commit(key, 4);
+    assert(!*global->u.toggle.val && s1_key_get_state()->active_hooks == 2);
+
+    host->trigger(global); /* explicitly enable via the LUT entry */
+    assert(host->state->global_float_en && s1_key_get_state()->active_hooks == 3);
+    host->select_tab(3, 0, 0);
+    assert(host->items(rows, 32) && rows[0] == global && *rows[0]->u.toggle.val);
+    host->close(); /* flush to the mock card, then recreate KV, key and UI state */
+    boot_wb_joy_config();
+    assert(host->state->global_float_en && s1_key_get_state()->active_hooks == 3);
+    s1_ui_open_menu();
+    n = host->items(rows, 32);
+    assert(*rows[n-4]->u.toggle.val && *rows[n-3]->u.toggle.val &&
+           *rows[n-2]->u.picker.val == 4 && *rows[n-1]->u.picker.val == 9);
+    host->close();
+
+    assert(!wb_joy_packet(200, 0, WB, WB, 0, 0));
+    assert(wb_joy_packet(239, 0, 0, 0, 0, WB) == WB);
+    assert(!wb_joy_packet(250, JOY_BANK, JOY, JOY, 0, 0));
+    assert(wb_joy_packet(289, JOY_BANK, 0, 0, 0, JOY) == JOY);
+    assert(!wb_joy_packet(300, 0, WB, WB, 0, 0));
+    wb_joy_packet(339, 0, WB, 0, WB, 0);
+    assert(host->state->mode == S1_UI_MODE_CLOSED && develop_calls == 1);
+    wb_joy_packet(340, 0, WB, 0, WB, 0);
+    assert(host->state->mode == S1_UI_MODE_FLOAT && host->state->active_float_idx == 0 &&
+           host->state->open_float_cnt == 1 && develop_calls == 1);
+    assert(host->items(rows, 32) == G_LUT_DESC.float_count);
+    wb_joy_packet(341, 0, 0, 0, 0, WB);
+    host->close();
+    assert(!wb_joy_packet(400, JOY_BANK, JOY, JOY, 0, 0));
+    wb_joy_packet(439, JOY_BANK, JOY, 0, JOY, 0);
+    assert(develop_calls == 1 && host->state->mode == S1_UI_MODE_CLOSED);
+    wb_joy_packet(440, JOY_BANK, JOY, 0, JOY, 0);
+    wb_joy_packet(441, JOY_BANK, 0, 0, 0, JOY);
+    assert(develop_calls == 2 && host->state->mode == S1_UI_MODE_CLOSED && host->state->open_float_cnt == 1);
+    /* A reset in the same process must not inherit an old OFF setting. */
+    s1_ui_open_menu();
+    host->trigger(global);
+    assert(!host->state->global_float_en);
+    host->close();
+    mock_fs_reset();
+    boot_wb_joy_config();
+    assert(host->state->global_float_en && *host->module(3, 0)->main_items[0].u.toggle.val);
+    assert(!wb_joy_packet(500, 0, 0x80000, 0x80000, 0, 0));
+    wb_joy_packet(540, 0, 0, 0, 0, 0x80000);
+    assert(host->state->mode == S1_UI_MODE_FLOAT && host->state->active_float_idx == 0);
+    host->close();
+    puts("[PASS] Fresh settings after OFF: master defaults ON, Fn1 opens LUT");
+    puts("[PASS] Saved Global OFF / WB Float / joystick Develop: recovery via LUT, KV reload, short/long routing");
+}
+
 static void test_lutista_ui_e2e(void) {
     mock_fs_reset();
     s1_kv_host_set_io(mock_fs_read, mock_fs_write);
@@ -535,10 +660,10 @@ static void test_lutista_ui_e2e(void) {
     assert(s1_ui_get_state()->mode == S1_UI_MODE_CLOSED);
     assert((pkt[1] & 0x00000100u) != 0u); /* Zero-latency passthrough! */
 
-    /* 2. Menu Main Panel: auto-injected float controls (5 main + 2 injected = 7 items) */
+    /* 2. Menu Main Panel: auto-injected float controls (5 main + 3 injected = 8 items) */
     s1_ui_open_menu();
     const S1UiItem *items[16];
-    assert(s1_ui_get_active_items(items, 16u) == 7u);
+    assert(s1_ui_get_active_items(items, 16u) == 8u);
 
     /* Top Tab Bar default focus on entry: opens on Tab Bar -> RIGHT switches to ASSIST(1) -> LEFT back to LUT(0) -> DOWN enters row 0 -> UP returns to Tab Bar -> DOWN back to row 0! */
     assert(s1_ui_is_tab_focused() == 1 && s1_ui_get_state()->active_tab == 0u);
@@ -588,20 +713,21 @@ static void test_lutista_ui_e2e(void) {
     /* Hotkey full-page S1_UI_PICKER & conflict detection:
      * Open picker via RIGHT (or SET), DOWN->Fn2, BACK cancels without conflict;
      * reopen via SET, DOWN->Fn2, SET applies Fn2(1) -> warns conflict with ASSIST! */
-    send_press(0x00000008u, 0u, 69u, S1_KEY_SCOPE_MENU); /* idx 5 inj_float_en */
-    send_press(0x00000008u, 0u, 70u, S1_KEY_SCOPE_MENU); /* idx 6 inj_float_key (S1_UI_PICKER) */
-    assert(items[6]->type == S1_UI_PICKER);
+    send_press(0x00000008u, 0u, 69u, S1_KEY_SCOPE_MENU); /* idx 5 global float */
+    send_press(0x00000008u, 0u, 69u, S1_KEY_SCOPE_MENU); /* idx 6 inj_float_en */
+    send_press(0x00000008u, 0u, 70u, S1_KEY_SCOPE_MENU); /* idx 7 inj_float_key (S1_UI_PICKER) */
+    assert(items[7]->type == S1_UI_PICKER);
     send_press(0x00000002u, 0u, 70u, S1_KEY_SCOPE_MENU); /* RIGHT expands full-list hotkey picker */
-    assert(s1_ui_get_active_picker(&pcur) == items[6] && pcur == 0u);
+    assert(s1_ui_get_active_picker(&pcur) == items[7] && pcur == 0u);
     send_press(0x00000008u, 0u, 70u, S1_KEY_SCOPE_MENU); /* DOWN -> cursor 1 (Fn2) */
-    assert(s1_ui_get_active_picker(&pcur) == items[6] && pcur == 1u);
+    assert(s1_ui_get_active_picker(&pcur) == items[7] && pcur == 1u);
     send_press(0x00000080u, 0u, 70u, S1_KEY_SCOPE_MENU); /* BACK cancels without applying */
-    assert(s1_ui_get_active_picker(0) == 0 && *items[6]->u.picker.val == 0);
+    assert(s1_ui_get_active_picker(0) == 0 && *items[7]->u.picker.val == 0);
     send_press(0x00000010u, 0u, 70u, S1_KEY_SCOPE_MENU); /* SET expands hotkey picker */
-    assert(s1_ui_get_active_picker(&pcur) == items[6] && pcur == 0u);
+    assert(s1_ui_get_active_picker(&pcur) == items[7] && pcur == 0u);
     send_press(0x00000008u, 0u, 70u, S1_KEY_SCOPE_MENU); /* DOWN -> Fn2 (1) */
     send_press(0x00000010u, 0u, 71u, S1_KEY_SCOPE_MENU); /* SET confirms Fn2 -> merges with ASSIST! */
-    assert(s1_ui_get_active_picker(0) == 0 && *items[6]->u.picker.val == 1);
+    assert(s1_ui_get_active_picker(0) == 0 && *items[7]->u.picker.val == 1);
     uint8_t tkind = 0u;
     const char *tmsg = s1_ui_get_toast(&tkind);
     assert(tmsg != 0 && tkind == S1_UI_TOAST_INFO && strstr(tmsg, "合并") != 0);
@@ -816,21 +942,24 @@ static void test_toast_wrap_and_touch_ui(void) {
     touch_tap(520u, 197u, 1);
     assert(g_lut_str == 100);
 
-    /* Tap Row 6 (inj_float_key S1_UI_PICKER) -> opens full-page hotkey picker -> tap row 1 (Fn2) -> applies & warns conflict!
+    /* Scroll the last item into view, then tap row 6 (item 7) to open the hotkey picker.
+     * Tap row 1 (Fn2) to apply and merge with Assist.
      * Then reopen & tap row 0 (Fn1) so the subsequent Fn1 long-press Float touch test binds cleanly. */
     const S1UiItem *t_items[16];
-    assert(s1_ui_get_active_items(t_items, 16u) == 7u && t_items[6]->type == S1_UI_PICKER);
+    assert(s1_ui_get_active_items(t_items, 16u) == 8u && t_items[7]->type == S1_UI_PICKER);
+    send_press(0x8u, 0u, 300u, S1_KEY_SCOPE_MENU);
+    send_press(0x8u, 0u, 300u, S1_KEY_SCOPE_MENU);
     touch_tap(200u, 414u, 1); /* row 6 vy=588 -> raw_y=414 */
-    assert(s1_ui_get_active_picker(0) == t_items[6]);
+    assert(s1_ui_get_active_picker(0) == t_items[7]);
     touch_tap(200u, 143u, 1); /* picker row 1 (Fn2) vy=203 -> raw_y=143 */
-    assert(s1_ui_get_active_picker(0) == 0 && *t_items[6]->u.picker.val == 1);
+    assert(s1_ui_get_active_picker(0) == 0 && *t_items[7]->u.picker.val == 1);
     uint8_t hk_kind = 0u;
     const char *hk_toast = s1_ui_get_toast(&hk_kind);
     assert(hk_toast != 0 && hk_kind == S1_UI_TOAST_INFO && strstr(hk_toast, "合并") != 0);
     touch_tap(200u, 414u, 1); /* reopen hotkey picker */
-    assert(s1_ui_get_active_picker(0) == t_items[6]);
+    assert(s1_ui_get_active_picker(0) == t_items[7]);
     touch_tap(200u, 89u, 1);  /* picker row 0 (Fn1) vy=126 -> raw_y=89 */
-    assert(s1_ui_get_active_picker(0) == 0 && *t_items[6]->u.picker.val == 0);
+    assert(s1_ui_get_active_picker(0) == 0 && *t_items[7]->u.picker.val == 0);
 
     /* Tap Brand cell (vx=80 -> raw_x=50, vy=40 -> raw_y=28) -> closes Main Menu & still consumes touch (1)! */
     touch_tap(50u, 28u, 1);
@@ -895,8 +1024,8 @@ static void test_control_wheel_scrolling(void) {
     assert(s1_ui_is_tab_focused() == 0 && s1_ui_get_active_cursor() == 0u);
     send_press(0x04000000u, 0u, 606u, S1_KEY_SCOPE_MENU); /* CCW (UP) at row 0 -> back to Tab bar! */
     assert(s1_ui_is_tab_focused() == 1 && s1_ui_get_state()->active_tab == 0u);
-    send_press(0x04000000u, 0u, 608u, S1_KEY_SCOPE_MENU); /* CCW (UP) on Tab bar -> bottom row (6)! */
-    assert(s1_ui_is_tab_focused() == 0 && s1_ui_get_active_cursor() == 6u);
+    send_press(0x04000000u, 0u, 608u, S1_KEY_SCOPE_MENU); /* CCW (UP) on Tab bar -> bottom row (7)! */
+    assert(s1_ui_is_tab_focused() == 0 && s1_ui_get_active_cursor() == 7u);
     send_press(0x08000000u, 0u, 610u, S1_KEY_SCOPE_MENU); /* CW (DOWN) at last row -> back to Tab bar! */
     assert(s1_ui_is_tab_focused() == 1);
     send_press(0x08000000u, 0u, 612u, S1_KEY_SCOPE_MENU); /* CW (DOWN) -> row 0 */
@@ -1265,6 +1394,7 @@ int main(void) {
     test_v24_virtual_shutter_and_lv_hud();
     test_v25_remote_ui_reflection();
     test_develop_hotkey();
+    test_restored_wb_float();
     printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
     return 0;
 }

@@ -249,7 +249,7 @@ static const S1UiItem S_CORE_ITEMS[5] = {
         .type = S1_UI_TOGGLE,
         .flags = S1_UI_FLAG_PERSIST,
         .persist_id = 1u,
-        .label = "全局 Live View 浮窗总开关|Global Quick Float",
+        .label = "浮窗总开关|Global Quick Float",
         .u.toggle = { &s_global_float_en, on_global_float_chg }
     },
     {
@@ -368,7 +368,7 @@ static int act_core_save(void *ctx) {
     return rc;
 }
 
-static void ui_notify_hotkey_merge(uint8_t changed_idx);
+static void ui_notify_float_change(uint8_t changed_idx);
 
 static int float_provider(const S1UiPluginRec *r) {
     return r->in_use && r->desc && r->desc->float_items && r->desc->float_count;
@@ -409,7 +409,7 @@ static void on_inj_float_hotkey_chg(int32_t nv) {
     (void)nv;
     ui_sync_long_press_bindings();
     if (s_ui.active_tab < s_ui.plugin_count)
-        ui_notify_hotkey_merge(s_ui.active_tab);
+        ui_notify_float_change(s_ui.active_tab);
 }
 
 static void on_global_float_chg(int32_t v) {
@@ -830,7 +830,13 @@ static void ui_resolve_float_owner(uint16_t cursor) {
     s_ui.active_float_idx = owners[cursor];
 }
 
-static void ui_notify_hotkey_merge(uint8_t changed_idx) {
+static void ui_notify_float_change(uint8_t changed_idx) {
+    if (!s_global_float_en) {
+        uint8_t where = ui_active_skin() ? S1_UI_TOAST_FLAG_LOWER : 0;
+        s1_ui_show_toast("浮窗总开关已关闭|Global Quick Float is OFF",
+                         S1_UI_TOAST_WARN | where);
+        return;
+    }
     const S1UiPluginRec *a = &s_plugins[changed_idx];
     if (!a->in_use || !a->float_en || !a->desc || !a->desc->float_items) return;
     uint8_t shared = 0u;
@@ -956,6 +962,7 @@ static uint16_t menu_items(uint8_t depth, const S1UiItem **out_ptrs, uint16_t ma
     for (unsigned i = 0; i < attached_count && n < max_ptrs; ++i)
         if (attached[i].parent == s_ui.active_tab) out_ptrs[n++] = &attached[i].row;
     if (r->desc->float_items && r->desc->float_count > 0u) {
+        if (n < max_ptrs && s_ui.active_tab == lut_tab) out_ptrs[n++] = &S_CORE_ITEMS[0];
         if (n < max_ptrs) out_ptrs[n++] = &r->inj_float_en;
         if (n < max_ptrs) out_ptrs[n++] = &r->inj_float_key;
         if (n < max_ptrs && s_ui.active_tab == lut_tab && develop_key_cb)
@@ -1002,7 +1009,7 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
     if (it->type == S1_UI_TOGGLE && it->u.toggle.val) {
         int32_t nv = (*it->u.toggle.val) ? 0 : 1;
         if (nv && develop_key_cb && develop_hotkey) {
-            if (it == S_CORE_ITEMS && develop_conflict(develop_hotkey - 1, 1)) {
+            if (it == &S_CORE_ITEMS[0] && develop_conflict(develop_hotkey - 1, 1)) {
                 reject_develop_conflict();
                 return;
             }
@@ -1020,8 +1027,9 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
         if (s_ui.mode == S1_UI_MODE_MENU && s_ui.nav_depth == 0u && s_ui.active_tab < s_ui.plugin_count &&
             it == &s_plugins[s_ui.active_tab].inj_float_en) {
             ui_sync_long_press_bindings();
-            s1_ui_show_toast(nv ? "快速浮窗已开启|Quick Float ON" : "快速浮窗已关闭（透传原厂）|Quick Float OFF", S1_UI_TOAST_INFO);
-            if (nv) ui_notify_hotkey_merge(s_ui.active_tab);
+            if (!nv || s_global_float_en)
+                s1_ui_show_toast(nv ? "快速浮窗已开启|Quick Float ON" : "快速浮窗已关闭（透传原厂）|Quick Float OFF", S1_UI_TOAST_INFO);
+            if (nv) ui_notify_float_change(s_ui.active_tab);
         }
     } else if (it->type == S1_UI_ENUM && it->u.enm.val && it->u.enm.count > 0u) {
         int32_t n = (int32_t)it->u.enm.count;
@@ -1930,7 +1938,6 @@ int s1_ui_init(void) {
     monitor_state = monitor_surface = 0;
     monitor_reason = S1_MON_NO_OWNER; /* until Slot 0 registers or reports a dependency */
     s_ui.nav_depth = 0u;
-    s_ui.global_float_en = 1u;
     s_ui.dirty = 0u;
     s_ui.open_menu_cnt = 0u;
     s_ui.open_float_cnt = 0u;
@@ -1971,10 +1978,9 @@ int s1_ui_init(void) {
     if (s_core_kv >= 0 && s1_kv_get_i32(s_core_kv, "_dev_hk", &dev) == S1_KV_OK &&
         dev > 0 && dev <= (int32_t)S1_UI_HOTKEY_OPT_COUNT) develop_hotkey = dev;
     int32_t gflt = 1;
-    if (s_core_kv >= 0 && s1_kv_get_i32(s_core_kv, "_g_flt", &gflt) == S1_KV_OK) {
-        s_global_float_en = gflt ? 1 : 0;
-        s_ui.global_float_en = (uint8_t)s_global_float_en;
-    }
+    if (s_core_kv >= 0) (void)s1_kv_get_i32(s_core_kv, "_g_flt", &gflt);
+    s_global_float_en = gflt ? 1 : 0;
+    s_ui.global_float_en = (uint8_t)s_global_float_en;
 
     /* High-priority (250) UI key interceptor for Menu/Float active states */
     s1_key_set_loading_owner(-1);
@@ -2100,7 +2106,8 @@ int s1_ui_attach_page(unsigned version, const char *parent, const S1UiPage *page
     while (tab < s_ui.plugin_count && !same_title(parent, s_plugins[tab].desc->tab_title)) ++tab;
     if (tab == s_ui.plugin_count) return -1;
     const S1UiPluginDesc *d = s_plugins[tab].desc;
-    unsigned n = d->main_count + (d->float_count ? 2 : 0);
+    /* Allow room for the injected LUT global switch and optional Develop key. */
+    unsigned n = d->main_count + (d->float_items && d->float_count ? ((int)tab == lut_tab ? 4 : 2) : 0);
     for (unsigned i = 0; i < attached_count; ++i) {
         if (attached[i].parent != tab) continue;
         if (same_title(attached[i].row.label, page->title)) return -1;

@@ -379,7 +379,7 @@ static void visit(const S1UiItem *it, int id) {
 }
 
 /* Source indices in descriptor order; A..G denote indices 10..16.
- * The two appended descriptors are checked by identity as well. */
+ * Quick uses 0/1 for the injected controls and 2 for the shared CORE item. */
 static void group(int tab, int rank, int id, const char *indices, const char *ids) {
     tap(72, 135 + tab * 82);
     assert(s_ui.active_tab == tab && s_focus == UI_MODULE);
@@ -397,11 +397,12 @@ static void group(int tab, int rank, int id, const char *indices, const char *id
     for (int i = 0; i < m.count; ++i) {
         S1UiPluginRec *r = &s_plugins[tab];
         int idx = indices[i] <= '9' ? indices[i] - '0' : indices[i] - 'A' + 10;
-        const S1UiItem *expected = id == QUICK ? (i ? &r->inj_float_key : &r->inj_float_en)
+        const S1UiItem *expected = id == QUICK ? (idx == 2 ? S_CORE_ITEMS :
+                                                  idx ? &r->inj_float_key : &r->inj_float_en)
                                    : tab == 4  ? S_CORE_ITEMS + idx
                                                : r->desc->main_items + idx;
         assert(s_focus == UI_ITEM && *anchor() == expected && m.items[i] == expected);
-        visit(expected, ids[i] - '0');
+        if (id != QUICK || idx != 2) visit(expected, ids[i] - '0'); /* Count the shared item in CORE. */
         if (expected->type == S1_UI_SUBPAGE) {
             const S1UiPage *pg = expected->u.subpage.page;
             const char *sub = tab == 0 ? "000000" : tab == 1 ? "6780" : "3400050";
@@ -432,9 +433,9 @@ static void inventory(void) {
     group(0, 1, FREE, "23456", "00000");
     group(0, 2, OUTPUT, "BCD", "000");
     group(0, 3, CATALOG, "EFG", "000");
-    group(0, 4, QUICK, "01", "00");
+    group(0, 4, QUICK, "201", "100");
     assert(s1_ui_picker_count(&s_plugins[0].inj_float_key) == 9);
-    tap(520, 179);
+    tap(520, 253);
     key(4);
     assert(s_picker_cursor == 8);
     frame("hotkeys");

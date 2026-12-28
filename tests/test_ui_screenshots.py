@@ -197,7 +197,7 @@ class Screenshots(unittest.TestCase):
                 for a, b in combinations(boxes, 2):
                     self.assertTrue(max(a[0], b[0]) >= min(a[2], b[2]) or
                                     max(a[1], b[1]) >= min(a[3], b[3]), (lang, name, a, b))
-        self.assertEqual(checked, 3754)
+        self.assertEqual(checked, 3770)
         print(f"{checked} text boxes: 0 intersections, 0 clipped")
 
     def test_swap_viewport_and_repeat(self):
