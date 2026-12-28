@@ -30,4 +30,8 @@ int      s1_fs_unlink(const char *path);
 int64_t  s1_fs_vfs_seek64(void *handle_28b, int64_t offset, uint32_t whence);
 int64_t  s1_fs_vfs_size64(void *handle_28b);
 
+/* Nonblocking media scratch lease. A nonzero result requires one release. */
+int      s1_fs_media_try(void);
+void     s1_fs_media_release(void);
+
 #endif /* S1_FS_ABI_H */

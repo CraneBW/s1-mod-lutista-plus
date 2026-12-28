@@ -12,6 +12,16 @@
 #include "s1_fs_abi.h"
 #include "s1_fw_syms.h"
 
+static uint32_t media_busy;
+
+int s1_fs_media_try(void) {
+    return !__atomic_exchange_n(&media_busy, 1u, __ATOMIC_ACQUIRE);
+}
+
+void s1_fs_media_release(void) {
+    __atomic_store_n(&media_busy, 0u, __ATOMIC_RELEASE);
+}
+
 #ifdef S1_HOST_TEST
 #include <dirent.h>
 #include <sys/stat.h>

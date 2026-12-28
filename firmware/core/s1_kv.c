@@ -266,10 +266,10 @@ static int kv_io_write_file(const char *path, const uint8_t *buf, uint32_t len) 
         __asm__ volatile("dsb sy" ::: "memory");
 #endif
         int32_t w = FW_VFS_WRITE64(handle, src, chunk);
-        if (w <= 0) { ok = 0; break; }
+        if (w != (int32_t)chunk) { ok = 0; break; }
         done += (uint32_t)w;
     }
-    FW_VFS_CLOSE64(handle);
+    if (FW_VFS_CLOSE64(handle)) ok = 0;
     return ok ? 0 : -2;
 #endif
 }

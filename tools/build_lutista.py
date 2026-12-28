@@ -428,6 +428,7 @@ def main() -> None:
     SD_OUT.mkdir(parents=True, exist_ok=True)
 
     run_host_tests()
+    run_host_tests("test_photo_ownership_host")
     run_host_tests("test_ui_skin_host")
     run_host_tests("test_ui_loader_host")
     run_lut_host_tests()

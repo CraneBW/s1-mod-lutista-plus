@@ -22,7 +22,9 @@ typedef int32_t S1PhotoHandle;
 #define S1_PHOTO_FLAG_DECIMATED_NV16 (1u << 0) /* Can bake strided NV16 rate-control estimate passes */
 #define S1_PHOTO_FLAG_NV12           (1u << 1) /* Can bake NV12 (4:2:0) full frames */
 #define S1_PHOTO_FLAG_NO_DAG_SERIAL  (1u << 2) /* Does not mutate Main YUV in place; skip DAG serialize */
+#define S1_PHOTO_FLAG_EXCLUSIVE      (1u << 4) /* Single writer; needs shared playback guard */
 #define S1_PHOTO_FLAG_HIGHRES_JPEG   (1u << 3) /* Supports 96MP/48MP High-Res XL/LL JPEG layouts */
+#define S1_PHOTO_CTX_STILL_FINAL 1u /* Native 65E054/65E07A still task; not proof of drive mode */
 
 /* Single contiguous or strided YUV slice to process in-place */
 typedef struct S1PhotoSlice {
@@ -31,8 +33,8 @@ typedef struct S1PhotoSlice {
     uint32_t h;         /* Number of luma rows in this slice */
     uint32_t ys;        /* Byte stride between consecutive luma rows in this slice */
     uint32_t cs;        /* Byte stride between consecutive chroma rows in this slice */
-    uint32_t dith_mul;  /* 2x2 Bayer parity multiplier (k & 1) */
-    uint32_t dith_add;  /* 2x2 Bayer parity offset (ph & 1) */
+    uint32_t dith_mul;  /* Legacy parity only; 4x4 dither uses phys_step */
+    uint32_t dith_add;  /* Legacy parity only; 4x4 dither uses phys_row0 */
     uint32_t phys_row0; /* Physical row index of slice row 0 in full frame */
     uint32_t phys_step; /* Physical row step between slice rows (1=full, 2..8=decimated) */
 } S1PhotoSlice;
@@ -43,7 +45,7 @@ typedef struct S1PhotoPass {
     uint32_t     h;               /* Raw CDU param height */
     uint32_t     bake_h;          /* Safe clamped luma height */
     uint32_t     phys_h;          /* Full physical frame height */
-    uint32_t     row_span;        /* (w + 31) & ~31 bytes per row */
+    uint32_t     row_span;        /* Active bytes per row (w); never includes pitch padding */
     uint32_t     y_va;            /* Base Y plane CPU VA */
     uint32_t     c_va;            /* Base C plane CPU VA */
     uint32_t     y_stride;        /* Raw CDU Y stride (128B-aligned) */
@@ -59,7 +61,10 @@ typedef struct S1PhotoPass {
     uint8_t      photo_style_raw; /* Live DC-S1 V2.40 Photo Style byte (0x029003CE) */
     uint8_t      modified;        /* Set to 1 by plugin if it modified pixels in place */
     uint8_t      touched_partial; /* Set to 1 if plugin only wrote a sub-region (forces post-fp inv) */
-    uint8_t      pad;
+    union {
+        uint8_t  pad;         /* v2.5 reserved byte, kept for source compatibility */
+        uint8_t  context;     /* S1_PHOTO_CTX_* for the current callback */
+    };
     uint32_t     slice_count;
     S1PhotoSlice slices[S1_PHOTO_MAX_SLICES];
 } S1PhotoPass;
@@ -83,7 +88,7 @@ typedef struct S1PhotoStats {
     uint32_t dag_refcount;
     uint8_t  hooks_installed;
     uint8_t  pad[3];
-    uint32_t err_geom;       /* Rejects with w >= min_w (excludes 160x120 EXIF thumbs) */
+    uint32_t err_geom;       /* Geometry rejects for eligible writers, including tiny */
     uint32_t err_addr;       /* MMU / plane-overlap rejects */
     uint32_t skip_est;       /* Skipped decimated estimate passes */
     uint32_t skip_dup;       /* Skipped duplicate/retry passes */
@@ -92,6 +97,43 @@ typedef struct S1PhotoStats {
     uint16_t last_err_h;
 } S1PhotoStats;
 
+/* Optional exclusive look group. Only the registered LUT provider owns
+ * the AVIO ping-pong buffers, PB3 bounce tiles and two dormant SMP tasks.
+ * publish/file run in a reserved edit, bake/strips only inside process. */
+typedef void (*S1PhotoStripFn)(void *, uint32_t, uint32_t, uint32_t);
+typedef void (*S1PhotoGrainFn)(uint8_t *y, uint32_t width, uint32_t row, uint32_t x);
+/* The original four-pointer object has no size field. Within an edit,
+ * file(NULL,NULL,NULL,0) must return this tag BEFORE accessing the tail.
+ * Legacy providers reject the null destination without touching storage. */
+#define S1_PHOTO_FAST_GRID_TAG 0x473333
+#define S1_PHOTO_FAST_AUX_TAG 0x464241 /* file(NULL,NULL,NULL,-1) */
+typedef struct S1PhotoFast {
+    void (*strips)(uint32_t count, S1PhotoStripFn fn, void *job);
+    int (*publish)(const uint32_t *nodes); /* 17^3 or NULL to restore AVIO */
+    void (*bake)(S1PhotoPass *pass, S1PhotoGrainFn grain);
+    /* title != NULL: Film cache, write if save; otherwise read a V-Log asset. */
+    int (*file)(const char *name, const char *title, uint32_t *nodes, int save);
+    int (*publish_grid)(const uint32_t *nodes, uint32_t grid); /* optional, copies 17 or 33 */
+    int (*aux_try)(void (*fn)(void *), void *ctx); /* no wait; never accepts borrowed frames */
+} S1PhotoFast;
+
+typedef int (*S1PhotoOffFn)(void);
+void s1_photo_bind_group(S1PhotoHandle h, S1PhotoOffFn off, const S1PhotoFast *fast);
+const S1PhotoFast *s1_photo_fast(void);
+int s1_photo_select(S1PhotoHandle h);
+
+/* The cache service uses busy() as a veto. The two legacy direct Film
+ * callbacks are not bound. Explicit rescans hand off via S1OpticalV1. */
+typedef const char *(*S1FilmCacheFn)(unsigned preset, char name[13],
+                                     uint32_t *image, unsigned plane);
+typedef struct {
+    uint16_t version, bytes;
+    int (*busy)(void);
+    void (*bind)(S1PhotoHandle owner, S1FilmCacheFn build);
+    const char *(*film)(unsigned preset, char name[13], uint32_t *image, unsigned plane);
+} S1CacheV1;
+extern const S1CacheV1 s1_cache_v1;
+
 /* Core internal lifecycle & public service functions */
 int           s1_photo_init(void);
 void          s1_photo_set_loading_owner(int32_t owner_slot);
@@ -99,6 +141,13 @@ void          s1_photo_remove_owner(int32_t owner_slot);
 S1PhotoHandle s1_photo_register(const S1PhotoEffectSpec *spec);
 int           s1_photo_unregister(S1PhotoHandle h);
 int           s1_photo_set_active(S1PhotoHandle h, int active);
+/* Begin takes both lane locks, rejects an unfinished estimate or another
+ * writer, then pauses h and reserves publication. Never call from process. */
+int           s1_photo_media_blocked(void);
+int           s1_photo_config_busy(void);
+int           s1_photo_begin_edit(S1PhotoHandle h);
+void          s1_photo_end_edit(S1PhotoHandle h);
+void          s1_photo_bind_playback(S1PhotoHandle h, int (*blocked)(void));
 void          s1_photo_bump_cfg_gen(void);
 void          s1_photo_get_stats(S1PhotoStats *out);
 void          s1_photo_yield_ms(uint32_t ms);
@@ -106,6 +155,7 @@ void          s1_photo_yield_ms(uint32_t ms);
 #ifdef S1_HOST_TEST
 typedef uint32_t (*s1_photo_host_fp_fn)(void *ctx, int do_inv);
 void     s1_photo_test_reset(void);
+void     s1_photo_test_sample_mapped(int on);
 void     s1_photo_test_set_fp_cb(s1_photo_host_fp_fn cb, void *ctx);
 void     s1_photo_test_set_rec_active(int active);
 void     s1_photo_test_lock_main_lane(int lock);
