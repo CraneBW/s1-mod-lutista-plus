@@ -20,6 +20,16 @@
 
 ---
 
+## 胶片与取景辅助
+
+在第一个 **LUT** 页签里打开「胶片模拟」「EI 曝光参考」或「监看（构图/伪色）」。可选仿原厂皮肤把三个入口放在 **LUT → 基本**。同一次开机中，半按快门回到取景后，再次进入菜单会回到上次选中的项目。
+
+| 胶片模式 | EI 与伪色 | 画幅线、网格和安全区 |
+| --- | --- | --- |
+| [![日常胶片](docs/imaging/film.png)](docs/imaging/film.png) | [![EI 基准 640 加一档并开启伪色](docs/imaging/false-color.png)](docs/imaging/false-color.png) | [![2.39:1、三分线和动作安全区](docs/imaging/guides.png)](docs/imaging/guides.png) |
+
+以上为同一测试画面的 ARM QEMU 取景读回。详见[功能与操作](docs/imaging/PROJECT_SPEC.md)、[验证范围和原图](docs/imaging/PROJECT_STATUS.md)及[代码与测试索引](docs/imaging/DOCS_INDEX.md)。
+
 ## 界面预览（QEMU LCD 1024×682 实录）
 
 以下两张截图均在 [lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit) 提供的 GPU080 QEMU 仿真环境中直接运行真实 DC-S1 V2.40 固件 + `S1_DK.BIN` + `LUT.S1P` 捕获（复用原厂 DMP OpenVG 1.1 与机内 FDL 矢量字库）：
@@ -70,7 +80,7 @@
   - `s1_key` + Touch：实体按键 / 控制拨盘 / 前后波轮 / 摇杆服务、77.16 Hz 长按延迟判别（短按无损回注原厂）、原生虚拟快门安全注入（`key_set_virtual` / `key_is_phys_held`）与 `0x005F1654` 原生 LCD 触摸管线。
   - `s1_ui`：Cine Rail 菜单主面板 + Live View 双行半透明快速浮窗 + 零 FPU 取景 HUD 叠加层（`ui_register_lv_hud`，自动适配 LCD / EVF 60fps / EVF 120fps；支持零 Hook 内存覆写原厂入口名称为 `Lutista+ 设置`、多插件同快捷键自动合并浮窗、>2 项选项自动全屏列表页与 2 选 `<>` 快捷切换标识、18 项 OpenVG 状态完整保存恢复、中英双语自动跟随系统语言、显式 `\n` 双行与最低优先级 Toast、大小写切换 4×10 纯英文键盘、全屏锁定进度条、**可插拔 UI 皮肤接口（Skin ABI v1 / `S1UiSkinSdk` 尾扩展，异常自动回退内置面板）**，以及 **v2.5 通用远程 UI 树 JSON 反射与远程文本输入拦截**）。
   - `s1_photo` + `s1_heap` + `s1_fs` + `s1_style`：Still-DAG `0x110B` 原子超节点序列化、双通道 CDU JPEG 入口 Exact-Once 烘焙规划器（主图 + 照片网格缩略图独立无冲突通道，严格排除视频封面与回放）、3.06 MiB `07_postboot3` 回收大内存堆、双卡槽 exFAT/FAT32 + `LIST.TXT` 目录服务与照片格调安全联动（含 `L.新经典 / L.CLAS N`、`Like709`、`Like2100 HLG` 等全系格调）。
-- **卡内插件 (`*.S1P`，默认加载顺序：`LUT → UNLOCK → TOOLS → REMOTE → BACKUP`)**：
+- **卡内插件 (`*.S1P`，默认加载顺序：`LUT → UNLOCK → TOOLS → REMOTE → BACKUP → FILM_SIM`)**：
   - `LUT.S1P`（Slot 0）：AVIO 硬件 9³ `0xBEEF` 乒乓实时监看（回放入口 `0x004BC3A4` 0ms 同步关断 + 回放/视频封面全链路零叠加）、双 LUT 叠加、自定义预设组、三层照片格调联动（含 `L.新经典 (L.CLAS N)`）、**3-Core ThreadX SMP + NEON 17³/33³ 照片直出与回放网格缩略图同步烘焙**（Cached Pool 3 `flags=0x0400` + 2×2 Bayer 防断层抖动，开启开关自动弹出最低优先级「仅支持照片直出 / 视频为仅预览」提示）、基于 `s1_sched` 的 70 ms 防抖零阻塞切换、机内异步批量缓存生成与 PC 离线 `.S1L` 预烘焙。
   - `UNLOCK.S1P`（Slot 1, Zero-FPU）：**视频录制时长解锁**（`07_postboot3` 三处 `%4 == 0` 原子字，移除 15 分钟与 29 分 59 秒上限并完整保留原厂过热/低电/满卡保护，纯 RTOS 三字录像空闲门禁，关机自动还原）+ **视频规格解锁子页面**（`ALL-I 10-bit 全家桶` 含 25p/50p/30p/60p 并已剔除乱码不可用项与同步 PB1 界面标签、**`3K Open Gate (2880×1920 3:2 59.94p/50.00p 10-bit HEVC)`** 全画幅 2×2 Binning 复用 MOV C4K 60p/50p 槽位、`HEVC 码率上限` 250M/265M 嵌套选择与孤立 QID 自动自愈）+ **Slot 2 (`B:`) SD 卡 Linux `dfs` 实时状态诊断与总线修复**（默认开启回放 UHS-I 防误重挂修复，消除 ~600 ms LV→PB 卡顿，并提供实验性 Wi-Fi 保持 UHS-II 开关）；菜单页签跨语言统一显示 `UNLOCK`。
   - `TOOLS.S1P`（Slot 2, Zero-FPU）：实用小工具合集插件（页签 `TOOLS`）。包含：
@@ -79,6 +89,7 @@
   - `REMOTE.S1P`（Slot 3, Zero-FPU）+ `S1_WEB.ELF`（ARMv7 静态 Linux 服务）：**纯内存零改 rootfs 的机内 Wi-Fi 伴侣与高速文件传输服务**（页签 `REMOTE`，支持合并浮窗与双行连接/关闭 Toast 通知；**使用前需在相机原厂菜单开启蓝牙功能以保持 MT6630 驱动常驻，无需配对手机**）。开机 100% 只读，按需开启 **相机 2.4G AP（实测 3.4 MB/s）** 或 **连接外部 5G 热点（实测 7.7 MB/s，打满 MT6630 物理上限）**，内置自适应深浅色离线 PWA 网页（Gzip 压缩嵌入），支持全插件远程控制与网页端重命名弹窗、LUT 一键上传自动 8.3 + `LIST.TXT` + 远程扫描/建缓存、相册缩略图自动去黑边、灯箱左右滑动切图与视频在线播放、**多选流式零压缩 `.zip` 打包 / 逐个下载**，以及 **EXIF/XMP 星级实时识别与原地 1 字节无损单张/批量打星**。
   - `BACKUP.S1P`（Slot 4, Zero-FPU）：原厂只读加密/校准数据安全备份插件。
   - `UI_STOCK.S1P`（Slot 6, Zero-FPU，可选）：仿松下 DC-S1（MC892）原厂三级菜单与实时取景 LUT 快捷条 UI 皮肤插件。默认在 `S1_PLUG.LST` 中以 `#UI_STOCK.S1P` 注释关闭（保持内置 Cine Rail 风格），取消注释后重启即可切换，支持完整按键/触屏与关机/异常自动回退（预览图见 [`docs/ui-preview/`](docs/ui-preview/)）。
+  - `FILM_SIM.S1P`（Slot 7，效果默认关闭）读取外置七款胶片配方。日常模式有 17³ 和 33³ 两档。慢速光学冲印支持 33³ 和 65³，自动准备缓存，只有手动预约后才处理下一次普通单拍。Slot 5 留空。
 
 ---
 
@@ -92,20 +103,20 @@
 | **[`USER_GUIDE.md`](USER_GUIDE.md)**<br/>实机部署与操作指南 | **实机用户** | 日常拍摄与插件操作手册：存储卡目录与 `LIST.TXT` 规范、机内建缓存 vs PC 离线 `.S1L` 对比、照片格调自动识别标签、**按键 / 拨轮 / 触摸完整对照表**、`LUT` 遥测字段解读、**`UNLOCK` 视频不限时 / 视频规格解锁与 SD 总线修复说明**及纯原厂回滚步骤。 |
 | **[`ARCHITECTURE.md`](ARCHITECTURE.md)**<br/>系统架构与底层技术全景 | **开发者 / 逆向研究者** | 深入理解内部实现时查阅：三层解耦架构图、开机探测与 `dram_sleep` 卸载生命周期、`03_program` 尾部 RWX 内存布局与 `07_postboot3` 3.06 MiB 堆回收、MC892 DMA→CPU VA MMU 映射表、七大核心子系统（Hook/KV/按键触摸/OpenVG UI & EVF 120fps/Still-DAG/`s1_sched`）、`LUT.S1P` 与 `UNLOCK.S1P`（含 DC-S1 Linux `dfs`/`sdd.ko` 双核存储边界）。 |
 | **[`MAINTENANCE.md`](MAINTENANCE.md)**<br/>工程维护、开发规范与排障手册 | **项目维护者 / 插件作者** | 修改代码、新增 `.S1P` 插件或排查实机异常时必读：依赖工具链与构建/栈深审计命令、**编译期自动门禁与运行时安全红线**（Zero-FPU / Zero-ARM-BLX / `.su <= 1024 B` / `%4==0` Hook）、DC-S1 V2.40 全量固件 Hook 与原子补丁台账、新插件最小开发骨架、历次真机踩坑根因复盘及装卡 SHA-256 核验流程。 |
-| **[`deploy-lutista-plus`](.agents/skills/deploy-lutista-plus/SKILL.md)**<br/>AI Agent 实机部署 Skill | **AI Coding Agent / 自助装机用户** | 拉取仓库后可直接让支持 `SKILL.md` 的 Agent 按步骤引导部署：覆盖 Phase 1 NAND 底座确认/刷写、Phase 2 存储卡 9 文件部署、原厂蓝牙前置检查、回滚排障，并内置零依赖校验脚本（`verify_sd_card.py`、`verify_backup.py`）。 |
+| **[`deploy-lutista-plus`](.agents/skills/deploy-lutista-plus/SKILL.md)**<br/>AI Agent 实机部署 Skill | **AI Coding Agent / 自助装机用户** | 拉取仓库后可直接让支持 `SKILL.md` 的 Agent 按步骤引导部署：覆盖 Phase 1 NAND 底座确认/刷写、Phase 2 存储卡整包校验、原厂蓝牙前置检查、回滚排障，并内置零依赖校验脚本（`verify_sd_card.py`、`verify_backup.py`）。 |
 
 ### 使用内置 AI Agent 部署 Skill
 
 仓库内置了面向 Windows（PowerShell + WSL2）的实机部署 Skill：[`.agents/skills/deploy-lutista-plus/SKILL.md`](.agents/skills/deploy-lutista-plus/SKILL.md)。拉取仓库后，支持 `.agents/skills/` 自动发现的 Agent 可直接加载该 Skill，按交互式检查清单引导完成：
 
 - **Phase 1（NAND 底座）**：核对机身型号与 V2.40 版本、检查是否已刷入 Stage-1 ABI 2.0 底座、服务模式临时解锁与安全红线提醒（参考 [phase1-nand-base.md](.agents/skills/deploy-lutista-plus/references/phase1-nand-base.md)）；
-- **Phase 2（存储卡端）**：9 文件卡根目录部署、`S1_BAK.BIN` 备份校验、`LUT\LIST.TXT` 配置、`REMOTE` 原厂蓝牙开启提示及日常换卡升级（参考 [phase2-sd-card.md](.agents/skills/deploy-lutista-plus/references/phase2-sd-card.md)）；
+- **Phase 2（存储卡端）**：同版文件和胶片资源核对、`S1_BAK.BIN` 备份校验、`LUT\LIST.TXT` 配置、`REMOTE` 原厂蓝牙开启提示及日常换卡升级（参考 [phase2-sd-card.md](.agents/skills/deploy-lutista-plus/references/phase2-sd-card.md)）；
 - **排障与回退**：常见故障对照、双卡优先级与拔卡冷启动回退纯原厂（参考 [troubleshooting.md](.agents/skills/deploy-lutista-plus/references/troubleshooting.md)）。
 
 也可以直接手动运行随 Skill 附带的两个零依赖 Python 校验脚本：
 
 ```powershell
-# 核对存储卡根目录 9 个核心文件与 SHA256SUMS.txt（将 F:\ 改为实际卡盘符）
+# 核对默认包 32 项文件与 SHA256SUMS.txt（将 F:\ 改为实际卡盘符）
 python .agents\skills\deploy-lutista-plus\scripts\verify_sd_card.py F:\
 
 # 只读校验本机导出的 512 KiB EEPROM 备份 S1_BAK.BIN（S1BK v2 + CRC32 + SHA-256）
@@ -135,12 +146,13 @@ python .agents\skills\deploy-lutista-plus\scripts\verify_backup.py F:\S1_BAK.BIN
 ### 1. 一键编译、宿主单测与安全门禁审计
 
 ```bash
-# 运行全部 x86 宿主单测（Core + LUT + UNLOCK + TOOLS）-> ARMv7 交叉编译 -> Zero-FPU/Zero-ARM-BLX/栈深<=1024B 审计 -> 导出 out/sd_card/
+# 运行宿主测试、交叉编译、检查各模块指令和栈帧，并生成含外置胶片包的 out/sd_card/
 python3 -B tools/build_lutista.py
 ```
 
 构建通过后，`out/sd_card/` 会生成可直接拷入存储卡根目录的部署包及 `SHA256SUMS.txt`：
-- `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P`、`BACKUP.S1P`、`S1_WEB.ELF`、`SHA256SUMS.txt`
+- 根目录包含 `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P`、`BACKUP.S1P`、`UI_STOCK.S1P`、`FILM_SIM.S1P` 和 `S1_WEB.ELF`。
+- `LUT/FILM/STOCKS.F2P`、`LUT/CACHE33/` 下 14 个网格和 `LUT/CACHE65/` 下 7 个网格同样列入校验。保留目录结构和自定义文件。原有示例 LUT 独立于这 32 项。
 
 ### 2. PC 端离线 `.S1L` 生成脚本 (`tools/bake_s1l.py`)
 
@@ -174,7 +186,7 @@ python3 -B tools/bake_s1l.py --samples-dir ./sample_luts
 
 #### LUT 文件格式与 `LIST.TXT` 清单（必读）
 
-- **支持格式**：`.CUBE` / `.CUB`（Adobe 3D LUT，`LUT_3D_SIZE` 9/17/33/65）、`.VLT`（松下 12-bit LUT）、`.S1L` / `.S5L`（预烘焙二进制高速包，免机内建缓存即插即用）。单卡目录最多合计收录 **128 个**（`A:` 与 `B:` 合并去重，`A:` 优先）。
+- **支持格式**：`.CUBE` / `.CUB`（Adobe 3D LUT，`LUT_3D_SIZE` 9/17/33/65）、`.VLT`（松下 12-bit LUT）、`.S1L` / `.S5L`（预烘焙二进制高速包，免机内建缓存即插即用）。两卡合计最多收录 **256 个**（`A:` 与 `B:` 合并去重，`A:` 优先）。
 - **为什么需要 `LUT\LIST.TXT`**：DC-S1 的 Linux 文件系统服务（`dfs` `cmd 26`）在目录枚举时硬编码了 **8.3 短文件名过滤**（总长 `≤12`、主名 `≤8`、扩展名 `≤3`），会自动忽略 **`.cube`（4 位扩展名）**、长文件名及含空格/中文的文件名；但底层 `vfs_open64` 原生支持完整长文件名与 `.cube`。在 `LUT\` 下放置 **`LIST.TXT`** 即可绕过目录枚举限制，让所有长名/中文/`.cube` 文件正常显示并加载（若全部改为 8.3 短名如 `KODAK23.S1L`、`CINE1.CUB` 则无需 `LIST.TXT`）。
 - **`LIST.TXT` 格式示例**（UTF-8，每行一条，支持 `#` 注释与 `|自定义显示名`）：
   ```text

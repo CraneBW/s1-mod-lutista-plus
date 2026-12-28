@@ -177,6 +177,10 @@ flowchart TD
 
 ---
 
+### 4.1 胶片与监看共享服务
+
+`S1ImagingSdk` 保留原 `S1SdkApi` 和 `S1UiSkinSdk` 的前缀，通过 `struct_size` 逐项检查可选接口。Slot 7 在 LUT 页签下注册胶片页，Slot 1 和 Slot 2 分别提供 EI 和监看页。Slot 0 负责向显示管线提交单张监看 LUT。构图线由核心在交换前绘制。见[模块索引与验证](docs/imaging/DOCS_INDEX.md)。
+
 ## 5. `UNLOCK.S1P` 架构与 DC-S1 Linux `dfs`/`sdd.ko` 双核存储边界
 
 `UNLOCK.S1P` 运行于 Slot 1 (`0x00E60000`)，全程 **Zero-FPU (`-mfloat-abi=soft`)**，总占用仅 `4,096 B`（`4,044 B` payload + `52 B` `.bss`），主菜单页签统一命名为 `UNLOCK`。

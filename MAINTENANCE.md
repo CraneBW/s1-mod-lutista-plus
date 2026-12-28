@@ -179,10 +179,10 @@ int plugin_init(const S1SdkApi *api) {
 
 ### 6.1 常规更新（无需重刷机内 NAND、无需抠电池）
 1. 拨动相机电源开关至 **OFF**（触发 `dram_sleep` 自动卸载，等待写卡灯熄灭）。
-2. 将 `out/sd_card/` 下的 `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P`、`BACKUP.S1P`、`S1_WEB.ELF` 拷贝至存储卡根目录。
-3. 在 Windows PowerShell 核对卡内文件 SHA-256 与 `out/sd_card/SHA256SUMS.txt` 完全一致：
+2. 按同版 `SHA256SUMS.txt` 核对根目录文件和胶片资源。保留 `LUT/` 下既有用户文件，自定义配方先另存。详见[卡包清单](Deployment_Guide.md)。
+3. 从项目根目录用随附工具逐项检查卡上副本，默认胶片包应通过 32 项校验。
    ```powershell
-   Get-FileHash F:\S1_DK.BIN,F:\S1_PLUG.LST,F:\LUT.S1P,F:\UNLOCK.S1P,F:\TOOLS.S1P,F:\REMOTE.S1P,F:\BACKUP.S1P,F:\S1_WEB.ELF -Algorithm SHA256
+   python .agents/skills/deploy-lutista-plus/scripts/verify_sd_card.py F:\
    ```
 4. 插卡拨至 **ON**，Stage-1 自动完成双哈希校验并加载新版运行时。
 
