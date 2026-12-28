@@ -18,11 +18,12 @@
  * 100% Zero-FPU, Zero-ARM-BLX, zero-libc, stack <= 256 B.
  */
 #include <stdint.h>
-#include "s1_sdk_abi.h"
+#include "s1_imaging_abi.h"
 #include "s1_fw_syms.h"
 
 static const S1SdkApi *s_tools_api = 0;
 
+#include "tools_monitor.h"
 #include "tools_shutoff.h"
 #include "tools_trapfocus.h"
 
@@ -203,6 +204,7 @@ int plugin_init(const S1SdkApi *api) {
 
     if (api->deinit_register)
         (void)api->deinit_register(tools_on_deinit, 0);
+    tools_attach_pages(api);
 
     shto_init();
     shto_boot_sync_from_kv();

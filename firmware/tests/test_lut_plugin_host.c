@@ -1804,9 +1804,47 @@ static void test_ei_preview(void)
     puts("[PASS] EI 640/4000: all 26 stops, neutral HUD and distinct preview grids");
 }
 
+static void test_false_color_preview(void)
+{
+    /* Six display bands plus an unpainted midtone. Video and full range
+     * differ around code 20, and the gain is evaluated before the bands. */
+    static const struct { unsigned code, color; } samples[] = {
+        {0, 0x8b45ff}, {20, 0x2580ff}, {100, 0x28d66b}, {128, 0x808080},
+        {150, 0xff80b8}, {230, 0xffda28}, {255, 0xff3030}
+    };
+    unsigned unity = s1_ei_gain(0, 0);
+    for (unsigned i = 0; i < sizeof samples / sizeof *samples; ++i) {
+        unsigned c = samples[i].code;
+        assert(preview_rgb(2, unity, c, c, c) == samples[i].color);
+    }
+    assert(preview_rgb(1, unity, 20, 20, 20) == 0x8b45ff);
+    assert(preview_rgb(2, s1_ei_gain(1, 3), 50, 50, 50) == 0x28d66b);
+
+    MonitorCube ei, combo, restored;
+    S1Monitor m = {.base=1,.thirds=3};
+    assert(!s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_EI, &m));
+    preview_build(ei, NULL, &m);
+    for (unsigned mode = 1; mode <= 2; ++mode) {
+        S1Monitor color = {.false_color=mode};
+        assert(!s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_GUIDES, &color));
+        assert(!s1_monitor_read(S1_MONITOR_V1, &m));
+        assert(m.false_color == mode && m.base == 1 && m.thirds == 3 && !m.applied);
+        preview_build(combo, NULL, &m);
+        assert(memcmp(ei, combo, sizeof ei));
+    }
+    assert(!s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_GUIDES, NULL));
+    assert(!s1_monitor_read(S1_MONITOR_V1, &m) && !m.false_color);
+    preview_build(restored, NULL, &m);
+    assert(!memcmp(ei, restored, sizeof ei));
+    assert(!s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_EI, NULL));
+    assert(s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_GUIDES, &(S1Monitor){.false_color=3}) < 0);
+    puts("[PASS] false color: video/full range, six bands, EI ordering and exact restore");
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_ei_preview();
+    test_false_color_preview();
     test_lut_math_and_dual_compose();
     test_lut_plugin_e2e_and_linkage(argv[1]);
     test_still_dag_and_mmu();
