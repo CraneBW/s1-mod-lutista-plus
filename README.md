@@ -4,6 +4,10 @@
 
 本项目作为 **[qh7574/lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit)**（Stage-1 引导底座、机内刷机门禁与 GPU080 QEMU 仿真平台）的上层卡端应用与插件实现仓库，所有功能迭代完全在存储卡端完成，**无需反复重刷机内 NAND**。
 
+> [!TIP]
+> **预构建包网盘下载**：[夸克网盘](https://pan.quark.cn/s/b23eb5e94c45)（提取码：`kSN5`）  
+> 也可以从本仓库 [Releases](https://github.com/qh7574/s1-mod-lutista-plus/releases) 页面下载对应版本。
+
 ---
 
 ## 免责声明与非官方声明
