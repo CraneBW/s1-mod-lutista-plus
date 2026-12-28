@@ -17,6 +17,7 @@
 
 #include "s1_sdk_abi.h"
 #include "s1_hook.h"
+#include "s1_guides.h"
 
 /* Include lut_plugin.c directly for white-box + API-level testing on host */
 #include "lut_plugin.c"
@@ -1841,10 +1842,51 @@ static void test_false_color_preview(void)
     puts("[PASS] false color: video/full range, six bands, EI ordering and exact restore");
 }
 
+static void test_composition_guides(void)
+{
+    static const GuideRect views[] = {{0,0,1024,682}, {0,0,1600,1200}, {4,13,993,617}};
+    unsigned cases = 0;
+    for (unsigned i = 0; i < sizeof views / sizeof *views; ++i)
+        for (unsigned frame = 0; frame < 8; ++frame)
+            for (unsigned grid = 0; grid < 8; ++grid)
+                for (unsigned safe = 0; safe < 4; ++safe) {
+                    GuideRect view = views[i];
+                    S1Monitor request = {.frame=frame, .grid=grid, .safe=safe};
+                    assert(!s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_GUIDES, &request));
+                    S1Monitor read;
+                    assert(!s1_monitor_read(S1_MONITOR_V1, &read));
+                    assert(read.frame == frame && read.grid == grid && read.safe == safe);
+                    assert(!read.bake_matte && !s1_monitor_grade(&read));
+                    GuidePlan plan;
+                    guide_layout(&plan, view, &read);
+                    assert(!!plan.count == !!(frame || grid || safe));
+                    unsigned action = 0, title = 0;
+                    for (unsigned n = 0; n < plan.count; ++n) {
+                        const GuideFill *f = &plan.fills[n];
+                        GuideRect r = f->rect;
+                        assert(r.w > 0 && r.h > 0 && r.x >= view.x && r.y >= view.y);
+                        assert(r.x+r.w <= view.x+view.w && r.y+r.h <= view.y+view.h);
+                        action += f->rgba == 0x74e1ffd0;
+                        title += f->rgba == 0xffbf4ad0;
+                    }
+                    assert(action == (safe & 1 ? 4u : 0u));
+                    assert(title == (safe & 2 ? 4u : 0u));
+                    ++cases;
+                }
+    GuideRect r;
+    assert(guide_frame(views[0], 1, &r) && r.y == 127 && r.h == 428);
+    assert(guide_frame(views[0], 7, &r) && r.x == 171 && r.w == 682);
+    assert(!guide_frame(views[0], 8, &r));
+    assert(s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_GUIDES, &(S1Monitor){.bake_matte=1}) < 0);
+    assert(!s1_monitor_publish(S1_MONITOR_V1, S1_MONITOR_GUIDES, NULL));
+    printf("[PASS] %u compositions: frame, grid and both safe borders inside view\n", cases);
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_ei_preview();
     test_false_color_preview();
+    test_composition_guides();
     test_lut_math_and_dual_compose();
     test_lut_plugin_e2e_and_linkage(argv[1]);
     test_still_dag_and_mmu();
