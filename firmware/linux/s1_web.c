@@ -816,8 +816,8 @@ static uint32_t find_jpeg_end(const uint8_t *buf, uint32_t len, uint32_t soi) {
 /* Scan header buffer for Panasonic S1 XMP rating tag `<xmp:Rating>X</xmp:Rating>` (X in '0'..'5').
  * Returns 0..5 if found, or -1 if absent. */
 static int extract_xmp_rating(const uint8_t *buf, uint32_t len) {
-    static const char k_pfx[12] = "<xmp:Rating>";
-    static const char k_sfx[13] = "</xmp:Rating>";
+    static const char k_pfx[] = "<xmp:Rating>";
+    static const char k_sfx[] = "</xmp:Rating>";
     for (uint32_t p = 0u; p + 26u <= len; ++p) {
         if (buf[p] == '<' && buf[p + 1u] == 'x' && buf[p + 4u] == ':' && buf[p + 5u] == 'R') {
             int ok = 1;
