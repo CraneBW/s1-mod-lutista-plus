@@ -16,6 +16,8 @@
 #include "s1_heap_abi.h"
 #include "s1_style_abi.h"
 #include "s1_fw_syms.h"
+#include "s1_imaging_abi.h"
+#include "s1_ui_skin.h"
 
 extern void     s1_style_host_reset(uint8_t initial_fw_style);
 extern uint32_t s1_style_host_set_calls(void);
@@ -282,6 +284,204 @@ static void send_press(uint32_t b0, uint32_t b1, uint32_t tick, uint8_t screen) 
     pkt[0] = b0; pkt[1] = b0;
     pkt[4] = b1; pkt[5] = b1;
     s1_key_process_packet(pkt, tick, screen);
+}
+
+static const S1UiPage develop_page = { "Film", G_SUB_ITEMS, 1 };
+static unsigned develop_calls;
+
+static void develop_page_event(unsigned source, unsigned drive, unsigned built, unsigned hits, unsigned failed) {
+    (void)source; (void)drive; (void)built; (void)hits; (void)failed;
+}
+
+static int develop_test_action(void) {
+    return develop_calls++ & 1u; /* first reserves, second cancels */
+}
+
+static void develop_test_load(void) {
+    assert(!s1_key_init() && !s1_ui_init());
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&G_LUT_DESC) == 0);
+    s1_ui_set_loading_owner(1, "ASSIST.S1P");
+    assert(s1_ui_register_plugin(&G_AST_DESC) == 1);
+    s1_ui_set_loading_owner(7, "FILM_SIM.S1P");
+    assert(!s1_ui_attach_page(S1_UI_PAGE_V1, "LUT", &develop_page));
+}
+
+static const S1UiItem *develop_find(const char *label) {
+    const S1UiItem *rows[32];
+    unsigned n = s1_ui_get_active_items(rows, 32);
+    for (unsigned i = 0; i < n; ++i)
+        if (!strcmp(rows[i]->label, label)) return rows[i];
+    return 0;
+}
+
+static uint32_t develop_packet(uint32_t tick, uint8_t scope, int hw,
+                              uint32_t held, uint32_t press, uint32_t repeat, uint32_t release) {
+    uint32_t pkt[22] = {held, press, repeat, release};
+    s1_key_process_packet_ex(pkt, tick, scope, hw);
+    return pkt[1];
+}
+
+static void test_develop_hotkey(void) {
+    static const char key[] = "冲印预约快捷键|Develop Hotkey";
+    static const char float_key[] = "浮窗呼出快捷键|Float Hotkey";
+    static const char float_en[] = "快速浮窗呼出开关|Live View Quick Float";
+    enum { LV = S1_KEY_SCOPE_LIVEVIEW, DEV = 0x400, HALF = 0x100, FULL = 0x200 };
+    mock_fs_reset();
+    s1_kv_init(0);
+    develop_test_load();
+    const S1UiSkinHost *host = ui_skin_host();
+    const S1OpticalV1 *opt = &s1_optical_v1;
+    assert(!develop_find(key));
+    assert(opt->bind_develop_key(&develop_page, develop_test_action) < 0);
+    assert(!opt->bind(&develop_page, develop_page_event));
+    assert(!develop_find(key)); /* old Film binding has no shortcut */
+    assert(!opt->bind_develop_key(&develop_page, develop_test_action));
+    s1_ui_set_loading_owner(-1, 0);
+    s1_ui_open_menu();
+    const S1UiItem *dev = develop_find(key), *lut = develop_find(float_key), *rows[32];
+    unsigned n = host->items(rows, 32);
+    assert(dev && lut && rows[n-1] == dev && rows[n-2] == lut);
+    assert(!*dev->u.picker.val && host->count(dev) == 10);
+    for (unsigned i = 0; i < host->count(dev); ++i) {
+        char a[64], b[64];
+        host->choice(dev, i, a, sizeof a);
+        if (i) host->choice(lut, i-1, b, sizeof b);
+        assert(!strcmp(a, i ? b : "关闭|Off"));
+    }
+    host->commit(dev, 1); /* LUT Fn1 */
+    assert(!*dev->u.picker.val && strstr(s1_ui_get_toast(0), "不能相同"));
+    host->commit(dev, 2); /* enabled Assist Fn2 */
+    assert(!*dev->u.picker.val);
+    host->commit(dev, 3); /* AF-ON */
+    host->commit(lut, 2);
+    assert(*dev->u.picker.val == 3 && !*lut->u.picker.val);
+    host->select_tab(1, 0, 0);
+    const S1UiItem *assist = develop_find(float_key), *assist_en = develop_find(float_en);
+    host->commit(assist, 2);
+    assert(*assist->u.picker.val == 1);
+    host->adjust(assist_en, 1, 0); /* disabled Assist can store the same key */
+    host->commit(assist, 2);
+    host->adjust(assist_en, 1, 0); /* but enabling it is rejected */
+    assert(*assist->u.picker.val == 2 && !*assist_en->u.toggle.val);
+    host->select_tab(2, 0, 0);
+    const S1UiItem *global = develop_find("全局 Live View 浮窗总开关|Global Quick Float");
+    host->adjust(global, 1, 0);
+    host->select_tab(1, 0, 0);
+    host->adjust(assist_en, 1, 0);
+    assert(*assist_en->u.toggle.val); /* global off: Assist can't fire */
+    host->select_tab(2, 0, 0);
+    host->adjust(global, 1, 0);
+    assert(!host->state->global_float_en && strstr(s1_ui_get_toast(0), "不能相同"));
+    host->close();
+    assert(!host->state->global_float_en);
+
+    assert(!develop_packet(10, LV, 1, DEV, DEV, 0, 0));
+    assert(develop_packet(49, LV, 1, 0, 0, 0, DEV) == DEV); /* 507 ms: stock short */
+    assert(!develop_packet(100, LV, 1, DEV, DEV, 0, 0));
+    /* A fast retry must be visible even if the last shot just ended. */
+    assert(opt->shutter_ui(S1_SHOT_ABORT) && s1_ui_shutter_ticket());
+    develop_packet(140, LV, 1, DEV, 0, DEV, 0);
+    assert(develop_calls == 1 && !s1_ui_shutter_ticket() && strstr(s1_ui_get_toast(0), "正在准备"));
+    develop_packet(180, LV, 1, DEV, 0, DEV, 0);
+    develop_packet(200, LV, 1, 0, 0, 0, DEV);
+    assert(develop_calls == 1);
+    develop_packet(210, LV, 1, DEV, DEV, 0, 0);
+    develop_packet(250, LV, 1, 0, 0, 0, DEV); /* 520 ms: release-only */
+    assert(develop_calls == 2 && strstr(s1_ui_get_toast(0), "预约已取消"));
+    assert(host->state->open_float_cnt == 0);
+
+    for (unsigned hold = 0; hold < 2; ++hold) {
+        uint32_t t = 300 + 100 * hold;
+        s1_ui_open_menu();
+        develop_packet(t, LV, 1, DEV, DEV, 0, 0); /* extension menu, native scope still LV */
+        host->close();
+        if (hold) develop_packet(t+40, LV, 1, DEV, 0, DEV, 0);
+        develop_packet(t+45, LV, 1, 0, 0, 0, DEV);
+    }
+    develop_packet(450, LV, 1, DEV, DEV, 0, 0);
+    s1_ui_open_menu(); /* window closed and reopened between hardware scans */
+    host->close();
+    develop_packet(490, LV, 1, 0, 0, 0, DEV);
+    for (unsigned scope = S1_KEY_SCOPE_MENU; scope <= S1_KEY_SCOPE_OTHER; scope <<= 1) {
+        unsigned t = 500 + scope * 100;
+        develop_packet(t, scope, 1, DEV, DEV, 0, 0);
+        develop_packet(t+41, LV, 1, 0, 0, 0, DEV);
+        develop_packet(t+50, LV, 1, DEV, DEV, 0, 0);
+        develop_packet(t+51, scope, 1, DEV, 0, 0, 0);
+        develop_packet(t+91, LV, 1, 0, 0, 0, DEV);
+    }
+    develop_packet(1500, LV, 0, DEV, DEV, 0, 0);
+    develop_packet(1540, LV, 0, 0, 0, 0, DEV);
+    assert(!s1_key_set_virtual(S1_KEY_ID_AF_ON, 1));
+    develop_packet(1550, LV, 1, 0, 0, 0, 0);
+    develop_packet(1590, LV, 1, 0, 0, 0, 0);
+    assert(!s1_key_set_virtual(S1_KEY_ID_AF_ON, 0));
+    develop_packet(1591, LV, 1, 0, 0, 0, 0);
+    develop_packet(1600, LV, 1, DEV | HALF, DEV | HALF, 0, 0);
+    develop_packet(1640, LV, 1, 0, 0, 0, DEV | HALF);
+    develop_packet(1700, LV, 1, DEV, DEV, 0, 0);
+    develop_packet(1710, LV, 1, DEV | FULL, FULL, 0, 0);
+    develop_packet(1740, LV, 1, DEV, 0, 0, FULL);
+    develop_packet(1750, LV, 1, 0, 0, 0, DEV);
+    assert(develop_calls == 2 && host->state->mode == S1_UI_MODE_CLOSED);
+
+    assert(!opt->bind(&develop_page, 0) && !develop_find(key));
+    assert(develop_packet(1800, LV, 1, DEV, DEV, 0, 0) == DEV);
+    s1_kv_init(0); /* persisted choice, not an appointment */
+    develop_test_load();
+    assert(!opt->bind(&develop_page, develop_page_event));
+    assert(!opt->bind_develop_key(&develop_page, develop_test_action));
+    assert(*develop_find(key)->u.picker.val == 3);
+    for (int32_t stored = 1; stored <= 11; stored += 10) {
+        /* A stale Fn1 collision (even with Global Float off) and invalid value. */
+        assert(!s1_kv_set_i32(s1_kv_open_internal(S1_KV_SYS_MOD_NAME, 1), "_dev_hk", stored));
+        develop_test_load();
+        assert(!opt->bind(&develop_page, develop_page_event));
+        assert(!opt->bind_develop_key(&develop_page, develop_test_action));
+        assert(!*develop_find(key)->u.picker.val);
+    }
+    /* Exercise every exposed option, including the separate joystick bank.
+     * Global Float is still off. The LUT's own key stays reserved. */
+    assert(!host->state->global_float_en);
+    dev = develop_find(key);
+    lut = develop_find(float_key);
+    const uint32_t bits[] = {0x80000, 0x100000, 0x400, 0x2000, 0x1000000,
+                             0x800000, 0x2000000, 0x4000, 0x10};
+    assert(host->count(dev) == 1 + sizeof bits / sizeof bits[0]);
+    for (unsigned i = 0; i < sizeof bits / sizeof bits[0]; ++i) {
+        host->commit(lut, i == 0);
+        host->commit(dev, i + 1);
+        assert(*dev->u.picker.val == (int)i + 1);
+        uint32_t pkt[22] = {0};
+        unsigned b = i == 8 ? 8 : 0, t = 2000 + i * 100;
+        pkt[b] = pkt[b+1] = bits[i];
+        s1_key_process_packet_ex(pkt, t, LV, 1);
+        assert(!pkt[b+1]);
+        memset(pkt, 0, sizeof pkt);
+        pkt[b+3] = bits[i];
+        s1_key_process_packet_ex(pkt, t+40, LV, 1);
+        assert(develop_calls == 3 + i);
+        host->commit(dev, 0);
+        pkt[b] = pkt[b+1] = bits[i];
+        s1_key_process_packet_ex(pkt, t+50, LV, 1);
+        assert(pkt[b+1] == bits[i]);
+        memset(pkt, 0, sizeof pkt);
+        pkt[b+3] = bits[i];
+        s1_key_process_packet_ex(pkt, t+51, LV, 1);
+    }
+    S1KeyHookSpec fill = { .key_id = S1_KEY_ID_MOVIE, .events = S1_KEY_EV_LONG_PRESS,
+                           .scope = LV, .cb = cb_test_lp };
+    S1KeyHandle last = -1, h;
+    while ((h = s1_key_register(&fill)) >= 0) last = h;
+    host->commit(dev, 3);
+    assert(!*dev->u.picker.val && strstr(s1_ui_get_toast(0), "快捷键已满"));
+    assert(last >= 0 && !s1_key_unregister(last));
+    host->commit(dev, 4);
+    assert(*dev->u.picker.val == 4);
+    host->commit(dev, 3);
+    assert(*dev->u.picker.val == 3);
+    printf("[PASS] Develop hotkey: nine bindings, conflicts, KV, physical hold, release and capacity\n");
 }
 
 static void test_lutista_ui_e2e(void) {
@@ -1064,6 +1264,7 @@ int main(void) {
     test_nested_subpage_persist();
     test_v24_virtual_shutter_and_lv_hud();
     test_v25_remote_ui_reflection();
+    test_develop_hotkey();
     printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
     return 0;
 }
