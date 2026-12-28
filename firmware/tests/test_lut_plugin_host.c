@@ -77,6 +77,23 @@ static int map_cam_to_host(const char *cam, char *out, size_t cap) {
 static uint32_t g_vfs_open_src_cube = 0u;
 static uint32_t g_vfs_open_s1l      = 0u;
 static uint32_t g_vfs_read_calls    = 0u;
+static unsigned batch_holds, batch_visible, batch_released, batch_writes, batch_flushes;
+
+static void observe_batch(int active, uint16_t cur, uint16_t total, uint8_t pct,
+                          const char *title, const char *detail)
+{
+    s1_ui_set_progress(active, cur, total, pct, title, detail);
+    assert(!!s1_ui_get_progress(0) == !!active);
+    assert(!!s1_ui_progress_visible() == !!(active && cur));
+    if (!active) ++batch_released;
+    else if (cur) ++batch_visible;
+    else ++batch_holds;
+}
+static void observe_yield(uint32_t ms)
+{
+    if (ms == 4u) ++batch_flushes;
+    assert(ms != 2u);
+}
 
 static void host_vfs_reset_counters(void) {
     g_vfs_open_src_cube = 0u;
@@ -108,6 +125,7 @@ static int32_t host_vfs_read64(void *hnd, void *buf, uint32_t len) {
 
 static int32_t host_vfs_write64(void *hnd, const void *buf, uint32_t len) {
     FILE *fp = *(FILE **)hnd;
+    ++batch_writes;
     return fp ? (int32_t)fwrite(buf, 1, len, fp) : -1;
 }
 
@@ -119,16 +137,17 @@ static int32_t host_vfs_close64(void *hnd) {
 
 static void host_noop_cache(uint32_t a, uint32_t b) { (void)a; (void)b; }
 
-static S1SdkApi build_host_api(void) {
+static S1ImagingSdk build_host_api(void) {
     S1SdkApi api;
     memset(&api, 0, sizeof(api));
     api.abi_major          = 2u;
-    api.abi_minor          = 3u;
-    api.struct_size        = (uint32_t)sizeof(api);
+    api.abi_minor          = 5u;
+    api.struct_size        = (uint32_t)sizeof(S1ImagingSdk);
     api.hook_bl            = s1_hook_bl;
     api.dcache_clean       = host_noop_cache;
     api.dcache_clean_inv   = host_noop_cache;
     api.icache_sync_smp    = host_noop_cache;
+    api.crc32              = lut_crc32_buf;
     api.vfs_open64         = host_vfs_open64;
     api.vfs_read64         = host_vfs_read64;
     api.vfs_write64        = host_vfs_write64;
@@ -177,7 +196,7 @@ static S1SdkApi build_host_api(void) {
     api.sched_add_timer    = s1_sched_add_timer;
     api.sched_del_timer    = s1_sched_del_timer;
     api.sched_post_deferred = s1_sched_post_deferred;
-    return api;
+    return (S1ImagingSdk){.skin.base = api, .lut_codec = &s1_lut_codec_v1};
 }
 
 static uint32_t g_mock_apply_slot = 99u, g_mock_apply_lcd = 99u, g_mock_apply_hdmi = 99u;
@@ -278,6 +297,33 @@ static void test_lut_math_and_dual_compose(void) {
     printf("[PASS] test_lut_math_and_dual_compose\n");
 }
 
+static void test_standalone_v1(const S1SdkApi *sdk)
+{
+    static uint8_t file[S1L17_TOTAL_SIZE];
+    static uint16_t preview[S1L_BEEF9_WORDS];
+    static uint32_t nodes[S1L_YCBCR17_NODES];
+    char path[512];
+    assert(!map_cam_to_host("A:\\LUT\\KODAK23.S1L", path, sizeof path));
+    FILE *f = fopen(path, "rb");
+    assert(f && fread(file, 1, sizeof file, f) == sizeof file && !fclose(f));
+    assert(!map_cam_to_host("A:\\LUT\\ORIGV1.S1L", path, sizeof path));
+    memset(file + 40, 0, 23); /* standalone v1, keep the style byte */
+    S1LutCatalogEntry entry = {.fmt=S1_LUT_FMT_S1L, .fname="ORIGV1.S1L"};
+    uint32_t grid;
+    uint8_t rebuilt;
+    for (int test = 0; test < 4; ++test) {
+        if (test == 1) file[56] = 1; /* bad nonzero checksum */
+        if (test == 2) { file[56] = 0; file[41] = 1; } /* unknown metadata */
+        if (test == 3) { file[41] = 0; file[sizeof file - 4] ^= 1; }
+        f = fopen(path, test ? "wb" : "wbx");
+        assert(f && fwrite(file, 1, sizeof file, f) == sizeof file && !fclose(f));
+        int rc = lut_load_entry(sdk, &entry, s_io_buf, preview, nodes, &grid, &rebuilt, 0);
+        assert(test ? rc != 0 : rc == 0 && grid == 17 && !rebuilt);
+    }
+    assert(!remove(path));
+    puts("[PASS] legacy standalone S1L and corrupt header, metadata or payload");
+}
+
 static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     strncpy(g_root_a, sample_sd_root, sizeof(g_root_a) - 1u);
     g_root_a[sizeof(g_root_a) - 1u] = '\0';
@@ -295,13 +341,22 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     assert(s1_key_init() == 0);
     assert(s1_ui_init() == 0);
 
-    S1SdkApi api = build_host_api();
+    static S1ImagingSdk api;
+    api = build_host_api();
+    api.skin.base.struct_size = sizeof(S1UiSkinSdk);
+    assert(plugin_init(&api.skin.base) < 0);
+    api.skin.base.struct_size = sizeof api;
     s1_kv_set_loading_owner("LUT.S1P");
     s1_ui_set_loading_owner(0, "LUT.S1P");
-    assert(plugin_init(&api) == 0);
+    assert(plugin_init(&api.skin.base) == 0);
+    char style[48];
+    assert(pick_style_count(0) > S1_STYLE_CLASN);
+    pick_style_label(S1_STYLE_CLASN, style, sizeof(style), 0);
+    assert(!strcmp(style, "L.新经典|L.ClassicNeo") && api.skin.base.style_to_fw_raw(S1_STYLE_CLASN) == 0x17);
+    puts("[PASS] test_lut_classicneo_picker");
 
     /* Verify AVIO mock hw */
-    S1LvMockHw hw;
+    static S1LvMockHw hw; /* s_lv retains this mock across batch tests. */
     memset(&hw, 0, sizeof(hw));
     hw.slot_ptrs[1] = 0x00166000u; /* Stock Slot 1 */
     hw.direct_apply_fn = mock_lv_apply;
@@ -321,6 +376,7 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     int idx_vlog = find_catalog_by_fname("VLOG709.CUB");
     int idx_warm = find_catalog_by_fname("KODAK23.S1L");
     assert(idx_vlog > 0 && idx_warm > 0);
+    test_standalone_v1(&api.skin.base);
     on_free_l1_chg(idx_vlog);
     assert(s_free_style == (int32_t)S1_STYLE_VLOG);
     /* Still disabled -> style stays STD */
@@ -358,7 +414,7 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
 
     /* Verify subsequent cache-only load hits CACHE\*.S1L without rebake! */
     uint8_t reb = 1u; uint32_t og = 0u;
-    assert(lut_load_entry(&api, &s_mem->catalog[idx_vlog - 1], s_io_buf, s_beef_buf[s_beef_idx ^ 1u],
+    assert(lut_load_entry(&api.skin.base, &s_mem->catalog[idx_vlog - 1], s_io_buf, s_beef_buf[s_beef_idx ^ 1u],
                           s_mem->lut2_raw, &og, &reb, 0) == 0);
     assert(reb == 0u && og == 17u); /* Instant Cache HIT! */
 
@@ -437,6 +493,11 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     printf("[PASS] test_lut_plugin_e2e_and_linkage\n");
 }
 
+/* Host pointer alignment may exceed the 4-byte alignment of ARM DAG fields. */
+static void dag_put_ptr(uint8_t *field, const uint8_t *ptr) {
+    memcpy(field, &ptr, sizeof ptr);
+}
+
 static void test_still_dag_and_mmu(void) {
     /* 1. Verified DC-S1 V2.40 MC892 MMU translation table (0x00D18358 + 02_loader3.bin + pools @ 0x00295D50) */
     int cached = -1;
@@ -469,8 +530,8 @@ static void test_still_dag_and_mmu(void) {
     memset(ctx_buf, 0, sizeof(ctx_buf));
     memset(stages, 0, sizeof(stages));
     memset(cfg, 0, sizeof(cfg));
-    *(uint8_t **)(ctx_buf + 0x14u) = stages;
-    *(uint8_t **)(ctx_buf + 0x24u) = cfg;
+    dag_put_ptr(ctx_buf + 0x14u, stages);
+    dag_put_ptr(ctx_buf + 0x24u, cfg);
 
     /* Stage 0: ISP (kind=0), Stage 1: RAW (kind=2, dep=0),
      * Stage 2: CDU (kind=4, dep=bit0, shared Y),
@@ -484,9 +545,9 @@ static void test_still_dag_and_mmu(void) {
         *(uint32_t *)(void *)(st + S1_DAG_OFF_DEP)    = deps[i];
         *(uint32_t *)(void *)(st + S1_DAG_OFF_KIND)   = kinds[i];
         if (i == 2u || i == 3u)
-            *(const uint8_t **)(void *)(st + S1_DAG_OFF_SRC_DESC) = (const uint8_t *)desc_shared;
+            dag_put_ptr(st + S1_DAG_OFF_SRC_DESC, (const uint8_t *)desc_shared);
         else if (i == 4u)
-            *(const uint8_t **)(void *)(st + S1_DAG_OFF_SRC_DESC) = (const uint8_t *)desc_other;
+            dag_put_ptr(st + S1_DAG_OFF_SRC_DESC, (const uint8_t *)desc_other);
     }
     /* Put stage index 2 (CDU) into cfg+0x1D8, stage index 3 (Resizer) into cfg+0x1F0,
      * and put bitflags = 2 (intentionally < count!) into cfg+0x1F4 which MUST NOT be remapped! */
@@ -521,8 +582,8 @@ static void test_still_dag_and_mmu(void) {
     uint8_t stages7[7u * S1_DAG_STAGE_STRIDE];
     memset(stages7, 0, sizeof(stages7));
     memset(cfg, 0, sizeof(cfg));
-    *(uint8_t **)(ctx_buf + 0x14u) = stages7;
-    *(uint8_t **)(ctx_buf + 0x24u) = cfg;
+    dag_put_ptr(ctx_buf + 0x14u, stages7);
+    dag_put_ptr(ctx_buf + 0x24u, cfg);
 
     const uint32_t k7[7]    = { 0u, 2u, 4u, 1u, 1u, 4u, 4u };
     const uint32_t trig7[7] = { 0u, 4u, 4u, 4u, 3u, 2u, 4u };
@@ -535,9 +596,9 @@ static void test_still_dag_and_mmu(void) {
         *(uint32_t *)(void *)(st + S1_DAG_OFF_KIND)   = k7[i];
         if (i == 3u) *(uint32_t *)(void *)(st + 0x40u) = 1u; /* Paired Resizer! */
         if (i == 2u || i == 3u)
-            *(const uint8_t **)(void *)(st + S1_DAG_OFF_SRC_DESC) = (const uint8_t *)desc_shared;
+            dag_put_ptr(st + S1_DAG_OFF_SRC_DESC, (const uint8_t *)desc_shared);
         else if (i >= 4u)
-            *(const uint8_t **)(void *)(st + S1_DAG_OFF_SRC_DESC) = (const uint8_t *)desc_other;
+            dag_put_ptr(st + S1_DAG_OFF_SRC_DESC, (const uint8_t *)desc_other);
     }
     *(uint32_t *)(void *)(cfg + 0x1D8u) = 2u;
     *(uint32_t *)(void *)(cfg + 0x1DCu) = 3u;
@@ -580,7 +641,7 @@ static void test_still_dag_and_mmu(void) {
         *(uint32_t *)(void *)(st + S1_DAG_OFF_DEP) = (i > 0u) ? 1u : 0u;
         *(uint32_t *)(void *)(st + S1_DAG_OFF_KIND)= (i == 0u) ? 0u : ((i == 2u) ? 4u : 1u);
         if (i == 2u || i == 3u)
-            *(const uint8_t **)(void *)(st + S1_DAG_OFF_SRC_DESC) = (const uint8_t *)desc_shared;
+            dag_put_ptr(st + S1_DAG_OFF_SRC_DESC, (const uint8_t *)desc_shared);
     }
     uint32_t cnt4 = 4u;
     assert(s1_photo_test_dag_serialize(ctx_buf, &cnt4) == 0u);
@@ -1018,8 +1079,8 @@ static void test_exfat_manifest_list_txt(const char *tmp_root) {
     fprintf(fm, "Kodak 2383 Warm Film.cube\r\n");
     fclose(fm);
 
-    S1SdkApi api = build_host_api();
-    s_api = &api;
+    S1ImagingSdk api = build_host_api();
+    s_api = &api.skin.base;
     lut_scan_catalog();
     /* Manifest entry must appear FIRST with custom title & VLOG style, deduplicated! */
     assert(s_cat_cnt >= 1u);
@@ -1078,6 +1139,7 @@ static void test_smp_pri_and_avio_pingpong(void) {
     assert(st.saved_slot1 == 0x00166000u);
     assert(hw.slot_ptrs[1] == (uint32_t)(uintptr_t)buf_a);
     assert(st.applied == 1u);
+    assert(!s_mock_last_hdmi && !hw.hdmi_force && !hw.force_repush[1]);
 
     /* Swap to buf_b (ping-pong!) -> saved_slot1 MUST remain stock 0x00166000! */
     s1_lv_avio_set_buf(&st, buf_b);
@@ -1097,7 +1159,7 @@ static void test_smp_pri_and_avio_pingpong(void) {
     /* Return to Live View (disp_mode == 0): re-binds buf_b and force-pushes dirty! */
     hw.disp_mode = 0u;
     hw.lcd_force = 0u; hw.hdmi_force = 0u;
-    s1_lv_avio_on_apply(&st, 0u, 0u, 0u, 1, mock_lv_apply_cb);
+    s1_lv_avio_on_apply(&st, 0u, 0u, 1u, 1, mock_lv_apply_cb);
     assert(hw.slot_ptrs[1] == (uint32_t)(uintptr_t)buf_b);
     assert(hw.lcd_force == 1u && hw.hdmi_force == 1u);
     assert(st.applied == 1u && st.pending_dirty == 0u);
@@ -1106,19 +1168,34 @@ static void test_smp_pri_and_avio_pingpong(void) {
     printf("[PASS] test_smp_pri_and_avio_pingpong\n");
 }
 
-static void test_real_sd_lut_batch_all(const char *tmp_root) {
-    struct stat st;
-    if (stat("/home/qh7574/projects/SD-LUT/LIST.TXT", &st) != 0)
-        return;
-
-    /* Map A: to a clean temp copy pointing at all 13 real user SD-LUT files */
-    char work_root[256], cmd[2048];
-    snprintf(work_root, sizeof(work_root), "%s/_real_sd_batch", tmp_root);
-    snprintf(cmd, sizeof(cmd),
-             "rm -rf \"%s\" && mkdir -p \"%s/LUT\" && cp -a /home/qh7574/projects/SD-LUT/*.cube /home/qh7574/projects/SD-LUT/*.S1L /home/qh7574/projects/SD-LUT/LIST.TXT \"%s/LUT/\"",
-             work_root, work_root, work_root);
-    int sys_rc = system(cmd);
-    assert(sys_rc == 0);
+static void test_offline_lut_batch_all(const char *tmp_root) {
+    /* Generate a fresh 13-entry catalog instead of depending on a private path.
+     * The two long names exercise LIST.TXT and the original cache-key checks. */
+    char work_root[256], path[512];
+    snprintf(work_root, sizeof(work_root), "%s/batch", tmp_root);
+    assert(!mkdir(work_root, 0700));
+    snprintf(path, sizeof(path), "%s/LUT", work_root);
+    assert(!mkdir(path, 0700));
+    snprintf(path, sizeof(path), "%s/LUT/LIST.TXT", work_root);
+    FILE *list = fopen(path, "wb");
+    assert(list);
+    for (unsigned i = 0; i < 13; ++i) {
+        char filename[32];
+        snprintf(filename, sizeof(filename), "TEST%02u.cube", i);
+        const char *name = i == 1 ? "Filmlike-V2.cube" : i == 3 ? "GR-Negative.cube" : filename;
+        fprintf(list, "%s\r\n", name);
+        snprintf(path, sizeof(path), "%s/LUT/%s", work_root, name);
+        FILE *cube = fopen(path, "wb");
+        assert(cube);
+        unsigned size = i == 1 ? 33 : 2;
+        fprintf(cube, "#LUMIXPHOTOSTYLE %s\nLUT_3D_SIZE %u\n", i == 1 ? "CNEV" : "STD", size);
+        for (unsigned b = 0; b < size; ++b)
+            for (unsigned g = 0; g < size; ++g)
+                for (unsigned r = 0; r < size; ++r)
+                    fprintf(cube, "%.6f %.6f %.6f\n", (double)r/(size-1), (double)g/(size-1), (double)b/(size-1));
+        assert(!fclose(cube));
+    }
+    assert(!fclose(list));
 
     strncpy(g_root_a, work_root, sizeof(g_root_a) - 1u);
     g_root_a[sizeof(g_root_a) - 1u] = '\0';
@@ -1127,8 +1204,9 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
     s_mem = 0;
     s1_style_host_reset(0x00u);
 
-    S1SdkApi api = build_host_api();
-    s_api = &api;
+    S1ImagingSdk api = build_host_api();
+    s_api = &api.skin.base;
+    s1_lv_avio_init(&s_lv,&api.skin.base,0);
     lut_scan_catalog();
     assert(s_cat_cnt == 13u);
     assert(strcmp(s_mem->catalog[3].fname, "GR-Negative.cube") == 0);
@@ -1144,11 +1222,13 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
     s_batch_busy = 1u;
     assert(lut_batch_worker_body(1) == 0);
     assert(s_batch_busy == 0u && s_reconfig_busy == 0u);
-    assert(s_comp_ready == 1u && s_beef_ready == 1u && s_deferred_uitsk_sync == 1u);
-    /* Deferred style sync runs on next uiTSK key hook, NOT inside background worker! */
+    assert(s_comp_ready == 1u && s_beef_ready == 0u && s_deferred_uitsk_sync == 1u);
+    /* Deferred publication and style sync run on uiTSK, NOT inside the worker. */
     assert(s1_style_get_fw_raw() == 0x00u);
     assert(on_batch_key_hook(0, 0) == S1_KEY_PASS);
-    assert(s_deferred_uitsk_sync == 0u && s1_style_get_fw_raw() == 0x08u);
+    assert(s_deferred_uitsk_sync && !s_beef_ready);
+    lut_heartbeat_tick();
+    assert(s_deferred_uitsk_sync == 0u && s_beef_ready == 1u && s1_style_get_fw_raw() == 0x08u);
 
     /* Verify EVERY ONE of the 13 user LUTs now loads cache-only in O(1) with 0 errors! */
     for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
@@ -1156,13 +1236,13 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
         uint32_t og = 0u;
         uint32_t cap = 0u;
         uint8_t *io = get_dfs_io_buf(&cap);
-        assert(lut_load_entry_ex(&api, &s_mem->catalog[i], io, cap,
-                                 s_beef_buf[s_beef_idx ^ 1u], s_mem->lut2_raw,
+        assert(lut_load_entry_ex(&api.skin.base, &s_mem->catalog[i], io, cap,
+                                 s_mem->beef_scratch, s_mem->lut2_raw,
                                  &og, &rb, 0 /* cache-only */, 0, 0, 0) == 0);
         assert(rb == 0u && (og == 17u || og == 33u));
     }
 
-    /* Verify Scheme 1 + Scheme 3 precision toggling on real 33^3 SD LUT (Filmlike-V2.cube):
+    /* Verify Scheme 1 + Scheme 3 precision toggling on 33^3 LUT (Filmlike-V2.cube):
      *   - Default s_bake_prec == 0 -> s_comp_grid == 17 (instant RAM cap, zero cache rebuild!)
      *   - Toggle s_bake_prec == 1  -> s_comp_grid == 33 + simultaneous comp_ycbcr17 ready! */
     assert(s_bake_prec == 0 && s_comp_grid == 17u);
@@ -1203,14 +1283,26 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
     strncpy(g_root_b, work_root, sizeof(g_root_b) - 1u);
     g_root_b[sizeof(g_root_b) - 1u] = '\0';
     s1_fs_host_set_roots(0, g_root_b);
+    /* Configure an isolated scheduler for the explicit Slot-B rescan. No
+     * Film provider is registered in this standalone LUT-only fixture. */
+    assert(!s1_sched_init() && !s1_key_init());
+    s1_photo_test_reset();
+    S1BootstrapEnv env={.drive_idx=1};
+    api.skin.base.boot_env=&env;
+    api.media_try=s1_fs_media_try;
+    api.media_release=s1_fs_media_release;
+    api.skin.base.key_is_phys_held=s1_key_is_phys_held;
+    api.cache=&s1_cache_v1;
+    uint32_t stamp=100;
     for (uint32_t round = 0u; round < 5u; ++round) {
-        assert(act_rescan_luts(0) == 0);
+        assert(act_rescan_luts(0) == 0 && warming());
+        while (warming()) { assert(stamp<10000); s1_sched_host_tick(++stamp); }
         assert(s_cat_cnt == 13u && s_cat_cnt_a == 0u && s_cat_cnt_b == 13u && s_cat_cnt_c == 0u);
         assert(s_last_apply_rc == 0 && s_lut_parse_scratch.last_cache_rc == 0);
         assert(s_comp_ready == 1u && s_beef_ready == 1u);
         uint8_t tk = 0u;
         const char *tm = s1_ui_get_toast(&tk);
-        assert(tm != 0 && tk == S1_UI_TOAST_OK && strstr(tm, "已刷新 LUT 列表") != 0);
+        assert(tm && strstr(tm,"Warmed 0, Skipped 13"));
     }
     /* Switch across all 13 LUTs on Slot B: after rescan -> 100% cache hits! */
     for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
@@ -1258,29 +1350,23 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
         assert(s_last_bake_ms == 200u && s_est_bake_ms == 0u);
         s_last_bake_ms = 0u;
     }
-    /* Delete cache for active .cube LUT -> act_rescan_luts() MUST preserve NOCACHE toast & report NOCACHE(-1)! */
+    /* Removing an active cache must not retire the live writer. Rescan
+     * rebuilds a 17^3 file cooperatively instead of falling into NOCACHE. */
     on_free_l1_chg(2); /* Filmlike-V2.cube */
     assert(s_comp_ready == 1u);
     {
-        char cn[16], cp[96], stbuf[128];
+        char cn[16], cp[96];
         lut_make_cache_name("Filmlike-V2.cube", S1_LUT_FMT_CUBE, cn);
         lut_build_path(cp, sizeof(cp), 1u, "CACHE", cn);
         assert(s1_fs_unlink(cp) == 0);
-        assert(act_rescan_luts(0) == 0);
-        assert(s_last_apply_rc == LUT_ERR_NO_CACHE && s_lut_parse_scratch.last_cache_rc == -1);
-        assert(s_comp_ready == 0u);
-        uint8_t tk = 0u;
-        const char *tm = s1_ui_get_toast(&tk);
-        assert(tm != 0 && tk == S1_UI_TOAST_WARN && strstr(tm, "当前LUT还没有高速缓存") != 0);
-        fmt_lut_status(stbuf, sizeof(stbuf));
-        assert(strstr(stbuf, "NOCACHE(-1)") != 0);
+        assert(!act_rescan_luts(0) && warming() && s_comp_ready);
+        while (warming()) { assert(stamp<10000); s1_sched_host_tick(++stamp); }
+        assert(s1_fs_file_exists(cp) && s_comp_ready);
+        assert(strstr(s1_ui_get_toast(0),"Warmed 1, Skipped 12"));
     }
     g_root_b[0] = '\0';
 
-    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", work_root);
-    sys_rc = system(cmd);
-    assert(sys_rc == 0);
-    printf("[PASS] test_real_sd_lut_batch_all (13/13 real SD LUTs cached, Slot-B rescan & precision verified)\n");
+    printf("[PASS] test_offline_lut_batch_all (13/13 generated LUTs cached, Slot-B rescan & precision verified)\n");
 }
 
 static void test_zero_blocking_live_switch(const char *sample_sd_root) {
@@ -1301,14 +1387,33 @@ static void test_zero_blocking_live_switch(const char *sample_sd_root) {
     assert(s1_key_init() == 0);
     assert(s1_ui_init() == 0);
 
-    S1SdkApi api = build_host_api();
+    S1ImagingSdk api = build_host_api();
     s1_kv_set_loading_owner("LUT.S1P");
     s1_ui_set_loading_owner(0, "LUT.S1P");
-    assert(plugin_init(&api) == 0);
+    assert(plugin_init(&api.skin.base) == 0);
     assert(s_cat_cnt >= 3u);
 
-    /* Ensure all sample LUTs have caches built first */
+    /* Exercise the real batch loader and cache-only readback under a
+     * slow clock and a fast hit. Include wrap of the RTOS millisecond tick. */
+    api.skin.base.ui_set_progress = observe_batch;
+    api.skin.base.yield_ms = observe_yield;
+    unsigned step = s_host_bake_tick_step;
+    s_host_bake_tick_step = 201;
+    s_host_bake_tick_ms = UINT32_MAX - 50;
     assert(act_build_lut_cache(0) == 0);
+    assert(batch_holds == 1 && batch_visible && batch_released == 1 && !s_batch_busy);
+    unsigned previous = batch_writes;
+    batch_visible = batch_flushes = 0;
+    host_vfs_reset_counters();
+    s_host_bake_tick_step = 0;
+    assert(act_build_lut_cache(0) == 0);
+    assert(batch_holds == 2 && !batch_visible && batch_released == 2 && !s_batch_busy);
+    assert(g_vfs_open_src_cube && g_vfs_open_s1l && g_vfs_read_calls);
+    assert(batch_writes == previous && !batch_flushes && strstr(s1_ui_get_toast(0), "LUTs Cached"));
+    api.skin.base.ui_set_progress = s1_ui_set_progress;
+    api.skin.base.yield_ms = s1_photo_yield_ms;
+    s_host_bake_tick_step = step;
+    puts("[PASS] batch validation: cold progress, hot CRC reads without a modal, write or flush delay");
 
     /* 1. Optimization #1: live cache-only load of a cached .CUB MUST NOT open the source .CUB,
      *    and coalesced 16 KiB S1L read finishes a 22,636 B 17^3 .S1L in exactly 2 vfs_read64 calls! */
@@ -1328,7 +1433,7 @@ static void test_zero_blocking_live_switch(const char *sample_sd_root) {
     assert(io_cap == S1_LUT_BATCH_IO);
     uint32_t og = 0u;
     uint8_t rb = 1u;
-    assert(lut_load_entry_ex(&api, &s_mem->catalog[idx_vlog - 1], io_ptr, io_cap,
+    assert(lut_load_entry_ex(&api.skin.base, &s_mem->catalog[idx_vlog - 1], io_ptr, io_cap,
                              s_beef_buf[s_beef_idx ^ 1u], s_mem->lut2_raw, &og, &rb,
                              0 /* allow_bake=0 */, 0, 0, 0) == 0);
     assert(rb == 0u && og == 17u);
@@ -1567,6 +1672,7 @@ static void test_avio_playback_hw_gate_and_tick(void) {
     memset(&hw, 0, sizeof(hw));
     hw.slot_ptrs[1]    = 0u; /* Stock slot 1 may be 0u when user has no native LUT registered! */
     hw.direct_apply_fn = mock_lv_apply_cb;
+    hw.hdmi_request = 1;
 
     S1LvAvioState st;
     s1_lv_avio_init(&st, 0, beef);
@@ -1585,7 +1691,7 @@ static void test_avio_playback_hw_gate_and_tick(void) {
     memset(cfg_vlog, 0, sizeof(cfg_vlog));
     cfg_vlog[0] = 1u; /* V-Log / custom 3D-LUT */
     s_mock_hw_push_calls = 0u;
-    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_vlog, 1, mock_hw_push_cb) == 0u);
+    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_vlog, 1, mock_hw_push_cb, 0) == 0u);
     assert(s_mock_hw_push_calls == 1u && s_mock_hw_last_type == 1u);
     assert(st.hw_lut_on == 1u);
 
@@ -1610,7 +1716,7 @@ static void test_avio_playback_hw_gate_and_tick(void) {
     /* 3. Plane-switch repush (0x004D4136 -> 0x0056C558) during 1-up Video Playback:
      *    s1_lv_avio_on_hw_push MUST block cfg[0]==1 and force cfg[0]==0 OFF! */
     s_mock_hw_push_calls = 0u;
-    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_vlog, 1, mock_hw_push_cb) == 0u);
+    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_vlog, 1, mock_hw_push_cb, 0) == 0u);
     assert(s_mock_hw_push_calls == 1u && s_mock_hw_last_type == 0u);
     assert(st.hw_lut_on == 0u && hw.slot_ptrs[1] == 0u);
 
@@ -1623,9 +1729,9 @@ static void test_avio_playback_hw_gate_and_tick(void) {
     uint32_t cfg_hlg[17];
     memset(cfg_hlg, 0, sizeof(cfg_hlg));
     cfg_hlg[0] = 2u;
-    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_hlg, 1, mock_hw_push_cb) == 0u);
+    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_hlg, 1, mock_hw_push_cb, 0) == 0u);
     assert(s_mock_hw_last_type == 2u);
-    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_vlog, 0, mock_hw_push_cb) == 0u);
+    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_vlog, 0, mock_hw_push_cb, 0) == 0u);
     assert(s_mock_hw_last_type == 1u);
 
     /* 4. Return to Live View (disp_mode == 1, even if UI route == 2 in Stock Menu!):
@@ -1668,7 +1774,7 @@ int main(int argc, char **argv) {
     test_jpeg_bake_17_33_nv16_nv12_bayer();
     test_exfat_manifest_list_txt(argv[1]);
     test_smp_pri_and_avio_pingpong();
-    test_real_sd_lut_batch_all(argv[1]);
+    test_offline_lut_batch_all(argv[1]);
     test_zero_blocking_live_switch(argv[1]);
     printf("[ALL LUT.S1P STAGE-1 & STAGE-2 HOST TESTS PASSED]\n");
     return 0;

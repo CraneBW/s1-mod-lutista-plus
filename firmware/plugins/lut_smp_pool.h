@@ -26,7 +26,7 @@
 #define S1_LUT_SMP_POOL_H
 
 #include <stdint.h>
-#include "s1_sdk_abi.h"
+#include "s1_imaging_abi.h"
 #include "s1_fw_syms.h"
 
 #define S1_SMP_BG_WORKER_PRI    213u /* 100% unused band 210..213, strictly above WFI Idle (217/218/219)! */
@@ -78,7 +78,8 @@ typedef struct S1SmpPool {
     volatile uint32_t running;
 
     volatile uint32_t init_lock;
-    uint32_t          _pad0[15];
+    volatile uint32_t aux_launch;
+    uint32_t          _pad0[14];
     volatile uint32_t next_unit   __attribute__((aligned(64)));
     uint32_t          _pad1[15];
     volatile uint32_t active_mask __attribute__((aligned(64)));
@@ -183,10 +184,12 @@ static void s1_smp_worker_entry(uint32_t arg) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
+static inline void s1_smp_ensure_init_mode(S1SmpPool *pool, uint32_t cur_core, int try_only) {
     if (!pool || pool->state == 2u) return;
-    while (__sync_lock_test_and_set(&pool->init_lock, 1u) != 0u)
+    while (__sync_lock_test_and_set(&pool->init_lock, 1u) != 0u) {
+        if (try_only) return;
         __asm__ volatile("yield" ::: "memory");
+    }
 
     if (pool->state == 2u) {
         __sync_lock_release(&pool->init_lock);
@@ -348,12 +351,36 @@ static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
     __sync_lock_release(&pool->init_lock);
 }
 
+static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core)
+{
+    s1_smp_ensure_init_mode(pool, cur_core, 0);
+}
+
 /* Proactively create dormant SMP workers once the camera is booted (e.g. when Status opens)
  * so UI immediately reports 3C and the first photo has zero cre_tsk overhead. */
 static inline void s1_smp_pool_warmup(S1SmpPool *pool) {
     if (!pool || pool->state != 0u) return;
     uint32_t cur_core = s1_smp_read_mpidr() & 3u;
-    s1_smp_ensure_init(pool, cur_core);
+    s1_smp_ensure_init_mode(pool, cur_core, 1);
+}
+
+/* All aux submitters must serialize mailbox publication (even if a
+ * batch/cache and the main photo lane become eligible on different cores).
+ * No sleep or wait for a busy TCB. Workers retire through native RTOS. */
+static inline int s1_smp_aux_submit(S1SmpPool *pool, s1_smp_aux_fn fn, void *ctx)
+{
+    if (__atomic_exchange_n(&pool->aux_launch, 1, __ATOMIC_ACQUIRE)) return 0;
+    int ok = 0;
+    if (pool->state == 1u && pool->workers && !pool->running &&
+        !pool->active_mask && s1_smp_tcb_is_dormant(pool->w_tcb[0], 1)) {
+        pool->aux_fn = fn;
+        pool->aux_ctx = ctx;
+        __asm__ volatile("dsb sy" ::: "memory");
+        ok = ((s1_rtos_sta_tsk_fn)(S1_FW_RTOS_STA_TSK | 1u))(
+            pool->w_tid[0], (uint32_t)(uintptr_t)&pool->aux_wctx) == 0;
+    }
+    __atomic_store_n(&pool->aux_launch, 0, __ATOMIC_RELEASE);
+    return ok;
 }
 
 /* Reuse dormant worker 0 (TID 297) for mutually-exclusive async menu jobs (e.g. batch LUT cache),
@@ -367,22 +394,8 @@ static inline int s1_smp_pool_launch_aux(S1SmpPool *pool, const S1SdkApi *api,
     if (pool->state != 1u || pool->workers == 0u)
         return 0;
 
-    /* Briefly wait if worker 0 is finishing a preceding job */
-    for (uint32_t w = 0u; w < 500u; ++w) {
-        if (s1_smp_tcb_is_dormant(pool->w_tcb[0], 1))
-            break;
-        if (api && api->yield_ms) api->yield_ms(1u);
-        else __asm__ volatile("yield" ::: "memory");
-    }
-    if (!s1_smp_tcb_is_dormant(pool->w_tcb[0], 1))
-        return 0;
-
-    pool->aux_fn  = fn;
-    pool->aux_ctx = ctx;
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    s1_rtos_sta_tsk_fn fn_sta = (s1_rtos_sta_tsk_fn)(uintptr_t)(S1_FW_RTOS_STA_TSK | 1u);
-    return (fn_sta(pool->w_tid[0], (uint32_t)(uintptr_t)&pool->aux_wctx) == 0) ? 1 : 0;
+    (void)api;
+    return s1_smp_aux_submit(pool, fn, ctx);
 }
 #else
 static inline void s1_smp_pool_warmup(S1SmpPool *pool) { (void)pool; }

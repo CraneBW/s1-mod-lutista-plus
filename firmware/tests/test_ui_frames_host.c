@@ -62,7 +62,8 @@ const S1UiPluginDesc *frame_backup(void) {
 extern const S1UiPluginDesc *frame_tools(void), *frame_unlock(void), *frame_backup(void);
 extern int export_count;
 extern const S1UiPluginDesc *frame_remote(void);
-static S1UiSkinSdk sdk;
+static S1ImagingSdk frame_api;
+#define sdk (frame_api.skin)
 static S1LutHeapMem memory;
 static unsigned opens, tick = 100, writes;
 static int32_t no_file(void *h, const char *name, uint32_t disp, uint32_t mode) {
@@ -90,7 +91,7 @@ static void setup(int builtin) {
     s1_kv_host_set_io(kv_rd, write_kv);
     s1_kv_init(0);
     assert(!s1_key_init() && !s1_ui_init());
-    sdk.base = build_host_api();
+    frame_api = build_host_api();
     sdk.base.vfs_open64 = no_file;
     sdk.base.fs_dir_list = NULL;
     sdk.base.fs_file_exists = NULL;
@@ -129,7 +130,7 @@ static void setup(int builtin) {
     s1_ui_set_loading_owner(4, "BACKUP.S1P");
     assert(s1_ui_register_plugin(frame_backup()) == 3 + builtin);
     sdk.base.abi_minor = 5;
-    sdk.base.struct_size = sizeof(sdk);
+    sdk.base.struct_size = sizeof(frame_api);
     sdk.ui_skin_host = ui_skin_host;
     sdk.ui_register_skin = ui_register_skin;
     if (!builtin) {

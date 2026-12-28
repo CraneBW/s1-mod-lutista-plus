@@ -1912,7 +1912,7 @@ void s1_ui_show_toast(const char *msg, uint8_t kind) {
 void s1_ui_set_progress(int active, uint16_t cur, uint16_t total, uint8_t pct,
                         const char *title, const char *detail) {
     if (!active) {
-        uint8_t was_active = s_prog.active;
+        int was_active = s1_ui_progress_visible();
         s_prog.active = 0u;
         s1_key_set_ui_intercept(s_ui.mode == S1_UI_MODE_MENU ? 1u : 0u);
 #ifndef S1_HOST_TEST
@@ -1935,8 +1935,12 @@ void s1_ui_set_progress(int active, uint16_t cur, uint16_t total, uint8_t pct,
     __asm__ volatile("dmb sy" ::: "memory");
 #endif
     s_prog.active = 1u;
-    if (need_redraw)
+    if (need_redraw && cur)
         ui_mark_menu_dirty_fast();
+}
+
+int s1_ui_progress_visible(void) {
+    return s_prog.active && s_prog.cur;
 }
 
 int s1_ui_get_progress(S1UiProgressState *out) {

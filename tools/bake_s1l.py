@@ -168,9 +168,11 @@ def bake_s1l_bytes(src_grid: int, vals: list[tuple[float, float, float]],
     flags = S1L_FLAG_BEEF9 | (S1L_FLAG_YCBCR33 if out_grid == 33 else S1L_FLAG_YCBCR17)
     title_b = title.encode("ascii", "ignore")[:23].ljust(24, b"\x00")
     res = bytearray(24)
-    res[23] = style_id & 0xFF
+    if not 0 <= style_id < 16:
+        raise ValueError("invalid S1L style")
+    res[23] = style_id
     hdr = struct.pack("<IIII24s24s", S1L_MAGIC, S1L_VERSION, flags, crc, title_b, bytes(res))
-    return hdr + payload
+    return hdr[:56] + struct.pack("<I", zlib.crc32(hdr)) + hdr[60:] + payload
 
 
 def generate_samples(out_dir: Path) -> None:

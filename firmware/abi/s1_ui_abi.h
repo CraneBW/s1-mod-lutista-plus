@@ -30,6 +30,15 @@ typedef enum {
 #define S1_UI_FLAG_PERSIST   (1u << 2) /* 自动绑定 s1_kv 持久化（键名 _u<persist_id>） */
 #define S1_UI_FLAG_HIDDEN    (1u << 3) /* 动态隐藏条目（菜单与双行浮窗自动自适应跳过） */
 
+/* Live values already committed: SET confirms and closes the entire merged bar. */
+#define S1_UI_FLAG_FLOAT_SET_CLOSE (1u << 4)
+/* Float picker ctx points to a session-only bit set. 0 (OFF) is not a favorite. */
+#define S1_UI_FLAG_FAVORITES (1u << 5)
+#define S1_UI_FLAG_PICKER_STATUS (1u << 6) /* INFO to retain in picker header */
+#define S1_UI_FLAG_LOCAL (1u << 7) /* ACTION: physical SET only; ctx is focus help */
+#define S1_UI_FAV_CAP 256u
+typedef struct { uint8_t bits[S1_UI_FAV_CAP/8]; } S1UiFavorites;
+
 /* Real DC-S1 physical customizable buttons (100% matched to official DC-S1 manual & 0x00C3AAB4) */
 typedef enum {
     S1_UI_HOTKEY_NONE = 0,
@@ -58,6 +67,7 @@ typedef enum {
     S1_UI_TOAST_WARN = 2,
 } S1UiToastKind;
 
+#define S1_UI_TOAST_FLAG_LOWER  0x40u /* catalogue task: keep actions visible */
 #define S1_UI_TOAST_FLAG_LOW_PRI 0x80u /* Lowest priority: skipped whenever any other toast is active */
 
 struct S1UiPage;
@@ -113,6 +123,12 @@ typedef struct S1UiItem {
     } u;
 } S1UiItem;
 
+static inline int s1_ui_bar_set_closes(const S1UiItem *const *items, unsigned count) {
+    for (unsigned i = 0; i < count; ++i)
+        if (items[i]->flags & S1_UI_FLAG_FLOAT_SET_CLOSE) return 1;
+    return 0;
+}
+
 typedef struct S1UiPage {
     const char     *title;
     const S1UiItem *items;
@@ -161,7 +177,7 @@ typedef void (*s1_ui_text_cb_fn)(int confirmed, const char *text, void *ctx);
 typedef struct S1UiProgressState {
     uint8_t  active;
     uint8_t  pct;       /* 0..100 */
-    uint16_t cur;       /* Current item (1..total) */
+    uint16_t cur;       /* 1..total, 0 reserves the controls without a modal */
     uint16_t total;     /* Total items */
     uint16_t reserved;
     char     title[64];
@@ -192,6 +208,8 @@ typedef struct S1UiLvHudBox {
 typedef void (*s1_ui_lv_hud_cb_fn)(S1UiLvHudBox *out, void *ctx);
 
 /* Public plugin-facing UI API */
+#define S1_UI_PAGE_V1 1u
+int  s1_ui_attach_page(unsigned version, const char *parent, const S1UiPage *page);
 int  s1_ui_register_plugin(const S1UiPluginDesc *desc);
 void s1_ui_show_toast(const char *msg, uint8_t kind);
 void s1_ui_invalidate(void);
@@ -202,6 +220,7 @@ int  s1_ui_open_text_input(const char *title, const char *initial, uint8_t max_l
 void s1_ui_set_progress(int active, uint16_t cur, uint16_t total, uint8_t pct,
                         const char *title, const char *detail);
 int  s1_ui_get_progress(S1UiProgressState *out);
+int  s1_ui_progress_visible(void);
 int  s1_ui_register_lv_hud(s1_ui_lv_hud_cb_fn cb, void *ctx);
 int  s1_ui_query_lv_hud(S1UiLvHudBox *out);
 

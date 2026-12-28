@@ -8,6 +8,7 @@
 #include "s1_fw_syms.h"
 #include "s1_hook.h"
 #include "s1_ui_skin.h"
+#include "s1_imaging_abi.h"
 
 extern int  s1_ui_init(void);
 extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
@@ -38,7 +39,8 @@ static fw_vfs_close64_fn FW_VFS_CLOSE64;
 #define FW_VFS_CLOSE64 ((fw_vfs_close64_fn)(uintptr_t)(S1_FW_VFS_CLOSE64 | 1u))
 #endif
 
-static S1UiSkinSdk g_sdk;
+static S1ImagingSdk g_imaging;
+#define g_sdk (g_imaging.skin)
 #define g_sdk_api (g_sdk.base)
 static volatile S1BootstrapEnv *g_boot_env = 0;
 static uint8_t s_list_buf[512];
@@ -316,7 +318,7 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
 
     s1_hook_init(env);
     s1_deinit_init();
-    (void)s1_sched_init();
+    int sched_ok = !s1_sched_init();
     s1_heap_init();
     s1_kv_init(env->drive_idx);
     (void)s1_key_init();
@@ -327,7 +329,7 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     /* Populate v2.0 + v2.1 SDK API table */
     g_sdk_api.abi_major            = S1_SDK_ABI_MAJOR;
     g_sdk_api.abi_minor            = S1_SDK_ABI_MINOR;
-    g_sdk_api.struct_size          = (uint32_t)sizeof(g_sdk);
+    g_sdk_api.struct_size          = (uint32_t)sizeof(g_imaging);
     g_sdk_api.boot_env             = env;
     g_sdk_api.core_state           = cs;
     g_sdk_api.hook_bl              = s1_hook_bl;
@@ -412,6 +414,17 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk.ui_skin_host              = ui_skin_host;
     g_sdk.ui_register_skin          = ui_register_skin;
 
+    g_imaging.photo_begin_edit      = s1_photo_begin_edit;
+    g_imaging.photo_end_edit        = s1_photo_end_edit;
+    g_imaging.photo_bind_playback   = s1_photo_bind_playback;
+    g_imaging.media_try             = s1_fs_media_try;
+    g_imaging.media_release         = s1_fs_media_release;
+    g_imaging.photo_bind_group      = s1_photo_bind_group;
+    g_imaging.photo_select          = s1_photo_select;
+    g_imaging.photo_fast            = s1_photo_fast;
+    g_imaging.lut_codec             = &s1_lut_codec_v1;
+    g_imaging.cache                 = 0;
+
     core_log_str("LUTISTA_CORE_2_5");
 
     char drv = (env->drive_idx == 1u) ? 'B' : ((env->drive_idx == 2u) ? 'C' : 'A');
@@ -421,8 +434,12 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
      * always starts from pure stock .text + fresh Stage-2/plugin reload (no battery pull!). */
     s_shutting_down = 0u;
     s1_hook_set_loading_owner(-1);
-    (void)s1_hook_bl(S1_SITE_DRAM_SLEEP_PRE, (void *)hook_dram_sleep_teardown,
+    int sleep_rc = s1_hook_bl(S1_SITE_DRAM_SLEEP_PRE, (void *)hook_dram_sleep_teardown,
                      &s_hk_dram_sleep, (void **)&s_next_dram_sleep);
+
+    /* Deferred cache work requires scheduler and teardown ownership. */
+    if (sched_ok && sleep_rc == S1_HOOK_OK && s_next_dram_sleep)
+        g_imaging.cache = &s1_cache_v1;
 
     cs->active_hooks = s1_hook_active_count();
     cs->active_sites = s1_hook_site_count();

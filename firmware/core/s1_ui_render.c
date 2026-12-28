@@ -1467,7 +1467,7 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     s_last_vp_h  = vp_h;
     load_base_path_matrix(surf_h);
 
-    if (s1_ui_get_progress(0)) {
+    if (s1_ui_progress_visible()) {
         render_progress_modal(surf_h, vp_w, vp_h);
     } else {
         const S1UiSkinOps *skin = ui_active_skin();

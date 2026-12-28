@@ -19,7 +19,9 @@
 #include "s1_photo_abi.h"
 #include "lut_smp_pool.h"
 
-#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+/* User-mode QEMU runs the same pixel kernels with host cache maintenance. */
+#if defined(__ARM_NEON) && (!defined(S1_HOST_TEST) || defined(S1_QEMU_NEON))
+#define S1_BAKE_NEON
 #include <arm_neon.h>
 #endif
 
@@ -65,52 +67,7 @@ static inline uint8_t s1_bake_shr_clamp_u8(int32_t v, uint32_t sh) {
     return (uint8_t)r;
 }
 
-/* Strip-batched 64-byte Cortex-A7 D-Cache maintenance (auto no-op on Uncached/Host) */
-static inline void s1_bake_dcache_clean_inv_nodsb(uint32_t va, uint32_t bytes) {
-#ifndef S1_HOST_TEST
-    uint32_t p   = va & ~63u;
-    uint32_t end = (va + bytes + 63u) & ~63u;
-    for (; p + 256u <= end; p += 256u) {
-        uint32_t p1 = p + 64u, p2 = p + 128u, p3 = p + 192u;
-        __asm__ volatile(
-            "mcr p15, 0, %0, c7, c14, 1\n\t"
-            "mcr p15, 0, %1, c7, c14, 1\n\t"
-            "mcr p15, 0, %2, c7, c14, 1\n\t"
-            "mcr p15, 0, %3, c7, c14, 1"
-            :: "r"(p), "r"(p1), "r"(p2), "r"(p3) : "memory");
-    }
-    for (; p < end; p += 64u)
-        __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(p) : "memory");
-#else
-    (void)va; (void)bytes;
-#endif
-}
-
-static inline void s1_bake_dcache_clean_nodsb(uint32_t va, uint32_t bytes) {
-#ifndef S1_HOST_TEST
-    uint32_t p   = va & ~63u;
-    uint32_t end = (va + bytes + 63u) & ~63u;
-    for (; p + 256u <= end; p += 256u) {
-        uint32_t p1 = p + 64u, p2 = p + 128u, p3 = p + 192u;
-        __asm__ volatile(
-            "mcr p15, 0, %0, c7, c10, 1\n\t"
-            "mcr p15, 0, %1, c7, c10, 1\n\t"
-            "mcr p15, 0, %2, c7, c10, 1\n\t"
-            "mcr p15, 0, %3, c7, c10, 1"
-            :: "r"(p), "r"(p1), "r"(p2), "r"(p3) : "memory");
-    }
-    for (; p < end; p += 64u)
-        __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(p) : "memory");
-#else
-    (void)va; (void)bytes;
-#endif
-}
-
-static inline void s1_bake_dsb(void) {
-#ifndef S1_HOST_TEST
-    __asm__ volatile("dsb sy" ::: "memory");
-#endif
-}
+#include "strip_cache.h"
 
 /* ============================================================================
  * Portable Scalar Bit-Exact Tetrahedral Pair Evaluators (17^3 & 33^3)
@@ -210,7 +167,7 @@ static __attribute__((noinline)) void s1_bake_pair_33(const uint32_t *p_uv, uint
 /* ============================================================================
  * ARMv7-A NEON 16-Pixel Interleaved Row & Pair Bakers (0-LSB Bit-Exact!)
  * ============================================================================ */
-#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+#if defined(S1_BAKE_NEON)
 
 static const uint32_t S1_TET17_OFF1[8] __attribute__((aligned(8))) = {
     (306u << 16) | 289u, (306u << 16) | 289u,
@@ -238,8 +195,8 @@ typedef struct {
 
 __attribute__((optimize("O3"), always_inline))
 static inline int16x8_t s1_pack_vd_y(int16_t d0, int16_t d1) {
-    int16_t tmp[8] = { d0, d1, d0, d1, d0, d1, d0, d1 };
-    return vld1q_s16(tmp);
+    uint32_t word = (uint16_t)d0 | ((uint32_t)(uint16_t)d1 << 16);
+    return vreinterpretq_s16_u32(vdupq_n_u32(word));
 }
 
 __attribute__((optimize("O3"), always_inline))
@@ -248,187 +205,87 @@ static inline int16x8_t s1_pack_vd_c(int16_t dy0, int16_t dc0, int16_t dy1, int1
     return vld1q_s16(tmp);
 }
 
-#define S1_GATHER_Y17_PAIR(LUTY, TET1, GB, L0, L1, Q0, Q1, Q2, Q3) do { \
-    uint32_t _p0, _p1, _o0, _o1, _t; \
-    __asm__ volatile( \
-        "ldrh %[_p0], [%[gb], #" #L0 "*2]\n\t" \
-        "ldrh %[_p1], [%[gb], #" #L1 "*2]\n\t" \
-        "ldrb %[_o0], [%[gb], #16+" #L0 "]\n\t" \
-        "ldrb %[_o1], [%[gb], #16+" #L1 "]\n\t" \
-        "add  %[_p0], %[luty], %[_p0]\n\t" \
-        "add  %[_p1], %[luty], %[_p1]\n\t" \
-        "ldr  %[_o0], [%[tet], %[_o0], lsl #2]\n\t" \
-        "ldr  %[_o1], [%[tet], %[_o1], lsl #2]\n\t" \
-        "vld1.8 {%P[q0][" #L0 "]}, [%[_p0]]\n\t" \
-        "vld1.8 {%P[q0][" #L1 "]}, [%[_p1]]\n\t" \
-        "uxtah %[_t], %[_p0], %[_o0]\n\t" \
-        "add  %[_o0], %[_p0], %[_o0], lsr #16\n\t" \
-        "vld1.8 {%P[q1][" #L0 "]}, [%[_t]]\n\t" \
-        "uxtah %[_t], %[_p1], %[_o1]\n\t" \
-        "add  %[_o1], %[_p1], %[_o1], lsr #16\n\t" \
-        "vld1.8 {%P[q1][" #L1 "]}, [%[_t]]\n\t" \
-        "add  %[_p0], %[_p0], #307\n\t" \
-        "vld1.8 {%P[q2][" #L0 "]}, [%[_o0]]\n\t" \
-        "add  %[_p1], %[_p1], #307\n\t" \
-        "vld1.8 {%P[q2][" #L1 "]}, [%[_o1]]\n\t" \
-        "vld1.8 {%P[q3][" #L0 "]}, [%[_p0]]\n\t" \
-        "vld1.8 {%P[q3][" #L1 "]}, [%[_p1]]\n\t" \
-        : [_p0]"=&r"(_p0), [_p1]"=&r"(_p1), [_o0]"=&r"(_o0), [_o1]"=&r"(_o1), [_t]"=&r"(_t), \
-          [q0]"+w"(Q0), [q1]"+w"(Q1), [q2]"+w"(Q2), [q3]"+w"(Q3) \
-        : [luty]"r"(LUTY), [tet]"r"(TET1), [gb]"r"(&(GB)), "m"(GB)); \
+/* The base-node lane load steps directly to the diagonal. Keep the
+ * two independent interior-node addresses live only for one pixel. The
+ * byte kernel fills all eight lanes in one asm block: no zero-vector
+ * initialization or accumulator dependencies across gather calls. */
+#define S1_GATHER_NODE(I, LANE, LOAD, ALIGN, SHIFT) \
+    "ldrh %[p], [%[gb], #" #I "*2]\n\t" \
+    "ldrb %[o], [%[gb], #16+" #I "]\n\t" \
+    "add %[p], %[lut], %[p]" SHIFT "\n\t" \
+    "ldr %[o], [%[tet], %[o], lsl #2]\n\t" \
+    "uxtah %[t], %[p], %[o]\n\t" \
+    "add %[o], %[p], %[o], lsr #16\n\t" \
+    "vld1." LOAD " {%P[q0][" #LANE "]}, [%[p]" ALIGN "], %[diag]\n\t" \
+    "vld1." LOAD " {%P[q1][" #LANE "]}, [%[t]" ALIGN "]\n\t" \
+    "vld1." LOAD " {%P[q2][" #LANE "]}, [%[o]" ALIGN "]\n\t" \
+    "vld1." LOAD " {%P[q3][" #LANE "]}, [%[p]" ALIGN "]\n\t"
+
+#define S1_GATHER(LUT, TET, GB, DIAG, BODY, Q0, Q1, Q2, Q3) do { \
+    uint32_t p, o, t; \
+    __asm__(BODY \
+        : [p]"=&r"(p), [o]"=&r"(o), [t]"=&r"(t), [q0]"=&w"(Q0), [q1]"=&w"(Q1), [q2]"=&w"(Q2), [q3]"=&w"(Q3) \
+        : [lut]"r"(LUT), [tet]"r"(TET), [gb]"r"(&(GB)), [diag]"r"(DIAG), "m"(GB)); \
 } while (0)
 
-#define S1_GATHER_C17_PAIR(LUT4B, TET4, GB, I0, I1, D0, D1, D2, D3) do { \
-    uint32_t _p0, _p1, _o0, _o1, _t; \
-    __asm__ volatile( \
-        "ldrh %[_p0], [%[gb], #" #I0 "*2]\n\t" \
-        "ldrh %[_p1], [%[gb], #" #I1 "*2]\n\t" \
-        "ldrb %[_o0], [%[gb], #16+" #I0 "]\n\t" \
-        "ldrb %[_o1], [%[gb], #16+" #I1 "]\n\t" \
-        "add  %[_p0], %[lut4], %[_p0], lsl #2\n\t" \
-        "add  %[_p1], %[lut4], %[_p1], lsl #2\n\t" \
-        "ldr  %[_o0], [%[tet], %[_o0], lsl #2]\n\t" \
-        "ldr  %[_o1], [%[tet], %[_o1], lsl #2]\n\t" \
-        "vld1.32 {%P[d0][0]}, [%[_p0]:32]\n\t" \
-        "vld1.32 {%P[d0][1]}, [%[_p1]:32]\n\t" \
-        "uxtah %[_t], %[_p0], %[_o0]\n\t" \
-        "add  %[_o0], %[_p0], %[_o0], lsr #16\n\t" \
-        "vld1.32 {%P[d1][0]}, [%[_t]:32]\n\t" \
-        "uxtah %[_t], %[_p1], %[_o1]\n\t" \
-        "add  %[_o1], %[_p1], %[_o1], lsr #16\n\t" \
-        "vld1.32 {%P[d1][1]}, [%[_t]:32]\n\t" \
-        "add  %[_p0], %[_p0], #1228\n\t" \
-        "vld1.32 {%P[d2][0]}, [%[_o0]:32]\n\t" \
-        "add  %[_p1], %[_p1], #1228\n\t" \
-        "vld1.32 {%P[d2][1]}, [%[_o1]:32]\n\t" \
-        "vld1.32 {%P[d3][0]}, [%[_p0]:32]\n\t" \
-        "vld1.32 {%P[d3][1]}, [%[_p1]:32]\n\t" \
-        : [_p0]"=&r"(_p0), [_p1]"=&r"(_p1), [_o0]"=&r"(_o0), [_o1]"=&r"(_o1), [_t]"=&r"(_t), \
-          [d0]"+w"(D0), [d1]"+w"(D1), [d2]"+w"(D2), [d3]"+w"(D3) \
-        : [lut4]"r"(LUT4B), [tet]"r"(TET4), [gb]"r"(&(GB)), "m"(GB)); \
-} while (0)
-
-#define S1_GATHER_Y33_PAIR(LUT4B, TET4, GB, L0, L1, Q0, Q1, Q2, Q3) do { \
-    uint32_t _p0, _p1, _o0, _o1, _t; \
-    __asm__ volatile( \
-        "ldrh %[_p0], [%[gb], #" #L0 "*2]\n\t" \
-        "ldrh %[_p1], [%[gb], #" #L1 "*2]\n\t" \
-        "ldrb %[_o0], [%[gb], #16+" #L0 "]\n\t" \
-        "ldrb %[_o1], [%[gb], #16+" #L1 "]\n\t" \
-        "add  %[_p0], %[lut4], %[_p0], lsl #2\n\t" \
-        "add  %[_p1], %[lut4], %[_p1], lsl #2\n\t" \
-        "ldr  %[_o0], [%[tet], %[_o0], lsl #2]\n\t" \
-        "ldr  %[_o1], [%[tet], %[_o1], lsl #2]\n\t" \
-        "vld1.8 {%P[q0][" #L0 "]}, [%[_p0]]\n\t" \
-        "vld1.8 {%P[q0][" #L1 "]}, [%[_p1]]\n\t" \
-        "uxtah %[_t], %[_p0], %[_o0]\n\t" \
-        "add  %[_o0], %[_p0], %[_o0], lsr #16\n\t" \
-        "vld1.8 {%P[q1][" #L0 "]}, [%[_t]]\n\t" \
-        "uxtah %[_t], %[_p1], %[_o1]\n\t" \
-        "add  %[_o1], %[_p1], %[_o1], lsr #16\n\t" \
-        "vld1.8 {%P[q1][" #L1 "]}, [%[_t]]\n\t" \
-        "add  %[_p0], %[_p0], #0x1100\n\t" \
-        "vld1.8 {%P[q2][" #L0 "]}, [%[_o0]]\n\t" \
-        "add  %[_p1], %[_p1], #0x1100\n\t" \
-        "vld1.8 {%P[q2][" #L1 "]}, [%[_o1]]\n\t" \
-        "add  %[_p0], %[_p0], #0x8C\n\t" \
-        "add  %[_p1], %[_p1], #0x8C\n\t" \
-        "vld1.8 {%P[q3][" #L0 "]}, [%[_p0]]\n\t" \
-        "vld1.8 {%P[q3][" #L1 "]}, [%[_p1]]\n\t" \
-        : [_p0]"=&r"(_p0), [_p1]"=&r"(_p1), [_o0]"=&r"(_o0), [_o1]"=&r"(_o1), [_t]"=&r"(_t), \
-          [q0]"+w"(Q0), [q1]"+w"(Q1), [q2]"+w"(Q2), [q3]"+w"(Q3) \
-        : [lut4]"r"(LUT4B), [tet]"r"(TET4), [gb]"r"(&(GB)), "m"(GB)); \
-} while (0)
-
-#define S1_GATHER_C33_PAIR(LUT4B, TET4, GB, I0, I1, D0, D1, D2, D3) do { \
-    uint32_t _p0, _p1, _o0, _o1, _t; \
-    __asm__ volatile( \
-        "ldrh %[_p0], [%[gb], #" #I0 "*2]\n\t" \
-        "ldrh %[_p1], [%[gb], #" #I1 "*2]\n\t" \
-        "ldrb %[_o0], [%[gb], #16+" #I0 "]\n\t" \
-        "ldrb %[_o1], [%[gb], #16+" #I1 "]\n\t" \
-        "add  %[_p0], %[lut4], %[_p0], lsl #2\n\t" \
-        "add  %[_p1], %[lut4], %[_p1], lsl #2\n\t" \
-        "ldr  %[_o0], [%[tet], %[_o0], lsl #2]\n\t" \
-        "ldr  %[_o1], [%[tet], %[_o1], lsl #2]\n\t" \
-        "vld1.32 {%P[d0][0]}, [%[_p0]:32]\n\t" \
-        "vld1.32 {%P[d0][1]}, [%[_p1]:32]\n\t" \
-        "uxtah %[_t], %[_p0], %[_o0]\n\t" \
-        "add  %[_o0], %[_p0], %[_o0], lsr #16\n\t" \
-        "vld1.32 {%P[d1][0]}, [%[_t]:32]\n\t" \
-        "uxtah %[_t], %[_p1], %[_o1]\n\t" \
-        "add  %[_o1], %[_p1], %[_o1], lsr #16\n\t" \
-        "vld1.32 {%P[d1][1]}, [%[_t]:32]\n\t" \
-        "add  %[_p0], %[_p0], #0x1100\n\t" \
-        "vld1.32 {%P[d2][0]}, [%[_o0]:32]\n\t" \
-        "add  %[_p1], %[_p1], #0x1100\n\t" \
-        "vld1.32 {%P[d2][1]}, [%[_o1]:32]\n\t" \
-        "add  %[_p0], %[_p0], #0x8C\n\t" \
-        "add  %[_p1], %[_p1], #0x8C\n\t" \
-        "vld1.32 {%P[d3][0]}, [%[_p0]:32]\n\t" \
-        "vld1.32 {%P[d3][1]}, [%[_p1]:32]\n\t" \
-        : [_p0]"=&r"(_p0), [_p1]"=&r"(_p1), [_o0]"=&r"(_o0), [_o1]"=&r"(_o1), [_t]"=&r"(_t), \
-          [d0]"+w"(D0), [d1]"+w"(D1), [d2]"+w"(D2), [d3]"+w"(D3) \
-        : [lut4]"r"(LUT4B), [tet]"r"(TET4), [gb]"r"(&(GB)), "m"(GB)); \
-} while (0)
-
-#define S1_EVEN2_INTERP(GATHER_M, LUT4B, TET4, GB, I0, I1, EK0, EK1, EK2, EK3, TBL, VD, D0, D1, D2, D3, SH, OUT_D) do { \
-    GATHER_M(LUT4B, TET4, GB, I0, I1, D0, D1, D2, D3); \
+#define S1_GATHER_Y_NODE(I, SHIFT) S1_GATHER_NODE(I, I, "8", "", SHIFT)
+#define S1_GATHER_Y(LUT, TET, GB, DIAG, SHIFT, Q0, Q1, Q2, Q3) \
+    S1_GATHER(LUT, TET, GB, DIAG, S1_GATHER_Y_NODE(0, SHIFT) S1_GATHER_Y_NODE(1, SHIFT) \
+                                  S1_GATHER_Y_NODE(2, SHIFT) S1_GATHER_Y_NODE(3, SHIFT) \
+                                  S1_GATHER_Y_NODE(4, SHIFT) S1_GATHER_Y_NODE(5, SHIFT) \
+                                  S1_GATHER_Y_NODE(6, SHIFT) S1_GATHER_Y_NODE(7, SHIFT), Q0, Q1, Q2, Q3)
+#define S1_GATHER_C_PAIR(LUT, TET, GB, DIAG, I0, I1, Q0, Q1, Q2, Q3) \
+    S1_GATHER(LUT, TET, GB, DIAG, S1_GATHER_NODE(I0, 0, "32", ":32", ", lsl #2") \
+                                  S1_GATHER_NODE(I1, 1, "32", ":32", ", lsl #2"), Q0, Q1, Q2, Q3)
+#define S1_EVEN2_INTERP(DIAG, LUT4B, TET4, GB, I0, I1, EK0, EK1, EK2, EK3, TBL, VD, D0, D1, D2, D3, SH, RD, OUT_D) do { \
+    S1_GATHER_C_PAIR(LUT4B, TET4, GB, DIAG, I0, I1, D0, D1, D2, D3); \
     uint16x8_t _s = vmull_u8(vreinterpret_u8_u32(D0), vtbl1_u8(EK0, TBL)); \
     _s = vmlal_u8(_s, vreinterpret_u8_u32(D1), vtbl1_u8(EK1, TBL)); \
     _s = vmlal_u8(_s, vreinterpret_u8_u32(D2), vtbl1_u8(EK2, TBL)); \
     _s = vmlal_u8(_s, vreinterpret_u8_u32(D3), vtbl1_u8(EK3, TBL)); \
-    (OUT_D) = vqshrun_n_s16(vaddq_s16(vreinterpretq_s16_u16(_s), VD), SH); \
+    (OUT_D) = (RD) ? vrshrn_n_u16(_s, SH) : vqshrun_n_s16(vaddq_s16(vreinterpretq_s16_u16(_s), VD), SH); \
 } while (0)
 
 __attribute__((optimize("O3"), always_inline))
 static inline uint8x8_t s1_neon_y8_17(const uint8_t *y17, const uint32_t *tet1,
                                       uint8x8_t vy, uint8x8_t cbw, uint8x8_t crw,
-                                      uint8x8_t m_cb_cr, uint16x8_t uv_base, int16x8_t vd) {
+                                      uint8x8_t m_cb_cr, uint16x8_t uv_base, int16x8_t vd, int round_only) {
     S1GatherBuf gb;
     vst1q_u16(gb.idx, vaddw_u8(uv_base, vshr_n_u8(vy, 4)));
     uint8x8_t yw = vsub_u8(vand_u8(vy, vdup_n_u8(15u)), vcge_u8(vy, vdup_n_u8(248u)));
     vst1_u8(gb.cd, vorr_u8(vorr_u8(vand_u8(vcge_u8(yw, cbw), vdup_n_u8(4u)), m_cb_cr),
                            vand_u8(vcge_u8(yw, crw), vdup_n_u8(1u))));
-    uint8x8_t mx = vmax_u8(yw, cbw), mn = vmin_u8(yw, cbw);
-    uint8x8_t w1 = vmax_u8(mx, crw), t  = vmin_u8(mx, crw);
-    uint8x8_t w2 = vmax_u8(mn, t),   w3 = vmin_u8(mn, t);
+    uint8x8_t hi = vmax_u8(cbw, crw), lo = vmin_u8(cbw, crw);
+    uint8x8_t w1 = vmax_u8(yw, hi), w2 = vmin_u8(vmax_u8(yw, lo), hi), w3 = vmin_u8(yw, lo);
     uint8x8_t k0 = vsub_u8(vdup_n_u8(16u), w1), k1 = vsub_u8(w1, w2), k2 = vsub_u8(w2, w3);
-    uint8x8_t q0 = vdup_n_u8(0u), q1 = vdup_n_u8(0u), q2 = vdup_n_u8(0u), q3 = vdup_n_u8(0u);
-    S1_GATHER_Y17_PAIR(y17, tet1, gb, 0, 1, q0, q1, q2, q3);
-    S1_GATHER_Y17_PAIR(y17, tet1, gb, 2, 3, q0, q1, q2, q3);
-    S1_GATHER_Y17_PAIR(y17, tet1, gb, 4, 5, q0, q1, q2, q3);
-    S1_GATHER_Y17_PAIR(y17, tet1, gb, 6, 7, q0, q1, q2, q3);
+    uint8x8_t q0, q1, q2, q3;
+    S1_GATHER_Y(y17, tet1, gb, 307u, "", q0, q1, q2, q3);
     uint16x8_t acc = vmull_u8(q0, k0);
     acc = vmlal_u8(acc, q1, k1);
     acc = vmlal_u8(acc, q2, k2);
     acc = vmlal_u8(acc, q3, w3);
-    return vqshrun_n_s16(vaddq_s16(vreinterpretq_s16_u16(acc), vd), 4);
+    return round_only ? vrshrn_n_u16(acc, 4) : vqshrun_n_s16(vaddq_s16(vreinterpretq_s16_u16(acc), vd), 4);
 }
 
 __attribute__((optimize("O3"), always_inline))
 static inline uint8x8_t s1_neon_y8_33(const uint8_t *lut4_b, const uint32_t *tet4,
                                       uint8x8_t vy, uint8x8_t cbw, uint8x8_t crw,
-                                      uint8x8_t m_cb_cr, uint16x8_t uv_base, int16x8_t vd) {
+                                      uint8x8_t m_cb_cr, uint16x8_t uv_base, int16x8_t vd, int round_only) {
     S1GatherBuf gb;
     vst1q_u16(gb.idx, vaddw_u8(uv_base, vshr_n_u8(vy, 3)));
     uint8x8_t yw = vsub_u8(vand_u8(vy, vdup_n_u8(7u)), vcge_u8(vy, vdup_n_u8(252u)));
     vst1_u8(gb.cd, vorr_u8(vorr_u8(vand_u8(vcge_u8(yw, cbw), vdup_n_u8(4u)), m_cb_cr),
                            vand_u8(vcge_u8(yw, crw), vdup_n_u8(1u))));
-    uint8x8_t mx = vmax_u8(yw, cbw), mn = vmin_u8(yw, cbw);
-    uint8x8_t w1 = vmax_u8(mx, crw), t  = vmin_u8(mx, crw);
-    uint8x8_t w2 = vmax_u8(mn, t),   w3 = vmin_u8(mn, t);
+    uint8x8_t hi = vmax_u8(cbw, crw), lo = vmin_u8(cbw, crw);
+    uint8x8_t w1 = vmax_u8(yw, hi), w2 = vmin_u8(vmax_u8(yw, lo), hi), w3 = vmin_u8(yw, lo);
     uint8x8_t k0 = vsub_u8(vdup_n_u8(8u), w1), k1 = vsub_u8(w1, w2), k2 = vsub_u8(w2, w3);
-    uint8x8_t q0 = vdup_n_u8(0u), q1 = vdup_n_u8(0u), q2 = vdup_n_u8(0u), q3 = vdup_n_u8(0u);
-    S1_GATHER_Y33_PAIR(lut4_b, tet4, gb, 0, 1, q0, q1, q2, q3);
-    S1_GATHER_Y33_PAIR(lut4_b, tet4, gb, 2, 3, q0, q1, q2, q3);
-    S1_GATHER_Y33_PAIR(lut4_b, tet4, gb, 4, 5, q0, q1, q2, q3);
-    S1_GATHER_Y33_PAIR(lut4_b, tet4, gb, 6, 7, q0, q1, q2, q3);
+    uint8x8_t q0, q1, q2, q3;
+    S1_GATHER_Y(lut4_b, tet4, gb, 4492u, ", lsl #2", q0, q1, q2, q3);
     uint16x8_t acc = vmull_u8(q0, k0);
     acc = vmlal_u8(acc, q1, k1);
     acc = vmlal_u8(acc, q2, k2);
     acc = vmlal_u8(acc, q3, w3);
-    return vqshrun_n_s16(vaddq_s16(vreinterpretq_s16_u16(acc), vd), 3);
+    return round_only ? vrshrn_n_u16(acc, 3) : vqshrun_n_s16(vaddq_s16(vreinterpretq_s16_u16(acc), vd), 3);
 }
 
 __attribute__((optimize("O3"), always_inline))
@@ -436,27 +293,26 @@ static inline void s1_neon_ycbcr8_17(const uint8_t *lut4_b, const uint32_t *tet4
                                      uint8x8_t vy, uint8x8_t cbw, uint8x8_t crw,
                                      uint8x8_t m_cb_cr, uint16x8_t uv_base,
                                      int16x8_t vd01, int16x8_t vd23,
-                                     uint8x8_t *oy, uint8x8_t *ocb, uint8x8_t *ocr) {
+                                     uint8x8_t *oy, uint8x8_t *ocb, uint8x8_t *ocr, int round_only) {
     static const uint8_t BCAST_01[8] __attribute__((aligned(8))) = { 0,0,0,0, 1,1,1,1 };
     S1GatherBuf gb;
     vst1q_u16(gb.idx, vaddw_u8(uv_base, vshr_n_u8(vy, 4)));
     uint8x8_t yw = vsub_u8(vand_u8(vy, vdup_n_u8(15u)), vcge_u8(vy, vdup_n_u8(248u)));
     vst1_u8(gb.cd, vorr_u8(vorr_u8(vand_u8(vcge_u8(yw, cbw), vdup_n_u8(4u)), m_cb_cr),
                            vand_u8(vcge_u8(yw, crw), vdup_n_u8(1u))));
-    uint8x8_t mx = vmax_u8(yw, cbw), mn = vmin_u8(yw, cbw);
-    uint8x8_t w1 = vmax_u8(mx, crw), t  = vmin_u8(mx, crw);
-    uint8x8_t w2 = vmax_u8(mn, t),   w3 = vmin_u8(mn, t);
+    uint8x8_t hi = vmax_u8(cbw, crw), lo = vmin_u8(cbw, crw);
+    uint8x8_t w1 = vmax_u8(yw, hi), w2 = vmin_u8(vmax_u8(yw, lo), hi), w3 = vmin_u8(yw, lo);
     uint8x8_t ek0 = vsub_u8(vdup_n_u8(16u), w1), ek1 = vsub_u8(w1, w2), ek2 = vsub_u8(w2, w3);
     uint8x8_t tbl = vld1_u8(BCAST_01), v2 = vdup_n_u8(2u);
-    uint32x2_t td0 = vdup_n_u32(0u), td1 = vdup_n_u32(0u), td2 = vdup_n_u32(0u), td3 = vdup_n_u32(0u);
+    uint32x2_t td0, td1, td2, td3;
     uint8x8_t r01, r23, r45, r67;
-    S1_EVEN2_INTERP(S1_GATHER_C17_PAIR, lut4_b, tet4, gb, 0, 1, ek0, ek1, ek2, w3, tbl, vd01, td0, td1, td2, td3, 4, r01);
+    S1_EVEN2_INTERP(1228u, lut4_b, tet4, gb, 0, 1, ek0, ek1, ek2, w3, tbl, vd01, td0, td1, td2, td3, 4, round_only, r01);
     tbl = vadd_u8(tbl, v2);
-    S1_EVEN2_INTERP(S1_GATHER_C17_PAIR, lut4_b, tet4, gb, 2, 3, ek0, ek1, ek2, w3, tbl, vd23, td0, td1, td2, td3, 4, r23);
+    S1_EVEN2_INTERP(1228u, lut4_b, tet4, gb, 2, 3, ek0, ek1, ek2, w3, tbl, vd23, td0, td1, td2, td3, 4, round_only, r23);
     tbl = vadd_u8(tbl, v2);
-    S1_EVEN2_INTERP(S1_GATHER_C17_PAIR, lut4_b, tet4, gb, 4, 5, ek0, ek1, ek2, w3, tbl, vd01, td0, td1, td2, td3, 4, r45);
+    S1_EVEN2_INTERP(1228u, lut4_b, tet4, gb, 4, 5, ek0, ek1, ek2, w3, tbl, vd01, td0, td1, td2, td3, 4, round_only, r45);
     tbl = vadd_u8(tbl, v2);
-    S1_EVEN2_INTERP(S1_GATHER_C17_PAIR, lut4_b, tet4, gb, 6, 7, ek0, ek1, ek2, w3, tbl, vd23, td0, td1, td2, td3, 4, r67);
+    S1_EVEN2_INTERP(1228u, lut4_b, tet4, gb, 6, 7, ek0, ek1, ek2, w3, tbl, vd23, td0, td1, td2, td3, 4, round_only, r67);
     uint8x16x2_t u0  = vuzpq_u8(vcombine_u8(r01, r23), vcombine_u8(r45, r67));
     uint8x8x2_t  ycr = vuzp_u8(vget_low_u8(u0.val[0]), vget_high_u8(u0.val[0]));
     uint8x8x2_t  cbz = vuzp_u8(vget_low_u8(u0.val[1]), vget_high_u8(u0.val[1]));
@@ -468,34 +324,33 @@ static inline void s1_neon_ycbcr8_33(const uint8_t *lut4_b, const uint32_t *tet4
                                      uint8x8_t vy, uint8x8_t cbw, uint8x8_t crw,
                                      uint8x8_t m_cb_cr, uint16x8_t uv_base,
                                      int16x8_t vd01, int16x8_t vd23,
-                                     uint8x8_t *oy, uint8x8_t *ocb, uint8x8_t *ocr) {
+                                     uint8x8_t *oy, uint8x8_t *ocb, uint8x8_t *ocr, int round_only) {
     static const uint8_t BCAST_01[8] __attribute__((aligned(8))) = { 0,0,0,0, 1,1,1,1 };
     S1GatherBuf gb;
     vst1q_u16(gb.idx, vaddw_u8(uv_base, vshr_n_u8(vy, 3)));
     uint8x8_t yw = vsub_u8(vand_u8(vy, vdup_n_u8(7u)), vcge_u8(vy, vdup_n_u8(252u)));
     vst1_u8(gb.cd, vorr_u8(vorr_u8(vand_u8(vcge_u8(yw, cbw), vdup_n_u8(4u)), m_cb_cr),
                            vand_u8(vcge_u8(yw, crw), vdup_n_u8(1u))));
-    uint8x8_t mx = vmax_u8(yw, cbw), mn = vmin_u8(yw, cbw);
-    uint8x8_t w1 = vmax_u8(mx, crw), t  = vmin_u8(mx, crw);
-    uint8x8_t w2 = vmax_u8(mn, t),   w3 = vmin_u8(mn, t);
+    uint8x8_t hi = vmax_u8(cbw, crw), lo = vmin_u8(cbw, crw);
+    uint8x8_t w1 = vmax_u8(yw, hi), w2 = vmin_u8(vmax_u8(yw, lo), hi), w3 = vmin_u8(yw, lo);
     uint8x8_t ek0 = vsub_u8(vdup_n_u8(8u), w1), ek1 = vsub_u8(w1, w2), ek2 = vsub_u8(w2, w3);
     uint8x8_t tbl = vld1_u8(BCAST_01), v2 = vdup_n_u8(2u);
-    uint32x2_t td0 = vdup_n_u32(0u), td1 = vdup_n_u32(0u), td2 = vdup_n_u32(0u), td3 = vdup_n_u32(0u);
+    uint32x2_t td0, td1, td2, td3;
     uint8x8_t r01, r23, r45, r67;
-    S1_EVEN2_INTERP(S1_GATHER_C33_PAIR, lut4_b, tet4, gb, 0, 1, ek0, ek1, ek2, w3, tbl, vd01, td0, td1, td2, td3, 3, r01);
+    S1_EVEN2_INTERP(4492u, lut4_b, tet4, gb, 0, 1, ek0, ek1, ek2, w3, tbl, vd01, td0, td1, td2, td3, 3, round_only, r01);
     tbl = vadd_u8(tbl, v2);
-    S1_EVEN2_INTERP(S1_GATHER_C33_PAIR, lut4_b, tet4, gb, 2, 3, ek0, ek1, ek2, w3, tbl, vd23, td0, td1, td2, td3, 3, r23);
+    S1_EVEN2_INTERP(4492u, lut4_b, tet4, gb, 2, 3, ek0, ek1, ek2, w3, tbl, vd23, td0, td1, td2, td3, 3, round_only, r23);
     tbl = vadd_u8(tbl, v2);
-    S1_EVEN2_INTERP(S1_GATHER_C33_PAIR, lut4_b, tet4, gb, 4, 5, ek0, ek1, ek2, w3, tbl, vd01, td0, td1, td2, td3, 3, r45);
+    S1_EVEN2_INTERP(4492u, lut4_b, tet4, gb, 4, 5, ek0, ek1, ek2, w3, tbl, vd01, td0, td1, td2, td3, 3, round_only, r45);
     tbl = vadd_u8(tbl, v2);
-    S1_EVEN2_INTERP(S1_GATHER_C33_PAIR, lut4_b, tet4, gb, 6, 7, ek0, ek1, ek2, w3, tbl, vd23, td0, td1, td2, td3, 3, r67);
+    S1_EVEN2_INTERP(4492u, lut4_b, tet4, gb, 6, 7, ek0, ek1, ek2, w3, tbl, vd23, td0, td1, td2, td3, 3, round_only, r67);
     uint8x16x2_t u0  = vuzpq_u8(vcombine_u8(r01, r23), vcombine_u8(r45, r67));
     uint8x8x2_t  ycr = vuzp_u8(vget_low_u8(u0.val[0]), vget_high_u8(u0.val[0]));
     uint8x8x2_t  cbz = vuzp_u8(vget_low_u8(u0.val[1]), vget_high_u8(u0.val[1]));
     *oy = ycr.val[0]; *ocb = cbz.val[0]; *ocr = ycr.val[1];
 }
 
-#endif /* __ARM_NEON */
+#endif /* S1_BAKE_NEON */
 
 /* ============================================================================
  * Per-Core L1-Hot 1024-px Tile Bounce Buffers & 64B NEON AXI Burst Copy
@@ -503,7 +358,7 @@ static inline void s1_neon_ycbcr8_33(const uint8_t *lut4_b, const uint32_t *tet4
  * On DC-S1 (MC892), 24MP photo pools (Pool 0x2C / 0x22) are Normal Non-Cacheable
  * (0x00011C02): PLD is a hardware NOP and alternating 16B vld2/vst2 stalls DDR.
  * Tiling through a 1 KiB/plane (2 KiB NV16 / 3 KiB NV12) Cached L1 buffer:
- *   1. Keeps 24.5 KiB 17^3 LUT + 2 KiB bounce buffer 100% inside 32 KiB L1 D-Cache!
+ *   1. Limits the 17^3 LUT and a bounce tile to about 27 KiB of data.
  *   2. Turns alternating 16B R/W into unidirectional 64B NEON bursts (vld1.8/vst1.8),
  *      alignment-safe even on 2B-aligned optical crop_x rows!
  *   3. Tile width 1024 is a multiple of 16 (and 4/8), preserving 0-LSB bit-exact
@@ -529,12 +384,12 @@ static inline uintptr_t s1_bake_va(uint32_t lo) {
 }
 #endif
 
-#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+#if defined(S1_BAKE_NEON)
 __attribute__((optimize("O3", "no-tree-loop-distribute-patterns", "no-tree-vectorize"), noinline))
 #endif
 static void s1_burst_copy(uint8_t *dst, const uint8_t *src, uint32_t n) {
     uint32_t i = 0u;
-#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+#if defined(S1_BAKE_NEON)
     if (n >= 64u) {
         const uint8_t *sp = src;
         uint8_t       *dp = dst;
@@ -559,12 +414,12 @@ static void s1_burst_copy(uint8_t *dst, const uint8_t *src, uint32_t n) {
         dst[i] = src[i];
 }
 
-#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+#if defined(S1_BAKE_NEON)
 __attribute__((optimize("O3", "no-tree-loop-distribute-patterns", "no-tree-vectorize"), noinline))
 #endif
 static void s1_burst_zero(uint8_t *dst, uint32_t n) {
     uint32_t i = 0u;
-#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+#if defined(S1_BAKE_NEON)
     if (n >= 64u) {
         uint8_t *dp  = dst;
         uint32_t cnt = n >> 6;
@@ -591,25 +446,32 @@ static void s1_burst_zero(uint8_t *dst, uint32_t n) {
 }
 
 /* ============================================================================
- * Dedicated -O3 Hot Row & Pair Bakers (Zero -Os Register Spilling!)
+ * Row spans and bounded two-row NV12 chroma staging
  * ============================================================================ */
 
-#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+#if defined(S1_BAKE_NEON)
 
-__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
-static void s1_bake_row_nv16_17_neon(uint8_t *y_row, int8_t *c_row, uint32_t w,
-                                     const uint8_t *y17, const uint32_t *lut4,
-                                     const int16_t *dy, const int16_t *dc) {
+/* In the round-only span all weights are nonnegative and sum to
+ * 1 << shift, so rounding 0..(255 << shift) cannot overflow u8.
+ * The other span retains signed offsets and saturating narrowing. */
+typedef struct {
+    int16x8_t odd, even01, even23;
+} S1BakePhase;
+
+static __attribute__((always_inline)) inline S1BakePhase
+s1_bake_phase(const int16_t *dy, const int16_t *dc)
+{
+    return (S1BakePhase){s1_pack_vd_y(dy[1], dy[3]),
+        s1_pack_vd_c(dy[0], dc[0], dy[2], dc[1]), s1_pack_vd_c(dy[0], dc[2], dy[2], dc[3])};
+}
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), always_inline))
+static inline void s1_bake_row_nv16_17_span(uint8_t *y_row, const int8_t *c_row, int8_t *out, uint32_t w,
+                                     const uint8_t *y17, const uint32_t *lut4, const S1BakePhase *d, int round_only) {
     const uint8_t *lut4_b = (const uint8_t *)(const void *)lut4;
-    const int16x8_t vdo   = s1_pack_vd_y(dy[1], dy[3]);
-    const int16x8_t vc01  = s1_pack_vd_c(dy[0], dc[0], dy[2], dc[1]);
-    const int16x8_t vc23  = s1_pack_vd_c(dy[0], dc[2], dy[2], dc[3]);
-    uint32_t x = 0u;
-    for (; x + 16u <= w; x += 16u) {
-        __builtin_prefetch(y_row + x + 128u, 1, 0);
-        __builtin_prefetch(c_row + x + 128u, 1, 0);
-        uint8x8x2_t vy = vld2_u8(y_row + x);
-        uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
+    for (; w; w -= 16, y_row += 16, c_row += 16, out += 16) {
+        uint8x8x2_t vy = vld2_u8(y_row);
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)c_row);
         uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
         uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
         uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
@@ -618,14 +480,36 @@ static void s1_bake_row_nv16_17_neon(uint8_t *y_row, int8_t *c_row, uint32_t w,
         uint8x8_t cri = vshr_n_u8(vcr, 4);
         uint16x8_t uvb = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
                                   vshr_n_u8(vcb, 4), vdup_n_u8(17u));
-        uint8x8_t oy1 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[1], cbw, crw, mc, uvb, vdo);
+        uint8x8_t oy1 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[1], cbw, crw, mc, uvb,
+                                         round_only ? vdupq_n_s16(0) : d->odd, round_only);
         uint8x8_t oy0, ocb, ocr;
-        s1_neon_ycbcr8_17(lut4_b, S1_TET17_OFF4, vy.val[0], cbw, crw, mc, uvb, vc01, vc23, &oy0, &ocb, &ocr);
+        s1_neon_ycbcr8_17(lut4_b, S1_TET17_OFF4, vy.val[0], cbw, crw, mc, uvb,
+                          round_only ? vdupq_n_s16(0) : d->even01,
+                          round_only ? vdupq_n_s16(0) : d->even23, &oy0, &ocb, &ocr, round_only);
         uint8x8x2_t yo = {{ oy0, oy1 }};
         uint8x8x2_t co = {{ veor_u8(ocb, vdup_n_u8(0x80u)), veor_u8(ocr, vdup_n_u8(0x80u)) }};
-        vst2_u8(y_row + x, yo);
-        vst2_u8((uint8_t *)(c_row + x), co);
+        vst2_u8(y_row, yo);
+        vst2_u8((uint8_t *)out, co);
     }
+}
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
+static void s1_bake_row_nv16_17_neon(uint8_t *y_row, const int8_t *c_row, int8_t *out, uint32_t w,
+                                     const uint8_t *y17, const uint32_t *lut4, const S1BakePhase *d) {
+    if (!d)
+        s1_bake_row_nv16_17_span(y_row, c_row, out, w, y17, lut4, 0, 1);
+    else
+        s1_bake_row_nv16_17_span(y_row, c_row, out, w, y17, lut4, d, 0);
+}
+
+static void s1_bake_row_nv16_17(uint8_t *y_row, int8_t *c_row, uint32_t w,
+                                const uint8_t *y17, const uint32_t *lut4,
+                                const int16_t *dy, const int16_t *dc, int round_only)
+{
+    S1BakePhase d;
+    if (!round_only) d = s1_bake_phase(dy, dc);
+    uint32_t x = w & ~15u;
+    s1_bake_row_nv16_17_neon(y_row, c_row, c_row, x, y17, lut4, round_only ? 0 : &d);
     for (; x + 1u < w; x += 2u) {
         uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
         uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
@@ -646,8 +530,6 @@ static void s1_bake_row_nv16_17_mono_neon(uint8_t *y_row, const int8_t *c_row, u
     const int16x8_t vdo    = s1_pack_vd_y(dy[1], dy[3]);
     uint32_t x = 0u;
     for (; x + 16u <= w; x += 16u) {
-        __builtin_prefetch(y_row + x + 128u, 1, 0);
-        __builtin_prefetch(c_row + x + 128u, 0, 0);
         uint8x8x2_t vy = vld2_u8(y_row + x);
         uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
         uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
@@ -658,8 +540,8 @@ static void s1_bake_row_nv16_17_mono_neon(uint8_t *y_row, const int8_t *c_row, u
         uint8x8_t cri = vshr_n_u8(vcr, 4);
         uint16x8_t uvb = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
                                   vshr_n_u8(vcb, 4), vdup_n_u8(17u));
-        uint8x8_t oy0 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[0], cbw, crw, mc, uvb, vde);
-        uint8x8_t oy1 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[1], cbw, crw, mc, uvb, vdo);
+        uint8x8_t oy0 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[0], cbw, crw, mc, uvb, vde, 0);
+        uint8x8_t oy1 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[1], cbw, crw, mc, uvb, vdo, 0);
         uint8x8x2_t yo = {{ oy0, oy1 }};
         vst2_u8(y_row + x, yo);
     }
@@ -675,20 +557,13 @@ static void s1_bake_row_nv16_17_mono_neon(uint8_t *y_row, const int8_t *c_row, u
     }
 }
 
-__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
-static void s1_bake_row_nv16_33_neon(uint8_t *y_row, int8_t *c_row, uint32_t w,
-                                     const uint32_t *lut4,
-                                     const int16_t *dy, const int16_t *dc) {
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), always_inline))
+static inline void s1_bake_row_nv16_33_span(uint8_t *y_row, const int8_t *c_row, int8_t *out, uint32_t w,
+                                     const uint32_t *lut4, const S1BakePhase *d, int round_only) {
     const uint8_t *lut4_b = (const uint8_t *)(const void *)lut4;
-    const int16x8_t vdo   = s1_pack_vd_y(dy[1], dy[3]);
-    const int16x8_t vc01  = s1_pack_vd_c(dy[0], dc[0], dy[2], dc[1]);
-    const int16x8_t vc23  = s1_pack_vd_c(dy[0], dc[2], dy[2], dc[3]);
-    uint32_t x = 0u;
-    for (; x + 16u <= w; x += 16u) {
-        __builtin_prefetch(y_row + x + 128u, 1, 0);
-        __builtin_prefetch(c_row + x + 128u, 1, 0);
-        uint8x8x2_t vy = vld2_u8(y_row + x);
-        uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
+    for (; w; w -= 16, y_row += 16, c_row += 16, out += 16) {
+        uint8x8x2_t vy = vld2_u8(y_row);
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)c_row);
         uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
         uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
         uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
@@ -698,13 +573,35 @@ static void s1_bake_row_nv16_33_neon(uint8_t *y_row, int8_t *c_row, uint32_t w,
         uint16x8_t uvb = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10), cri, vdup_n_u8(65u)),
                                   cbi, vdup_n_u8(33u));
         uint8x8_t oy0, ocb, ocr;
-        s1_neon_ycbcr8_33(lut4_b, S1_TET33_OFF4, vy.val[0], cbw, crw, mc, uvb, vc01, vc23, &oy0, &ocb, &ocr);
+        s1_neon_ycbcr8_33(lut4_b, S1_TET33_OFF4, vy.val[0], cbw, crw, mc, uvb,
+                          round_only ? vdupq_n_s16(0) : d->even01,
+                          round_only ? vdupq_n_s16(0) : d->even23, &oy0, &ocb, &ocr, round_only);
         uint8x8x2_t co = {{ veor_u8(ocb, vdup_n_u8(0x80u)), veor_u8(ocr, vdup_n_u8(0x80u)) }};
-        vst2_u8((uint8_t *)(c_row + x), co);
-        uint8x8_t oy1 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[1], cbw, crw, mc, uvb, vdo);
+        vst2_u8((uint8_t *)out, co);
+        uint8x8_t oy1 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[1], cbw, crw, mc, uvb,
+                                         round_only ? vdupq_n_s16(0) : d->odd, round_only);
         uint8x8x2_t yo = {{ oy0, oy1 }};
-        vst2_u8(y_row + x, yo);
+        vst2_u8(y_row, yo);
     }
+}
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
+static void s1_bake_row_nv16_33_neon(uint8_t *y_row, const int8_t *c_row, int8_t *out, uint32_t w,
+                                     const uint32_t *lut4, const S1BakePhase *d) {
+    if (!d)
+        s1_bake_row_nv16_33_span(y_row, c_row, out, w, lut4, 0, 1);
+    else
+        s1_bake_row_nv16_33_span(y_row, c_row, out, w, lut4, d, 0);
+}
+
+static void s1_bake_row_nv16_33(uint8_t *y_row, int8_t *c_row, uint32_t w,
+                                const uint32_t *lut4,
+                                const int16_t *dy, const int16_t *dc, int round_only)
+{
+    S1BakePhase d;
+    if (!round_only) d = s1_bake_phase(dy, dc);
+    uint32_t x = w & ~15u;
+    s1_bake_row_nv16_33_neon(y_row, c_row, c_row, x, lut4, round_only ? 0 : &d);
     for (; x + 1u < w; x += 2u) {
         uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
         uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
@@ -726,8 +623,6 @@ static void s1_bake_row_nv16_33_mono_neon(uint8_t *y_row, const int8_t *c_row, u
     const int16x8_t vdo    = s1_pack_vd_y(dy[1], dy[3]);
     uint32_t x = 0u;
     for (; x + 16u <= w; x += 16u) {
-        __builtin_prefetch(y_row + x + 128u, 1, 0);
-        __builtin_prefetch(c_row + x + 128u, 0, 0);
         uint8x8x2_t vy = vld2_u8(y_row + x);
         uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
         uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
@@ -738,8 +633,8 @@ static void s1_bake_row_nv16_33_mono_neon(uint8_t *y_row, const int8_t *c_row, u
         uint8x8_t cri = vshr_n_u8(vcr, 3), cbi = vshr_n_u8(vcb, 3);
         uint16x8_t uvb = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10), cri, vdup_n_u8(65u)),
                                   cbi, vdup_n_u8(33u));
-        uint8x8_t oy0 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[0], cbw, crw, mc, uvb, vde);
-        uint8x8_t oy1 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[1], cbw, crw, mc, uvb, vdo);
+        uint8x8_t oy0 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[0], cbw, crw, mc, uvb, vde, 0);
+        uint8x8_t oy1 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[1], cbw, crw, mc, uvb, vdo, 0);
         uint8x8x2_t yo = {{ oy0, oy1 }};
         vst2_u8(y_row + x, yo);
     }
@@ -755,22 +650,18 @@ static void s1_bake_row_nv16_33_mono_neon(uint8_t *y_row, const int8_t *c_row, u
     }
 }
 
-__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
-static void s1_bake_pair_nv12_17_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row, uint32_t w,
-                                      const uint8_t *y17, const uint32_t *lut4,
-                                      const int16_t *dy0, const int16_t *dy1, const int16_t *dc) {
-    const uint8_t *lut4_b = (const uint8_t *)(const void *)lut4;
-    const int16x8_t v0o   = s1_pack_vd_y(dy0[1], dy0[3]);
-    const int16x8_t v0c1  = s1_pack_vd_c(dy0[0], dc[0], dy0[2], dc[1]);
-    const int16x8_t v0c2  = s1_pack_vd_c(dy0[0], dc[2], dy0[2], dc[3]);
-    const int16x8_t v1o   = s1_pack_vd_y(dy1[1], dy1[3]);
-    const int16x8_t v1c1  = s1_pack_vd_c(dy1[0], dc[0], dy1[2], dc[1]);
-    const int16x8_t v1c2  = s1_pack_vd_c(dy1[0], dc[2], dy1[2], dc[3]);
-    uint32_t x = 0u;
-    for (; x + 16u <= w; x += 16u) {
-        uint8x8x2_t vy0 = vld2_u8(y0_row + x);
-        uint8x8x2_t vy1 = vld2_u8(y1_row + x);
-        uint8x8x2_t vc  = vld2_u8((const uint8_t *)(c_row + x));
+/* Separate round-only spans keep the NV16/Bayer loops intact. Reuse one
+ * input CbCr load and geometry for both rows of each 2x2 cell. Keep the
+ * original per-row tetrahedral evaluation and rounding; averaging the
+ * two unsigned C bytes and then centering equals the old signed VHADD. */
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline, section(".text.s1_bake_nv12_round")))
+static void s1_bake_nv12_17_round(uint8_t *y0, uint8_t *y1, int8_t *c_row, uint32_t w,
+                                     const uint8_t *y17, const uint32_t *lut4)
+{
+    const uint8_t *lut4_b = (const uint8_t *)lut4;
+    const int16x8_t zero = vdupq_n_s16(0);
+    for (; w; w -= 16, y0 += 16, y1 += 16, c_row += 16) {
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)c_row);
         uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
         uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
         uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
@@ -779,18 +670,92 @@ static void s1_bake_pair_nv12_17_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *
         uint8x8_t cri = vshr_n_u8(vcr, 4);
         uint16x8_t uvb = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
                                   vshr_n_u8(vcb, 4), vdup_n_u8(17u));
-        uint8x8_t oy00, ocb0, ocr0, oy10, ocb1, ocr1;
-        uint8x8_t oy01 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy0.val[1], cbw, crw, mc, uvb, v0o);
-        s1_neon_ycbcr8_17(lut4_b, S1_TET17_OFF4, vy0.val[0], cbw, crw, mc, uvb, v0c1, v0c2, &oy00, &ocb0, &ocr0);
-        uint8x8x2_t y0o = {{ oy00, oy01 }};
-        vst2_u8(y0_row + x, y0o);
-        uint8x8_t oy11 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy1.val[1], cbw, crw, mc, uvb, v1o);
-        s1_neon_ycbcr8_17(lut4_b, S1_TET17_OFF4, vy1.val[0], cbw, crw, mc, uvb, v1c1, v1c2, &oy10, &ocb1, &ocr1);
-        uint8x8x2_t y1o = {{ oy10, oy11 }};
-        vst2_u8(y1_row + x, y1o);
-        uint8x8x2_t co = {{ veor_u8(vhadd_u8(ocb0, ocb1), vdup_n_u8(0x80u)),
-                            veor_u8(vhadd_u8(ocr0, ocr1), vdup_n_u8(0x80u)) }};
-        vst2_u8((uint8_t *)(c_row + x), co);
+        uint8x8_t cb0, cr0;
+        uint8_t *y = y0;
+        for (unsigned row = 0;; ++row) {
+            uint8x8x2_t vy = vld2_u8(y);
+            uint8x8_t even, cb, cr;
+            uint8x8_t odd = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[1], cbw, crw, mc, uvb, zero, 1);
+            s1_neon_ycbcr8_17(lut4_b, S1_TET17_OFF4, vy.val[0], cbw, crw, mc, uvb,
+                              zero, zero, &even, &cb, &cr, 1);
+            vst2_u8(y, (uint8x8x2_t){{even, odd}});
+            if (row) {
+                cb = veor_u8(vhadd_u8(cb0, cb), vdup_n_u8(128));
+                cr = veor_u8(vhadd_u8(cr0, cr), vdup_n_u8(128));
+                vst2_u8((uint8_t *)c_row, (uint8x8x2_t){{cb, cr}});
+                break;
+            }
+            cb0 = cb;
+            cr0 = cr;
+            y = y1;
+        }
+    }
+}
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline, section(".text.s1_bake_nv12_round")))
+static void s1_bake_nv12_33_round(uint8_t *y0, uint8_t *y1, int8_t *c_row, uint32_t w,
+                                     const uint32_t *lut4)
+{
+    const uint8_t *lut4_b = (const uint8_t *)lut4;
+    const int16x8_t zero = vdupq_n_s16(0);
+    for (; w; w -= 16, y0 += 16, y1 += 16, c_row += 16) {
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)c_row);
+        uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+        uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
+        uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
+        uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri = vshr_n_u8(vcr, 3), cbi = vshr_n_u8(vcb, 3);
+        uint16x8_t uvb = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10), cri, vdup_n_u8(65u)),
+                                  cbi, vdup_n_u8(33u));
+        uint8x8_t cb0, cr0;
+        uint8_t *y = y0;
+        for (unsigned row = 0;; ++row) {
+            uint8x8x2_t vy = vld2_u8(y);
+            uint8x8_t even, cb, cr;
+            uint8x8_t odd = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[1], cbw, crw, mc, uvb, zero, 1);
+            s1_neon_ycbcr8_33(lut4_b, S1_TET33_OFF4, vy.val[0], cbw, crw, mc, uvb,
+                              zero, zero, &even, &cb, &cr, 1);
+            vst2_u8(y, (uint8x8x2_t){{even, odd}});
+            if (row) {
+                cb = veor_u8(vhadd_u8(cb0, cb), vdup_n_u8(128));
+                cr = veor_u8(vhadd_u8(cr0, cr), vdup_n_u8(128));
+                vst2_u8((uint8_t *)c_row, (uint8x8x2_t){{cb, cr}});
+                break;
+            }
+            cb0 = cb;
+            cr0 = cr;
+            y = y1;
+        }
+    }
+}
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
+static void s1_bake_pair_nv12_17_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row, uint32_t w,
+                                      const uint8_t *y17, const uint32_t *lut4,
+                                      const int16_t *dy0, const int16_t *dy1, const int16_t *dc,
+                                      int round_only) {
+    /* Both rows use the original CbCr. A bounded stack block keeps one
+     * transformed chroma row while the shared NV16 kernel runs on row 1.
+     * Signed halving add gives floor((C0 + C1) / 2) in centered units;
+     * each row has already been individually rounded and clamped. */
+    int8_t tmp[256] __attribute__((aligned(16)));
+    S1BakePhase d0, d1;
+    if (!round_only) {
+        d0 = s1_bake_phase(dy0, dc);
+        d1 = s1_bake_phase(dy1, dc);
+    }
+    uint32_t x = 0;
+    uint32_t end = w & ~15u;
+    for (; x < end;) {
+        uint32_t n = end - x < sizeof tmp ? end - x : sizeof tmp;
+        s1_bake_row_nv16_17_neon(y0_row + x, c_row + x, tmp, n, y17, lut4, round_only ? 0 : &d0);
+        s1_bake_row_nv16_17_neon(y1_row + x, c_row + x, c_row + x, n, y17, lut4, round_only ? 0 : &d1);
+        for (uint32_t k = 0; k < n; k += 16) {
+            int8x16_t c0 = vld1q_s8(tmp + k), c1 = vld1q_s8(c_row + x + k);
+            vst1q_s8(c_row + x + k, vhaddq_s8(c0, c1));
+        }
+        x += n;
     }
     for (; x + 1u < w; x += 2u) {
         uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
@@ -815,39 +780,29 @@ static void s1_bake_pair_nv12_17_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *
 __attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
 static void s1_bake_pair_nv12_33_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row, uint32_t w,
                                       const uint32_t *lut4,
-                                      const int16_t *dy0, const int16_t *dy1, const int16_t *dc) {
-    const uint8_t *lut4_b = (const uint8_t *)(const void *)lut4;
-    const int16x8_t v0o   = s1_pack_vd_y(dy0[1], dy0[3]);
-    const int16x8_t v0c1  = s1_pack_vd_c(dy0[0], dc[0], dy0[2], dc[1]);
-    const int16x8_t v0c2  = s1_pack_vd_c(dy0[0], dc[2], dy0[2], dc[3]);
-    const int16x8_t v1o   = s1_pack_vd_y(dy1[1], dy1[3]);
-    const int16x8_t v1c1  = s1_pack_vd_c(dy1[0], dc[0], dy1[2], dc[1]);
-    const int16x8_t v1c2  = s1_pack_vd_c(dy1[0], dc[2], dy1[2], dc[3]);
-    uint32_t x = 0u;
-    for (; x + 16u <= w; x += 16u) {
-        uint8x8x2_t vy0 = vld2_u8(y0_row + x);
-        uint8x8x2_t vy1 = vld2_u8(y1_row + x);
-        uint8x8x2_t vc  = vld2_u8((const uint8_t *)(c_row + x));
-        uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
-        uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
-        uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
-        uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
-        uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
-        uint8x8_t cri = vshr_n_u8(vcr, 3), cbi = vshr_n_u8(vcb, 3);
-        uint16x8_t uvb = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10), cri, vdup_n_u8(65u)),
-                                  cbi, vdup_n_u8(33u));
-        uint8x8_t oy00, ocb0, ocr0, oy10, ocb1, ocr1;
-        s1_neon_ycbcr8_33(lut4_b, S1_TET33_OFF4, vy0.val[0], cbw, crw, mc, uvb, v0c1, v0c2, &oy00, &ocb0, &ocr0);
-        uint8x8_t oy01 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy0.val[1], cbw, crw, mc, uvb, v0o);
-        uint8x8x2_t y0o = {{ oy00, oy01 }};
-        vst2_u8(y0_row + x, y0o);
-        s1_neon_ycbcr8_33(lut4_b, S1_TET33_OFF4, vy1.val[0], cbw, crw, mc, uvb, v1c1, v1c2, &oy10, &ocb1, &ocr1);
-        uint8x8_t oy11 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy1.val[1], cbw, crw, mc, uvb, v1o);
-        uint8x8x2_t y1o = {{ oy10, oy11 }};
-        vst2_u8(y1_row + x, y1o);
-        uint8x8x2_t co = {{ veor_u8(vhadd_u8(ocb0, ocb1), vdup_n_u8(0x80u)),
-                            veor_u8(vhadd_u8(ocr0, ocr1), vdup_n_u8(0x80u)) }};
-        vst2_u8((uint8_t *)(c_row + x), co);
+                                      const int16_t *dy0, const int16_t *dy1, const int16_t *dc,
+                                      int round_only) {
+    /* Both rows use the original CbCr. A bounded stack block keeps one
+     * transformed chroma row while the shared NV16 kernel runs on row 1.
+     * Signed halving add gives floor((C0 + C1) / 2) in centered units;
+     * each row has already been individually rounded and clamped. */
+    int8_t tmp[256] __attribute__((aligned(16)));
+    S1BakePhase d0, d1;
+    if (!round_only) {
+        d0 = s1_bake_phase(dy0, dc);
+        d1 = s1_bake_phase(dy1, dc);
+    }
+    uint32_t x = 0;
+    uint32_t end = w & ~15u;
+    for (; x < end;) {
+        uint32_t n = end - x < sizeof tmp ? end - x : sizeof tmp;
+        s1_bake_row_nv16_33_neon(y0_row + x, c_row + x, tmp, n, lut4, round_only ? 0 : &d0);
+        s1_bake_row_nv16_33_neon(y1_row + x, c_row + x, c_row + x, n, lut4, round_only ? 0 : &d1);
+        for (uint32_t k = 0; k < n; k += 16) {
+            int8x16_t c0 = vld1q_s8(tmp + k), c1 = vld1q_s8(c_row + x + k);
+            vst1q_s8(c_row + x + k, vhaddq_s8(c0, c1));
+        }
+        x += n;
     }
     for (; x + 1u < w; x += 2u) {
         uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
@@ -869,30 +824,31 @@ static void s1_bake_pair_nv12_33_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *
     }
 }
 
-#endif /* __ARM_NEON && !S1_HOST_TEST */
+#endif /* S1_BAKE_NEON */
 
 static inline void s1_bake_row_nv16(uint8_t *y_row, int8_t *c_row, uint32_t w,
                                     uint8_t grid, uint8_t is_mono,
                                     const uint8_t *y17, const uint32_t *lut4,
-                                    const int16_t *dy, const int16_t *dc, int zero_c) {
-#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+                                    const int16_t *dy, const int16_t *dc, int zero_c, int round_only) {
+#if defined(S1_BAKE_NEON)
     if (grid == 17u && y17) {
         if (is_mono) {
             s1_bake_row_nv16_17_mono_neon(y_row, c_row, w, y17, lut4, dy);
             if (zero_c) s1_burst_zero((uint8_t *)c_row, w);
         } else {
-            s1_bake_row_nv16_17_neon(y_row, c_row, w, y17, lut4, dy, dc);
+            s1_bake_row_nv16_17(y_row, c_row, w, y17, lut4, dy, dc, round_only);
         }
     } else {
         if (is_mono) {
             s1_bake_row_nv16_33_mono_neon(y_row, c_row, w, lut4, dy);
             if (zero_c) s1_burst_zero((uint8_t *)c_row, w);
         } else {
-            s1_bake_row_nv16_33_neon(y_row, c_row, w, lut4, dy, dc);
+            s1_bake_row_nv16_33(y_row, c_row, w, lut4, dy, dc, round_only);
         }
     }
 #else
     (void)y17;
+    (void)round_only;
     for (uint32_t x = 0u; x + 1u < w; x += 2u) {
         uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
         uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
@@ -926,16 +882,30 @@ static inline void s1_bake_pair_nv12(uint8_t *y0_row, uint8_t *y1_row, int8_t *c
                                      uint8_t grid, uint8_t is_mono,
                                      const uint8_t *y17, const uint32_t *lut4,
                                      const int16_t *dy0, const int16_t *dy1, const int16_t *dc,
-                                     int zero_c) {
-#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+                                     int zero_c, int round_only) {
+#if defined(S1_BAKE_NEON)
+    if (round_only) {
+        uint32_t end = w & ~15u;
+        if (grid == 17u && y17)
+            s1_bake_nv12_17_round(y0_row, y1_row, c_row, end, y17, lut4);
+        else
+            s1_bake_nv12_33_round(y0_row, y1_row, c_row, end, lut4);
+        if (is_mono && zero_c) s1_burst_zero((uint8_t *)c_row, end);
+        /* The 16-wide prefix preserves the Y and C dither phases in the tail. */
+        w -= end;
+        y0_row += end;
+        y1_row += end;
+        c_row += end;
+    }
     if (grid == 17u && y17)
-        s1_bake_pair_nv12_17_neon(y0_row, y1_row, c_row, w, y17, lut4, dy0, dy1, dc);
+        s1_bake_pair_nv12_17_neon(y0_row, y1_row, c_row, w, y17, lut4, dy0, dy1, dc, round_only);
     else
-        s1_bake_pair_nv12_33_neon(y0_row, y1_row, c_row, w, lut4, dy0, dy1, dc);
+        s1_bake_pair_nv12_33_neon(y0_row, y1_row, c_row, w, lut4, dy0, dy1, dc, round_only);
     if (is_mono && zero_c)
         s1_burst_zero((uint8_t *)c_row, w);
 #else
     (void)y17;
+    (void)round_only;
     for (uint32_t x = 0u; x + 1u < w; x += 2u) {
         uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
         uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
@@ -977,7 +947,14 @@ static inline void s1_bake_pair_nv12(uint8_t *y0_row, uint8_t *y1_row, int8_t *c
  * Unified Multi-Slice SMP Job Dispatcher (8-row strips, 1 launch/join per pass!)
  * ============================================================================ */
 
-typedef struct {
+typedef struct S1LutBakeJob S1LutBakeJob;
+/* Select the row/pair operation once per job. The strip walker handles
+ * cache ownership and bounce copies only; kernels and grain see exactly
+ * the same coordinates for cached and uncached inputs. */
+typedef void (*S1BakeTileFn)(const S1LutBakeJob *job, uint8_t *y0, uint8_t *y1, int8_t *c,
+                             unsigned w, unsigned row, unsigned x, unsigned worker);
+
+struct S1LutBakeJob {
     const S1PhotoSlice *slices;
     uint32_t            slice_count;
     uint32_t            strip_end[S1_PHOTO_MAX_SLICES];
@@ -991,8 +968,36 @@ typedef struct {
     uint8_t             dither_mode;
     const uint8_t      *y17;
     const uint32_t     *lut4;
+    S1PhotoGrainFn      grain;
+    const int16_t      (*bt)[4];
+    S1BakeTileFn        tile;
+    S1DiagPhoto        *observation;
     S1BakeBounce       *bounce; /* Optional array of 3 per-core Cached L1 bounce tiles */
-} S1LutBakeJob;
+};
+
+static void bake_nv16(const S1LutBakeJob *j, uint8_t *y, uint8_t *unused, int8_t *c, unsigned w, unsigned row,
+                      unsigned x, unsigned worker)
+{
+    (void)worker;
+    (void)unused;
+    const int16_t *d = j->bt[row & 3];
+    s1_bake_row_nv16(y, c, w, j->grid, j->is_mono, j->y17, j->lut4, d, d,
+                     !j->bounce || j->c_cached, j->dither_mode == S1_LUT_DITHER_OFF);
+    if (j->grain) j->grain(y, w, row, x);
+}
+
+static void bake_nv12(const S1LutBakeJob *j, uint8_t *y0, uint8_t *y1, int8_t *c, unsigned w, unsigned row,
+                      unsigned x, unsigned worker)
+{
+    (void)worker;
+    s1_bake_pair_nv12(y0, y1, c, w, j->grid, j->is_mono, j->y17, j->lut4, j->bt[row & 3],
+                      j->bt[(row + 1) & 3], j->bt[(row >> 1) & 3],
+                      !j->bounce || j->c_cached, j->dither_mode == S1_LUT_DITHER_OFF);
+    if (j->grain) {
+        j->grain(y0, w, row, x);
+        j->grain(y1, w, row + 1, x);
+    }
+}
 
 static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t worker_idx) {
     const S1LutBakeJob *job = (const S1LutBakeJob *)vctx;
@@ -1000,15 +1005,6 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
     S1BakeBounce *bb = job->bounce ? &job->bounce[wi] : 0;
     int bounce_y = (bb && !job->y_cached);
     int bounce_c = (bb && !job->c_cached);
-
-    const int16_t (*bt)[4] =
-        (job->grid == 17u)
-            ? ((job->dither_mode == S1_LUT_DITHER_STRONG) ? S1_BAYER4_17_STRONG
-               : (job->dither_mode == S1_LUT_DITHER_STD)  ? S1_BAYER4_17_STD
-                                                          : S1_BAYER4_17_OFF)
-            : ((job->dither_mode == S1_LUT_DITHER_STRONG) ? S1_BAYER4_33_STRONG
-               : (job->dither_mode == S1_LUT_DITHER_STD)  ? S1_BAYER4_33_STD
-                                                          : S1_BAYER4_33_OFF);
 
     for (uint32_t s = u0; s < u1; ++s) {
         uint32_t si = 0u;
@@ -1033,7 +1029,7 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
 
             if (bounce_y || bounce_c) {
                 for (uint32_t r = r0; r < r1; ++r) {
-                    uint32_t ph = (sl->phys_row0 + r * sl->phys_step) & 3u;
+                    uint32_t pr = sl->phys_row0 + r * sl->phys_step;
                     uint8_t *yr = (uint8_t *)s1_bake_va(sl->y_va + r * sl->ys);
                     int8_t  *cr = (int8_t  *)s1_bake_va(sl->c_va + r * sl->cs);
                     for (uint32_t tx = 0u; tx < job->w; tx += S1_BAKE_BOUNCE_TILE_W) {
@@ -1043,9 +1039,7 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
                         int8_t  *pc = cr + tx;
                         if (bounce_y) { s1_burst_copy(bb->y0, py, tw); py = bb->y0; }
                         if (bounce_c) { s1_burst_copy((uint8_t *)bb->c, (const uint8_t *)pc, tw); pc = bb->c; }
-                        s1_bake_row_nv16(py, pc, tw, job->grid, job->is_mono,
-                                         job->y17, job->lut4, bt[ph], bt[ph],
-                                         bounce_c ? 0 : 1);
+                        job->tile(job,py,0,pc,tw,pr,tx,wi);
                         if (bounce_y) s1_burst_copy(yr + tx, bb->y0, tw);
                         if (bounce_c) {
                             if (job->is_mono) s1_burst_zero((uint8_t *)(cr + tx), tw);
@@ -1055,11 +1049,10 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
                 }
             } else {
                 for (uint32_t r = r0; r < r1; ++r) {
-                    uint32_t ph = (sl->phys_row0 + r * sl->phys_step) & 3u;
+                    uint32_t pr = sl->phys_row0 + r * sl->phys_step;
                     uint8_t *yr = (uint8_t *)s1_bake_va(sl->y_va + r * sl->ys);
                     int8_t  *cr = (int8_t  *)s1_bake_va(sl->c_va + r * sl->cs);
-                    s1_bake_row_nv16(yr, cr, job->w, job->grid, job->is_mono,
-                                     job->y17, job->lut4, bt[ph], bt[ph], 1);
+                    job->tile(job,yr,0,cr,job->w,pr,0,wi);
                 }
             }
 
@@ -1095,7 +1088,6 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
                 for (uint32_t p = p0; p < p1; ++p) {
                     uint32_t r    = p << 1;
                     uint32_t pr   = sl->phys_row0 + r * sl->phys_step;
-                    uint32_t c_ph = (pr >> 1) & 3u;
                     uint8_t *y0 = (uint8_t *)s1_bake_va(sl->y_va + r * sl->ys);
                     uint8_t *y1 = (uint8_t *)s1_bake_va(sl->y_va + (r + 1u) * sl->ys);
                     int8_t  *cr = (int8_t  *)s1_bake_va(sl->c_va + p * sl->cs);
@@ -1111,10 +1103,7 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
                         if (bounce_c) {
                             s1_burst_copy((uint8_t *)bb->c, (const uint8_t *)pc, tw); pc = bb->c;
                         }
-                        s1_bake_pair_nv12(py0, py1, pc, tw, job->grid, job->is_mono,
-                                          job->y17, job->lut4,
-                                          bt[pr & 3u], bt[(pr + 1u) & 3u], bt[c_ph],
-                                          bounce_c ? 0 : 1);
+                        job->tile(job,py0,py1,pc,tw,pr,tx,wi);
                         if (bounce_y) {
                             s1_burst_copy(y0 + tx, bb->y0, tw);
                             s1_burst_copy(y1 + tx, bb->y1, tw);
@@ -1129,13 +1118,10 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
                 for (uint32_t p = p0; p < p1; ++p) {
                     uint32_t r    = p << 1;
                     uint32_t pr   = sl->phys_row0 + r * sl->phys_step;
-                    uint32_t c_ph = (pr >> 1) & 3u;
                     uint8_t *y0 = (uint8_t *)s1_bake_va(sl->y_va + r * sl->ys);
                     uint8_t *y1 = (uint8_t *)s1_bake_va(sl->y_va + (r + 1u) * sl->ys);
                     int8_t  *cr = (int8_t  *)s1_bake_va(sl->c_va + p * sl->cs);
-                    s1_bake_pair_nv12(y0, y1, cr, job->w, job->grid, job->is_mono,
-                                      job->y17, job->lut4,
-                                      bt[pr & 3u], bt[(pr + 1u) & 3u], bt[c_ph], 1);
+                    job->tile(job,y0,y1,cr,job->w,pr,0,wi);
                 }
             }
 
@@ -1153,6 +1139,51 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
             }
         }
     }
+}
+
+/* The optional reduction runs only while the worker owns the tile.
+ * Its input and post-grain sums each fit in int32 even at 12000 x 2;
+ * only the worker-private running total needs 64 bits. */
+static int tile_sum(const uint8_t *y, unsigned w)
+{
+    unsigned i = 0, sum = 0;
+#ifdef S1_BAKE_NEON
+    uint32x4_t q = vdupq_n_u32(0);
+    for (; i + 16 <= w; i += 16) q = vpadalq_u16(q, vpaddlq_u8(vld1q_u8(y + i)));
+    uint32x2_t t = vadd_u32(vget_low_u32(q), vget_high_u32(q));
+    sum = vget_lane_u32(vpadd_u32(t, t), 0);
+#endif
+    while (i < w) sum += y[i++];
+    return sum;
+}
+
+static void measured_tile(const S1LutBakeJob *j, uint8_t *y0, uint8_t *y1, int8_t *c, unsigned w,
+                          unsigned row, unsigned x, unsigned worker)
+{
+    int before = tile_sum(y0, w) + (y1 ? tile_sum(y1, w) : 0);
+    (y1 ? bake_nv12 : bake_nv16)(j, y0, y1, c, w, row, x, worker);
+    int after = tile_sum(y0, w) + (y1 ? tile_sum(y1, w) : 0);
+    j->observation->parts[worker].delta += after - before;
+}
+
+/* The uninstrumented worker above has no diagnostic condition, even
+ * between strips. Join before consuming any worker-private counters. */
+static void measured_bake(void *ctx, uint32_t first, uint32_t end, uint32_t worker)
+{
+    S1LutBakeJob *j = ctx;
+    s1_bake_strip_worker(ctx, first, end, worker);
+    j->observation->parts[worker].strips += end - first;
+}
+
+static const S1DiagV1 *s_bake_diag;
+static inline S1PhotoStripFn bake_worker(S1LutBakeJob *j, const S1PhotoPass *p)
+{
+    S1DiagPhoto *o = s1_diag_photo(s_bake_diag, p);
+    if (!o) return s1_bake_strip_worker;
+    o->have_strips = o->have_delta = 1;
+    j->tile = measured_tile;
+    j->observation = o;
+    return measured_bake;
 }
 
 /* Static job descriptors serialized under Core s_lane_main.lock & s_lane_tiny.lock so
@@ -1177,6 +1208,16 @@ static inline uint32_t s1_lut_bake_init_job(S1LutBakeJob *job, const S1PhotoPass
     job->y17         = y17;
     job->lut4        = lut4;
     job->bounce      = bounce;
+    job->grain       = 0;
+    job->tile        = job->is_nv16 ? bake_nv16 : bake_nv12;
+    job->bt =
+        (job->grid == 17u)
+            ? ((job->dither_mode == S1_LUT_DITHER_STRONG) ? S1_BAYER4_17_STRONG
+               : (job->dither_mode == S1_LUT_DITHER_STD)  ? S1_BAYER4_17_STD
+                                                          : S1_BAYER4_17_OFF)
+            : ((job->dither_mode == S1_LUT_DITHER_STRONG) ? S1_BAYER4_33_STRONG
+               : (job->dither_mode == S1_LUT_DITHER_STD)  ? S1_BAYER4_33_STD
+                                                          : S1_BAYER4_33_OFF);
 
     uint32_t total_strips = 0u;
     for (uint32_t si = 0u; si < job->slice_count; ++si) {
@@ -1204,7 +1245,7 @@ static inline void s1_lut_bake_pass(S1SmpPool *smp, const S1SdkApi *api,
                                                  dither_mode, y17, lut4, bounce_3x);
     if (total_strips > 0u) {
         /* ONE single SMP launch & dormancy join across ALL slices (0 mid-frame barriers!) */
-        s1_smp_pool_run(smp, api, total_strips, 1u, 4u, s1_bake_strip_worker, &s_lut_bake_job);
+        s1_smp_pool_run(smp, api, total_strips, 1u, 4u, bake_worker(&s_lut_bake_job,pass), &s_lut_bake_job);
     }
     pass->modified        = 1u;
     pass->touched_partial = 0u;
@@ -1222,7 +1263,7 @@ static inline void s1_lut_bake_pass_single(S1PhotoPass *pass, uint8_t grid, uint
     uint32_t total_strips = s1_lut_bake_init_job(&s_lut_tiny_job, pass, grid, is_mono,
                                                  dither_mode, y17, lut4, bounce_1x);
     if (total_strips > 0u)
-        s1_bake_strip_worker(&s_lut_tiny_job, 0u, total_strips, 0u);
+        bake_worker(&s_lut_tiny_job,pass)(&s_lut_tiny_job, 0u, total_strips, 0u);
     pass->modified        = 1u;
     pass->touched_partial = 0u;
 }
@@ -1247,7 +1288,7 @@ static inline void s1_lut_bake_host_slice(uint8_t *y_base, int8_t *c_base,
         for (uint32_t r = 0u; r < h; ++r) {
             uint32_t ph = (phys_row0 + r * phys_step) & 3u;
             s1_bake_row_nv16(y_base + r * ys, c_base + r * cs, w, grid, is_mono,
-                             y17, lut4, bt[ph], bt[ph], 1);
+                             y17, lut4, bt[ph], bt[ph], 1, dither_mode == S1_LUT_DITHER_OFF);
         }
     } else {
         uint32_t pairs = h >> 1;
@@ -1257,7 +1298,8 @@ static inline void s1_lut_bake_host_slice(uint8_t *y_base, int8_t *c_base,
             uint32_t c_ph = (pr >> 1) & 3u;
             s1_bake_pair_nv12(y_base + r * ys, y_base + (r + 1u) * ys,
                               c_base + p * cs, w, grid, is_mono,
-                              y17, lut4, bt[pr & 3u], bt[(pr + 1u) & 3u], bt[c_ph], 1);
+                              y17, lut4, bt[pr & 3u], bt[(pr + 1u) & 3u], bt[c_ph], 1,
+                              dither_mode == S1_LUT_DITHER_OFF);
         }
     }
 }

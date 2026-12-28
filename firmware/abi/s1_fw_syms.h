@@ -78,19 +78,27 @@
 #define S1_SITE_LV_LUT_APPLY       0x004A4C00u /* %4 == 0: BL 0x004A4AD2 (lv_lut_apply) */
 #define S1_SITE_AVIO_HW_LUT_PUSH   0x0056C558u /* %4 == 0: BL 0x002BEBC0 (sole HW 3D-LUT push in 0x0056C3AE) */
 #define S1_SITE_PLAYBACK_ENTER     0x004BC3A4u /* %4 == 0: BL 0x0056596C right before set_disp_mode(2) @ 0x4BC3AA */
+#define S1_FW_LV_LCD_APPLY         0x004A4988u /* MC892 LCD half of 4A4AD2, void(type, slot) */
 #define S1_FW_LV_LUT_APPLY         0x004A4AD2u /* void(slot, lcd_en, hdmi_en) */
 #define S1_FW_LV_LUT_UPDATE_ALL    0x004A4B02u /* void(void) */
 #define S1_FW_LV_SUPPRESS_FN       0x004C1FC8u /* uint32_t(void): !=0 suppresses AVIO update */
 #define S1_FW_AVIO_VA_SET          0x0056C8D8u /* void(output, type, id) */
 #define S1_FW_AVIO_HW_LUT_PUSH     0x002BEBC0u /* u32(output, layer, const void *cfg68) */
+/* 0x004A4BF0..0x004A4C00: the three byte arguments read by the stock
+ * style branch. A pending HDMI request can precede both type caches. */
+#define S1_RAM_LV_REQUEST_SLOT     0x02904456u
+#define S1_RAM_LV_REQUEST_LCD      0x02904457u
+#define S1_RAM_LV_REQUEST_HDMI     0x02904458u
 #define S1_RAM_LV_SLOT_PTRS        0x026CE0FCu /* uint32_t[8]: Slot 1..4 0xBEEF pointers */
 #define S1_RAM_LV_FORCE_REPUSH     0x026CE110u /* uint32_t[3]: force_repush[0..2] read by 0x0056C3AE */
+#define S1_RAM_LV_PLANE_REASON1    0x028234A5u /* MC892 V2.40 LCD CAP[1], byte stored by 0x004D41AA */
 #define S1_RAM_LV_DISP_MODE        0x026D1C64u /* uint8_t: 2=Playback/Auto Review */
 #define S1_RAM_LV_LCD_TYPE         0x026D1C67u /* uint8_t: [0x026D1C58+15] cached LCD type (0=OFF,1=VLog,2=HLG) */
 #define S1_RAM_LV_HDMI_TYPE        0x026D1C69u /* uint8_t: [0x026D1C58+17] cached HDMI type (0=OFF,1=VLog,2=HLG) */
 #define S1_RAM_LV_LCD_FORCE        0x026D1CC4u /* uint32_t: 1 forces LCD AVIO push */
 #define S1_RAM_LV_HDMI_FORCE       0x026D1CC8u /* uint32_t: 1 forces HDMI AVIO push */
 #define S1_RAM_LV_CACHED_TYPE      0x02823474u /* uint32_t[3]: cached_type[0..2] in 0x0056C3AE (0x0282348C-24) */
+#define S1_RAM_LV_OCTANTS          0x02823434u /* 0x0056C906: 8 x {count, data VA}, type 1 cfg +48 */
 
 #define S1_RAM_PHOTO_STYLE         0x029003CEu /* Live camera Photo Style enum byte */
 #define S1_FW_SET_PHOTO_STYLE      0x004A5E10u /* void(uint32_t style, uint32_t a1, uint32_t a2) */
@@ -99,6 +107,7 @@
 #define S1_FW_IS_HLG_STYLE         0x004A59ACu /* int(uint32_t style) */
 
 #define S1_VFS_DISP_CREATE_ALWAYS  1u /* Create or truncate/overwrite */
+#define S1_VFS_DISP_CREATE_NEW     0u /* MC892 V2.40; exclusive, no truncate fallback */
 #define S1_VFS_DISP_OPEN_EXISTING  2u
 #define S1_VFS_MODE_READ_ONLY      0u
 #define S1_VFS_MODE_WRITE_ONLY     1u

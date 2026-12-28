@@ -25,7 +25,9 @@
 #define S1L_YCBCR33_NODES      (33u * 33u * 33u)   /* 35,937 (143,748 B) */
 #define S1L17_TOTAL_SIZE       (S1L_HEADER_SIZE + S1L_BEEF9_BYTES + S1L_YCBCR17_NODES * 4u)
 #define S1L33_TOTAL_SIZE       (S1L_HEADER_SIZE + S1L_BEEF9_BYTES + S1L_YCBCR33_NODES * 4u)
-#define S1L_CACHE_MAGIC        0x48434143u         /* "CACH" in reserved[0..19] */
+#define S1L_CACHE_MAGIC        0x48434143u         /* "CACH" */
+#define S1L_PARSER_REV         3u
+#define S1L_HDR_CRC_IDX        16u                 /* reserved[16..19], file offset 56 */
 #define S1L_HDR_STYLE_IDX      23u                 /* reserved[23] = S1StyleId */
 
 typedef struct {
@@ -40,10 +42,40 @@ typedef struct {
 typedef struct {
     uint32_t magic;    /* S1L_CACHE_MAGIC */
     uint32_t src_size;
-    uint32_t head_crc;
-    uint32_t tail_crc;
-    uint32_t src_grid;
+    uint32_t src_crc;  /* all source bytes, IEEE CRC32 */
+    uint32_t name_crc; /* ASCII-folded full filename, not the 8.3 abbreviation */
+    uint32_t header_crc;
+    uint8_t src_grid, parser_rev, fmt, style;
 } S1LCacheMeta;
+_Static_assert(sizeof(S1LHeader) == 64 && sizeof(S1LCacheMeta) == 24, "S1L1 F3 header");
+
+static inline int s1l_title_valid(const S1LHeader *h) {
+    if (h->title[sizeof h->title - 1]) return 0;
+    for (unsigned i = 1; i < sizeof h->title; ++i)
+        if (!h->title[i-1] && h->title[i]) return 0;
+    return 1;
+}
+
+/* Non-CACH objects have no source claims. Only an AR2 order/EI hint
+ * may precede the CRC in a standalone V-Log 17^3 header. */
+static inline int s1l_standalone_valid(const S1LHeader *h, int allow_ar2) {
+    const uint8_t *p = h->reserved;
+    unsigned hint = allow_ar2 && p[0] == 'A' && p[1] == 'R' && p[2] == '2' ? 6u : 0u;
+    for (unsigned i = hint; i < S1L_HDR_CRC_IDX; ++i)
+        if (p[i]) return 0;
+    return !(p[20] | p[21] | p[22]);
+}
+
+/* RGB6 uses 18 bits per node. Do not accept noncanonical previews
+ * even if a producer recomputed the container checksum. */
+static inline int s1l_preview_valid(const uint8_t *p) {
+    if (p[0] != 0xef || p[1] != 0xbe || p[2] != 1 || p[3]) return 0;
+    for (unsigned i = 4; i < 4 + 729 * 4; i += 4)
+        if (p[i+2] > 3 || p[i+3]) return 0;
+    for (unsigned i = 4 + 729 * 4; i < S1L_BEEF9_BYTES; ++i)
+        if (p[i]) return 0;
+    return 1;
+}
 
 static inline uint8_t s1_clamp_u8(int32_t v) {
     if (v < 0) return 0u;

@@ -90,6 +90,7 @@ def run_host_tests(name: str = "test_lutista_host") -> None:
         str(CORE_DIR / "s1_heap.c"),
         str(CORE_DIR / "s1_style.c"),
         str(CORE_DIR / "s1_photo.c"),
+        str(CORE_DIR / "s1_lut_codec.c"),
         str(CORE_DIR / "s1_sched.c"),
         str(TEST_DIR / f"{name}.c"),
         "-o", str(bin_path),
@@ -117,6 +118,7 @@ def run_lut_host_tests() -> None:
         str(CORE_DIR / "s1_heap.c"),
         str(CORE_DIR / "s1_style.c"),
         str(CORE_DIR / "s1_photo.c"),
+        str(CORE_DIR / "s1_lut_codec.c"),
         str(CORE_DIR / "s1_sched.c"),
         str(TEST_DIR / "test_lut_plugin_host.c"),
         "-o", str(bin_path),
@@ -242,7 +244,7 @@ SECTIONS {{
         objs.append(str(obj))
         sus.append(obj.with_suffix(".su"))
 
-    run([GCC, *cflags, "-nostdlib", "-Wl,--gc-sections", f"-T{ld_path}", *objs, "-o", str(elf_path)])
+    run([GCC, *cflags, "-nostdlib", "-Wl,--gc-sections", f"-Wl,-Map,{BUILD_DIR / (name + '.map')}", f"-T{ld_path}", *objs, "-o", str(elf_path)])
     audit_elf_and_stack(elf_path, sus, max_stack=max_stack, allow_neon=allow_neon)
     run([OBJCOPY, "-O", "binary", str(elf_path), str(raw_path)])
 
@@ -448,6 +450,7 @@ def main() -> None:
             CORE_DIR / "s1_heap.c",
             CORE_DIR / "s1_style.c",
             CORE_DIR / "s1_photo.c",
+            CORE_DIR / "s1_lut_codec.c",
             CORE_DIR / "s1_sched.c",
         ],
         base_va=S1_MOD_LOAD_VA,
@@ -467,7 +470,7 @@ def main() -> None:
         entry_section=".text.plugin_init",
         entry_sym="plugin_init",
         hdr_magic=S1_PLUGIN_HDR_MAGIC,
-        abi_minor=3,
+        abi_minor=5,
         out_file=SD_OUT / "LUT.S1P",
         allow_neon=True,
     )
