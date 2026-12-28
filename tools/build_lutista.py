@@ -29,6 +29,10 @@ TEST_DIR = ROOT / "firmware/tests"
 BUILD_DIR = ROOT / "build"
 SD_OUT = ROOT / "out/sd_card"
 OPTICAL = ROOT / "features/film_optical"
+FILM_HOT = {"film_lut", "film_diffusion", "film_lab_diffusion", "film_grain"}
+FILM_SOURCES = [OPTICAL / f"film_{part}.c" for part in (
+    "pack", "classic", "spectral", "cache", "lut", "diffusion",
+    "lab_diffusion", "grain", "develop", "develop_ui")]
 HOST_CORE = [str(CORE_DIR / f"s1_{part}.c") for part in (
     "hook", "kv", "key", "ui_mgr", "fs", "heap", "style", "photo", "lut_codec", "sched")]
 
@@ -93,6 +97,16 @@ def run_host_tests(name: str = "test_lutista_host") -> None:
     run(cmd)
     out = run([str(bin_path)])
     print(out.strip())
+
+
+def run_film_host_tests() -> None:
+    # Test the actual menu ranges against every externally supplied recipe.
+    exe = BUILD_DIR / "test_film_controls"
+    run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-DS1_HOST_TEST",
+         "-DFO_NO_RENDER", "-ffp-contract=off", "-ffunction-sections", "-fdata-sections",
+         "-Wl,--gc-sections", f"-I{ABI_DIR}", f"-I{CORE_DIR}",
+         str(TEST_DIR / "test_film_controls.c"), *map(str, FILM_SOURCES), "-o", str(exe)])
+    print(run([str(exe), str(SD_OUT / "LUT/FILM/STOCKS.F2P")]).strip())
 
 
 def run_lut_host_tests() -> None:
@@ -201,6 +215,8 @@ def build_blob(
     cflags = list(CFLAGS_NEON if allow_neon else CFLAGS_SOFT)
     if name == "UI_STOCK":
         cflags.append("-DFO_RENDER_ONLY")
+    if name == "FILM_SIM":
+        cflags.extend(["-ffp-contract=off", "-DFO_NO_RENDER"])
     ld_path = BUILD_DIR / f"{name}.ld"
     elf_path = BUILD_DIR / f"{name}.elf"
     raw_path = BUILD_DIR / f"{name}.raw"
@@ -220,11 +236,15 @@ SECTIONS {{
     objs, sus = [], []
     for src in sources:
         obj = BUILD_DIR / f"{name}_{src.stem}.o"
-        run([GCC, *cflags, f"-I{ABI_DIR}", f"-I{CORE_DIR}", f"-I{BUILD_DIR}", "-c", str(src), "-o", str(obj)])
+        speed = ["-O2"] if src.stem in FILM_HOT else []
+        run([GCC, *cflags, *speed, f"-I{ABI_DIR}", f"-I{CORE_DIR}", f"-I{BUILD_DIR}",
+             "-c", str(src), "-o", str(obj)])
         objs.append(str(obj))
         sus.append(obj.with_suffix(".su"))
 
-    run([GCC, *cflags, "-nostdlib", "-Wl,--gc-sections", f"-Wl,-Map,{BUILD_DIR / (name + '.map')}", f"-T{ld_path}", *objs, "-o", str(elf_path)])
+    libs = ["-lgcc"] if name == "FILM_SIM" else []
+    run([GCC, *cflags, "-nostdlib", "-Wl,--gc-sections", f"-Wl,-Map,{BUILD_DIR / (name + '.map')}",
+         f"-T{ld_path}", *objs, *libs, "-o", str(elf_path)])
     audit_elf_and_stack(elf_path, sus, max_stack=max_stack, allow_neon=allow_neon)
     run([OBJCOPY, "-O", "binary", str(elf_path), str(raw_path)])
 
@@ -520,6 +540,19 @@ def main() -> None:
         max_stack=512,
     )
 
+    build_blob(
+        name="FILM_SIM",
+        sources=[PLUG_DIR / "film_sim_plugin.c", *FILM_SOURCES],
+        base_va=S1_PLUGIN_ARENA_VA + 7 * S1_PLUGIN_SLOT_SIZE,
+        max_size=S1_PLUGIN_SLOT_SIZE,
+        entry_section=".text.plugin_init",
+        entry_sym="plugin_init",
+        hdr_magic=S1_PLUGIN_HDR_MAGIC,
+        abi_minor=5,
+        out_file=SD_OUT / "FILM_SIM.S1P",
+        allow_neon=True,
+    )
+
     (SD_OUT / "S1_PLUG.LST").write_bytes(
         b"# Lutista+ Plugin List (DC-S1 V2.40)\r\n"
         b"LUT.S1P\r\n"
@@ -528,14 +561,33 @@ def main() -> None:
         b"REMOTE.S1P\r\n"
         b"BACKUP.S1P\r\n"
         b"#UI_STOCK.S1P\r\n"  # Uncomment to select the optional skin.
+        b"FILM_SIM.S1P\r\n"
     )
 
     # Generate sample LUTs under out/sd_card/LUT/ for immediate QEMU & first-boot testing
     run(["python3", str(ROOT / "tools/bake_s1l.py"), "--samples-dir", str(SD_OUT / "LUT")])
 
+    # The card, not the plugin, owns all Film recipes and color grids.
+    cli_dir = BUILD_DIR / "film"
+    run(["make", "-C", str(OPTICAL), f"OUT={cli_dir}", "cli"])
+    prebake = [str(cli_dir / "film-prebake"), str(SD_OUT), "--all"]
+    run(prebake)
+    # Only hash grids the producer read back for this pack. Do not collect
+    # stale or user-created variants from an earlier build in the same folder.
+    verified = run([*prebake, "--check"])
+    grids = []
+    for edge, copies in ((33, 14), (65, 7)):
+        pattern = rf"^HIT (LUT/CACHE{edge}/[0-9A-F]{{8}}\.L{edge}) "
+        paths = re.findall(pattern, verified, re.MULTILINE)
+        if len(paths) != copies or len(set(paths)) != copies:
+            raise RuntimeError(f"Expected {copies} verified {edge}-point Film grids")
+        grids.extend(paths)
+    run_film_host_tests()
+
     sums = []
     for fn in ["S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P",
-               "REMOTE.S1P", "BACKUP.S1P", "UI_STOCK.S1P", "S1_WEB.ELF"]:
+               "REMOTE.S1P", "BACKUP.S1P", "UI_STOCK.S1P", "FILM_SIM.S1P", "S1_WEB.ELF",
+               "LUT/FILM/STOCKS.F2P", *sorted(grids)]:
         h = hashlib.sha256((SD_OUT / fn).read_bytes()).hexdigest()
         sums.append(f"{h}  {fn}")
     (SD_OUT / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")

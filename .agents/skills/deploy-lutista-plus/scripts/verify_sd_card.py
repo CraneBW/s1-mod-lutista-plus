@@ -3,7 +3,7 @@
 
 Checks:
   1. Target path exists and contains core files directly at root (detects accidental sd_card/ nesting).
-  2. SHA256SUMS.txt exists, parses cleanly, and lists the expected 9 Lutista+ files.
+  2. SHA256SUMS.txt exists, parses cleanly, and lists the expected Lutista+ files, including Film when present.
   3. Every file listed in SHA256SUMS.txt matches its SHA-256 digest (case-insensitive).
   4. Warns if S1___V24.bin (Phase-1 updater) is left on the card root, or if extra .S1P files
      are present that are not referenced by S1_PLUG.LST (active or commented optional).
@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import re
 import sys
 
 EXPECTED_FILES = (
@@ -48,6 +49,11 @@ def parse_sums(sums_path: Path) -> dict[str, str]:
         digest, name = parts[0].strip().lower(), parts[1].strip().lstrip("*")
         if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise ValueError(f"SHA256SUMS.txt:{lineno}: invalid SHA-256 digest: {digest!r}")
+        # Names for Film grids now include directories. Require portable,
+        # relative paths even when checking a Windows card on Linux.
+        if (not name or PureWindowsPath(name).anchor or "\\" in name or
+                any(part in ("", ".", "..") for part in name.split("/"))):
+            raise ValueError(f"SHA256SUMS.txt:{lineno}: invalid relative path: {name!r}")
         if name in entries:
             raise ValueError(f"SHA256SUMS.txt:{lineno}: duplicate entry: {name}")
         entries[name] = digest
@@ -100,9 +106,20 @@ def verify_dir(card_root: Path, sums_file: Path | None, strict_expected: bool) -
     errors = 0
     warnings = 0
 
+    plug_active, plug_optional = parse_plug_lst(card_root / "S1_PLUG.LST")
     if strict_expected:
-        missing_in_manifest = [f for f in EXPECTED_FILES if f not in entries]
-        extra_in_manifest = [f for f in entries if f not in EXPECTED_FILES]
+        expected_files = set(EXPECTED_FILES)
+        if "FILM_SIM.S1P" in (plug_active | plug_optional | set(entries)):
+            expected_files.update(("FILM_SIM.S1P", "LUT/FILM/STOCKS.F2P"))
+            for edge, count in ((33, 14), (65, 7)):
+                pattern = rf"LUT/CACHE{edge}/[0-9A-F]{{8}}\.L{edge}"
+                grids = [name for name in entries if re.fullmatch(pattern, name)]
+                if len(grids) != count:
+                    print(f"[ERROR] Expected {count} Film .L{edge} grids, found {len(grids)}")
+                    errors += 1
+                expected_files.update(grids)
+        missing_in_manifest = sorted(expected_files.difference(entries))
+        extra_in_manifest = [f for f in entries if f not in expected_files]
         if missing_in_manifest:
             print(f"[ERROR] SHA256SUMS.txt is missing expected file(s): {', '.join(missing_in_manifest)}")
             errors += len(missing_in_manifest)
@@ -113,6 +130,10 @@ def verify_dir(card_root: Path, sums_file: Path | None, strict_expected: bool) -
     print(f"Checking {len(entries)} file(s) in {card_root} against {sums_path.name} ...")
     for name, expected in entries.items():
         fpath = card_root / name
+        if not fpath.resolve().is_relative_to(card_root.resolve()):
+            print(f"  [ERROR]   File outside card root: {name}")
+            errors += 1
+            continue
         if not fpath.is_file():
             print(f"  [MISSING] {name}")
             errors += 1
@@ -137,7 +158,6 @@ def verify_dir(card_root: Path, sums_file: Path | None, strict_expected: bool) -
             )
             warnings += 1
 
-    plug_active, plug_optional = parse_plug_lst(card_root / "S1_PLUG.LST")
     known_plugins = plug_active | plug_optional
     for p in sorted(card_root.iterdir()):
         if p.is_file() and p.suffix.upper() == ".S1P" and p.name.upper() not in known_plugins:
@@ -172,7 +192,7 @@ def main() -> int:
     ap.add_argument(
         "--no-strict-list",
         action="store_true",
-        help="Allow a custom SHA256SUMS.txt file list instead of enforcing the default 9 files",
+        help="Allow a custom SHA256SUMS.txt file list instead of enforcing the default bundle",
     )
     args = ap.parse_args()
     return verify_dir(args.card_root, args.sums, strict_expected=not args.no_strict_list)
