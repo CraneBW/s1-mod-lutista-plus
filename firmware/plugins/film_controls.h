@@ -367,8 +367,8 @@ static void visibility(void)
     } else {
         items[LEASE].label = "快门冲印状态|Shutter status";
         items[LAST].label = "下张快门冲印|Develop next shot";
-        items[LAST].u.action.btn_text = "预热并预约 / 取消|Warm & arm / cancel";
-        items[LAST].u.action.ctx = "仅下张普通快门，冲印较慢；BACK 返回|One ordinary shot. Slow; BACK to cancel.";
+        items[LAST].u.action.btn_text = "预约/取消|Arm/Cancel";
+        items[LAST].u.action.ctx = "仅下张普通快门 · 冲印较慢 · BACK 取消|Next shot only. Slow. BACK to cancel.";
     }
     /* Never request spectral batches from an OFF or replacement pack. */
     if (fold) warm_depth = 0;

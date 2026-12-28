@@ -944,7 +944,7 @@ static void keyboard(int tab, const char *title, const char *text, int row, int 
         char ch[2] = {i < 38 ? grid[i] : 0, 0};
         if (host->lowercase() && ch[0] >= 'A' && ch[0] <= 'Z') ch[0] += 32;
         paint->rect(x, y, UI_KEY_W - 6, UI_KEY_H - 6, sel ? GOLD : 0x1B1F26FFu);
-        paint->clip_text(x, y + 53, UI_KEY_W - 6, 28, sel ? INK : PAPER, i == 38 ? "DEL" : i == 39 ? "OK" : ch, 1);
+        paint->clip_text(x, y + 53, UI_KEY_W - 6, 28, sel ? INK : PAPER, i == 38 ? "删除|DEL" : i == 39 ? "确认|OK" : ch, 1);
     }
     paint->rect(0, UI_KEYS_END, UI_W, UI_H - UI_KEYS_END, 0x0A0C0FFFu);
     key_hint(20, 54, "SET", "确认|Confirm", 132);
@@ -1149,7 +1149,7 @@ static void quick_header(const S1UiQuick *q, const S1UiItem *it, int owner, int 
     }
     if (q->filtered) {
         paint->rect(176,135,116,30,CHIP);
-        paint->clip_text(176,150,116,17,GOLD,"★ FAV",1);
+        paint->clip_text(176,150,116,17,GOLD,"★ 收藏|★ FAV",1);
     } else if (q->dither) {
         int on = ui_index(q->dither);
         paint->rect(176, 135, 116, 30, CHIP);

@@ -604,7 +604,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         draw_text(surf_h, px + brand_w + 24, py + (hdr_h - (int32_t)f_tab_a) / 2,
                   f_tab_a, COL_ORANGE, txt_title);
         draw_text_center(surf_h, px + pw - (hi ? 126 : 90), py + hdr_h / 2,
-                         f_sub, COL_TEXT_MUTED, "ASCII ONLY");
+                         f_sub, COL_TEXT_MUTED, "仅限英文与符号|ASCII ONLY");
 
         /* Live text box (shortened on right for Aa case-toggle button) */
         int txt_lower = s1_ui_get_text_input_lower();
@@ -649,9 +649,9 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
                 draw_rect(surf_h, cx, cy, cw, ch, bg, VG_FILL_PATH);
                 draw_rect(surf_h, cx, cy, cw, ch, bd, VG_STROKE_PATH);
                 if (idx == 38u) {
-                    draw_text_center(surf_h, cx + cw / 2, cy + ch / 2, f_sub, tc, "DEL");
+                    draw_text_center(surf_h, cx + cw / 2, cy + ch / 2, f_sub, tc, "删除|DEL");
                 } else if (idx == 39u) {
-                    draw_text_center(surf_h, cx + cw / 2, cy + ch / 2, f_sub, tc, "OK");
+                    draw_text_center(surf_h, cx + cw / 2, cy + ch / 2, f_sub, tc, "确认|OK");
                 } else {
                     char ch_disp = k_grid[idx];
                     if (txt_lower && ch_disp >= 'A' && ch_disp <= 'Z') ch_disp = (char)(ch_disp + 32);
@@ -662,7 +662,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         }
 
         draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, hi, f_sub, f_file,
-                         COL_ORANGE, "INPUT",
+                         COL_ORANGE, "输入|INPUT",
                          "方向键:选字  SET:输入/OK  DISP:大小写  Fn1:退格  BACK:取消|Dir:Move  SET:Type  DISP:Case  BACK:Cancel",
                          s1_ui_get_tab_file(st->active_tab));
         return;
@@ -752,7 +752,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
 
         /* Picker Footer */
         draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, hi, f_sub, f_file,
-                         COL_ORANGE, "LIST",
+                         COL_ORANGE, "列表|LIST",
                          "上下:选择  SET:应用  BACK:取消|UP/DN:Select  SET:Apply  BACK:Cancel",
                          s1_ui_get_tab_file(st->active_tab));
         return;
@@ -898,7 +898,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
                       cfm ? COL_RED : (sel ? COL_ORANGE : COL_BG_HDR), VG_FILL_PATH);
             draw_text_center(surf_h, bx + bw / 2, ry + row_h / 2, f_sub,
                              cfm ? COL_WHITE : (sel ? COL_BLACK : COL_TEXT_DIM),
-                             cfm ? "确认|CONFIRM" : (it->u.action.btn_text ? it->u.action.btn_text : "RUN"));
+                             cfm ? "确认|CONFIRM" : (it->u.action.btn_text ? it->u.action.btn_text : "执行|RUN"));
         } else if (it->type == S1_UI_SUBPAGE) {
             if (it->u.subpage.fmt_summary) it->u.subpage.fmt_summary(vbuf, sizeof(vbuf));
             fit_cell_text(vbuf[0] ? vbuf : "子菜单|SUB", fit_v, sizeof(fit_v), (lx + lw - 52) - vx, f_sub);
@@ -972,7 +972,7 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
     draw_text(surf_h, mx + (hi ? 265 : 190), fy + (hdr_h - (int32_t)f_sub) / 2,
               f_sub, COL_ORANGE, s1_ui_get_tab_file(st->active_float_idx));
     draw_text(surf_h, mx + (hi ? 440 : 320), fy + (hdr_h - (int32_t)f_sub) / 2,
-              f_sub, r2_foc ? COL_CYAN : COL_ORANGE, r2_foc ? "VAL" : "TAB");
+              f_sub, r2_foc ? COL_CYAN : COL_ORANGE, r2_foc ? "调值|VAL" : "选项|TAB");
     int32_t close_w = hi ? 78 : 56;
     int r2_is_toggle = (act->type == S1_UI_TOGGLE ||
                         (act->type == S1_UI_ENUM && act->u.enm.count <= 2u) ||
@@ -985,7 +985,7 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
          quick.favorite ? "Fn3 全部  Fn4 ★  SET 关闭|Fn3 ALL   Fn4 ★   SET Close" :
                           "Fn3 全部  Fn4 标星  SET 关闭|Fn3 ALL   Fn4 Star   SET Close") :
         s1_ui_bar_set_closes(items,cnt) ?
-        "下:调值  SET:确认并关闭  BACK:退|DN:Val  SET:Apply & Close  BACK:Exit" :
+        "下键调值  SET 确认并关闭  BACK 退出|DN:Val  SET:Apply & Close  BACK:Exit" :
         !r2_foc      ? "左右:切项  下/SET:调值  BACK:退|L/R:Tab  DN/SET:Val  BACK:Exit"
         : r2_is_toggle ? "左右/SET:切  上:回顶栏  BACK:退|L/R/SET:Set  UP:Tab  BACK:Exit"
                        : "左右:调值  上/SET:回顶栏  BACK:退|L/R:Val  UP/SET:Tab  BACK:Exit";
@@ -1152,7 +1152,7 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
         draw_rect(surf_h, mx + fw - bw - 20, r2_y + 10, bw, r2_h - 20, pill_act_bg, VG_FILL_PATH);
         draw_rect(surf_h, mx + fw - bw - 20, r2_y + 10, bw, r2_h - 20, pill_act_bd, VG_STROKE_PATH);
         draw_text_center(surf_h, mx + fw - bw / 2 - 20, r2_y + r2_h / 2, f_sub, pill_act_tc,
-                         act->u.action.btn_text ? act->u.action.btn_text : "RUN");
+                         act->u.action.btn_text ? act->u.action.btn_text : "执行|RUN");
     } else if (act->type == S1_UI_INFO && act->u.info.fmt_value) {
         char vbuf[64];
         act->u.info.fmt_value(vbuf, sizeof(vbuf));
