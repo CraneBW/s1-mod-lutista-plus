@@ -244,7 +244,7 @@ s1-mod-lutista-plus/
 
 - **[qh7574/lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit)** — 本项目的底层 Stage-1 卡启动引导底座、机内 Safe-Gate 刷机门禁、GPU080 QEMU 全系统模拟器与拟物实时网页控制台。
 - **[LumiMod/Luminol](https://github.com/LumiMod/Luminol)** — Lumix 卡端自定义固件、实时 3D-LUT 监看/直出与插件生态的先驱设计与核心灵感来源。
-- **[CraneBW/lumix-s1-mod](https://github.com/CraneBW/lumix-s1-mod)** — 同代 Panasonic Lumix DC-S1 固件修改与底层研究社区参考项目。
+- **[@CraneBW](https://github.com/CraneBW)（[CraneBW/lumix-s1-mod](https://github.com/CraneBW/lumix-s1-mod)）** — 同代 Panasonic Lumix DC-S1 固件修改与底层研究社区参考项目；感谢贡献 `UI_STOCK.S1P` 仿原厂皮肤、菜单位置记忆、构图辅助与曝光监看（EI / 伪色）等相关 PR 提交来源，以及为**胶片模拟**功能提供的宝贵设计灵感。
 - **[LumiMod/s5-emulator](https://github.com/LumiMod/s5-emulator)**、[LumiMod/Lumix_Tool](https://github.com/LumiMod/Lumix_Tool) 与 **[LumiMod/lumix-s5-v29-firmware](https://github.com/LumiMod/lumix-s5-v29-firmware)** — 同代松下平台硬件建模、固件格式与逆向工程研究参考。
 - **[andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm)** — 物理光谱与 3 子层乳剂胶片颗粒模型参考来源，驱动配套胶片扩展包 [qh7574/s1-mod-lutista-film-pack](https://github.com/qh7574/s1-mod-lutista-film-pack)。
 - **[QEMU](https://www.qemu.org/)** — 强大的开源处理器与全系统仿真底座。
