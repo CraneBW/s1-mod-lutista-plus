@@ -72,7 +72,7 @@
   - `s1_avio`：统一 AVIO 9³（`0xBEEF`）Live View 硬件 3D-LUT 优先级仲裁服务（Core 独享 4 处 `%4 == 0` 底层 Hook + Core 拥有 64B 对齐双乒乓 DMA 缓冲，插件按优先级注册 `PRI_LUT=50 / PRI_MONITOR=100 / PRI_OVERRIDE=200`；高优先级可基于 `avio_get_lower_table` 在低优先级表之上实时叠加并在低层变更时经 `on_lower_change` 自动重算，关闭或卸载自动无缝回退至下一激活层或纯原厂，彻底解耦多插件硬件监看管线）。
   - `s1_photo` + `s1_heap` + `s1_fs` + `s1_style`：Still-DAG `0x110B` 原子超节点序列化、双通道 CDU JPEG 入口 Exact-Once 烘焙规划器（主图 + 照片网格缩略图独立无冲突通道，严格排除视频封面与回放）、3.06 MiB `07_postboot3` 回收大内存堆、双卡槽 exFAT/FAT32 + `LIST.TXT` 目录服务与照片格调安全联动（含 `L.新经典 / L.CLAS N`、`Like709`、`Like2100 HLG` 等全系格调）。
 - **卡内插件 (`*.S1P`，默认加载顺序：`LUT → UNLOCK → TOOLS → REMOTE → BACKUP`)**：
-  - `LUT.S1P`（Slot 0）：AVIO 硬件 9³ `0xBEEF` 乒乓实时监看（回放入口 `0x004BC3A4` 0ms 同步关断 + 回放/视频封面全链路零叠加）、**三大工作模式（自由双 LUT 叠加 / 自定义预设组 / 胶片模拟扩展包）**、三层照片格调联动（含 `L.新经典 (L.CLAS N)`）、**3-Core ThreadX SMP + NEON 17³/33³ 照片直出与回放网格缩略图同步烘焙**（Cached Pool 3 `flags=0x0400` + 2×2 Bayer 防断层抖动，开启开关自动弹出最低优先级「仅支持照片直出 / 视频为仅预览」提示）、**内置纯整数零 FPU 光学效果管线（黑柔光 Black Mist / 电影红橙光晕 Halation / 参考 `spektrafilm` 3 子层物理乳剂模型的 9 点亮度分布胶片颗粒与染料微彩，默认加入快捷浮窗并支持独立开关或纯光学直出）**、**`<A|B>:\LUTISTA\FILM\` 双格式胶片扩展包加载（单文件 `.S1F` 二进制包 + 人类可编辑 `.INI + .S1L` 配方，支持与独立构建仓库配套扩展）**、基于 `s1_sched` 的 70 ms 防抖零阻塞切换、机内异步批量缓存生成与 PC 离线 `.S1L` / `.S1F` 预烘焙。
+  - `LUT.S1P`（Slot 0）：AVIO 硬件 9³ `0xBEEF` 乒乓实时监看（回放入口 `0x004BC3A4` 0ms 同步关断 + 回放/视频封面全链路零叠加）、**三大工作模式（自由双 LUT 叠加 / 自定义预设组 / 胶片模拟扩展包）**、三层照片格调联动（含 `L.新经典 (L.CLAS N)`）、**3-Core ThreadX SMP + NEON 17³/33³ 照片直出与回放网格缩略图同步烘焙**（Cached Pool 3 `flags=0x0400` + 2×2 Bayer 防断层抖动，开启开关自动弹出最低优先级「仅支持照片直出 / 视频为仅预览」提示）、**内置纯整数零 FPU 光学效果管线（黑柔光 Black Mist / 电影红橙光晕 Halation / 参考 `spektrafilm` 3 子层物理乳剂模型的 9 点亮度分布胶片颗粒与染料微彩，L1 突发瓦片加速，默认加入快捷浮窗并支持独立开关或纯光学直出）**、**`<A|B>:\LUTISTA\FILM\` 双格式胶片扩展包加载（单文件 `.S1F` 二进制包 + 人类可编辑 `.INI + .S1L` 配方，官方配套扩展包见 [qh7574/s1-mod-lutista-film-pack](https://github.com/qh7574/s1-mod-lutista-film-pack)）**、基于 `s1_sched` 的 70 ms 防抖零阻塞切换、机内异步批量缓存生成与 PC 离线 `.S1L` / `.S1F` 预烘焙。
   - `UNLOCK.S1P`（Slot 1, Zero-FPU）：**视频录制时长解锁**（`07_postboot3` 三处 `%4 == 0` 原子字，移除 15 分钟与 29 分 59 秒上限并完整保留原厂过热/低电/满卡保护，纯 RTOS 三字录像空闲门禁，关机自动还原）+ **视频规格解锁子页面**（`ALL-I 10-bit 全家桶` 含 25p/50p/30p/60p 并已剔除乱码不可用项与同步 PB1 界面标签、**`3K Open Gate (2880×1920 3:2 59.94p/50.00p 10-bit HEVC)`** 全画幅 2×2 Binning 复用 MOV C4K 60p/50p 槽位、`HEVC 码率上限` 250M/265M 嵌套选择与孤立 QID 自动自愈）+ **Slot 2 (`B:`) SD 卡 Linux `dfs` 实时状态诊断与总线修复**（默认开启回放 UHS-I 防误重挂修复，消除 ~600 ms LV→PB 卡顿，并提供实验性 Wi-Fi 保持 UHS-II 开关）；菜单页签跨语言统一显示 `UNLOCK`。
   - `TOOLS.S1P`（Slot 2, Zero-FPU）：实用小工具合集插件（页签 `TOOLS`）。包含：
     - **关机机械快门帘保护**（关 / 仅下一次关机 / 每次关机，默认关闭）：基于原厂两段式 MSHUT 驱动与本机实时 EEPROM 校准参数在物理开关关机时自动闭合快门帘防尘、下次开机原厂自检自动复位，内置 8 处固件指纹、电量/AC-DC、录像空闲、光电开关极性校验与 600 ms 硬超时断电保护；
@@ -189,6 +189,12 @@ python3 -B tools/bake_s1l.py --samples-dir ./sample_luts
   ```
 - 完整装卡布局、双卡槽规则与机内操作说明请参见 [`USER_GUIDE.md`](USER_GUIDE.md)。
 
+#### 胶片模拟扩展包（`LUTISTA\FILM\`）
+
+- **官方配套扩展包仓库**：**[qh7574/s1-mod-lutista-film-pack](https://github.com/qh7574/s1-mod-lutista-film-pack)**（预打包下载请前往其 [Releases 页面](https://github.com/qh7574/s1-mod-lutista-film-pack/releases)）。
+- 基于上游 [andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm) 物理光谱与 3 子层乳剂颗粒模型构建，提供 **15 支经典胶片**（柯达负片 / 电影卷 Vision3 / 富士负片 / 反转正片），均提供 **STD（ISO 100 日常挂机）** 与 **V-Log（ISO 640 高宽容度）** 两套独立标定版本，以及 **`.S1F` ALL-IN-ONE / 分装包** 与 **可编辑 `.INI + .S1L`** 格式，解压放入存储卡 `LUTISTA\FILM\` 目录即可免建缓存即插即用。
+- 如需自定义打包个人胶片配方，可使用本仓库自带的 [`tools/pack_film.py`](tools/pack_film.py)。
+
 ### 3. GPU080 QEMU 端到端 UI 验收（可选）
 
 若本地已克隆并构建 [qh7574/lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit)（默认查找并列目录 `../S1`，可通过环境变量 `S1_DEVKIT_ROOT` 指定路径）：
@@ -224,6 +230,7 @@ s1-mod-lutista-plus/
 ├── tools/
 │   ├── build_lutista.py       # x86 单测 + ARM 交叉编译 + Web UI Gzip/PNG 打包 + 安全审计 + SD 包导出
 │   ├── bake_s1l.py            # PC 端 .cube -> .S1L 离线预烘焙与示例生成脚本
+│   ├── pack_film.py           # PC 端胶片模拟 .S1F / .INI 扩展包打包脚本
 │   ├── dev_web_preview.py     # PC 本地 Web UI Mock 预览服务器 (http://127.0.0.1:18080/)
 │   └── verify_lutista_qemu.py # GPU080 QEMU 端到端 UI/交互验收脚本
 └── out/sd_card/       # [本地构建产物, gitignored] 直接装卡部署包 + SHA256SUMS.txt
@@ -239,6 +246,7 @@ s1-mod-lutista-plus/
 - **[LumiMod/Luminol](https://github.com/LumiMod/Luminol)** — Lumix 卡端自定义固件、实时 3D-LUT 监看/直出与插件生态的先驱设计与核心灵感来源。
 - **[CraneBW/lumix-s1-mod](https://github.com/CraneBW/lumix-s1-mod)** — 同代 Panasonic Lumix DC-S1 固件修改与底层研究社区参考项目。
 - **[LumiMod/s5-emulator](https://github.com/LumiMod/s5-emulator)**、[LumiMod/Lumix_Tool](https://github.com/LumiMod/Lumix_Tool) 与 **[LumiMod/lumix-s5-v29-firmware](https://github.com/LumiMod/lumix-s5-v29-firmware)** — 同代松下平台硬件建模、固件格式与逆向工程研究参考。
+- **[andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm)** — 物理光谱与 3 子层乳剂胶片颗粒模型参考来源，驱动配套胶片扩展包 [qh7574/s1-mod-lutista-film-pack](https://github.com/qh7574/s1-mod-lutista-film-pack)。
 - **[QEMU](https://www.qemu.org/)** — 强大的开源处理器与全系统仿真底座。
 
 ---
