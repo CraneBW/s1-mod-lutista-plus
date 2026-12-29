@@ -35,9 +35,12 @@ uint8_t     s1_style_parse_tag(const char *tag);
 const char *s1_style_label(uint8_t style_id);
 const char *s1_style_short_tag(uint8_t style_id);
 
-/* Safely switch camera Photo Style via stock commit pipeline (0x004A5E10).
- * Only commits in Live View idle when allowed; returns 0 on success/already-set,
- * 1 if deferred (not in Live View idle), <0 if unsupported/invalid. */
+/* Initialize Core Photo Style service (arms uiTSK recommit timer for Menu->LiveView transitions). */
+void        s1_style_init(void);
+
+/* Safely switch camera Photo Style via stock commit pipeline (0x004A5E10 + 0x004A728E +
+ * 0x004E815A + 0x004BB87E + 0x0058421C). Returns 0 on success/already-set,
+ * 1 if deferred during Playback (auto-applied on return to Live View), <0 if unsupported/invalid. */
 int         s1_style_apply_safe(uint8_t style_id);
 
 #endif /* S1_STYLE_ABI_H */

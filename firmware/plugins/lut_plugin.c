@@ -647,7 +647,7 @@ static void lut_apply_style_linkage(void) {
         return;
 
     uint8_t target = S1_STYLE_STD;
-    if (s_enabled && has_active_lut_recipe()) {
+    if (s_enabled && s_comp_ready && has_active_lut_recipe()) {
         const char *l1, *l2;
         int32_t s1, s2;
         uint8_t want = S1_STYLE_UNSET;
@@ -1060,6 +1060,7 @@ static void lut_apply_all(int allow_style_switch) {
                                                   : "胶片包读取失败|Film Pack Read Error",
                                          S1_UI_TOAST_WARN);
                 if (want_opt) sync_photo_active(1);
+                if (allow_style_switch) lut_apply_style_linkage();
                 goto out_unlock;
             }
             s_loaded_film_id = (uint32_t)s_film_idx;
@@ -1091,6 +1092,7 @@ static void lut_apply_all(int allow_style_switch) {
             s_beef_ready = 0u;
             sync_photo_active(want_opt ? 1 : 0);
             lut_avio_sync(0);
+            if (allow_style_switch) lut_apply_style_linkage();
             goto out_unlock;
         }
         if (rc1 != 0 || rc2 != 0)
@@ -1529,24 +1531,27 @@ static void on_free_l1_chg(int32_t idx) {
 }
 
 static void on_free_str1_chg(int32_t v) {
+    int had = has_active_lut_recipe();
     s_free_str1 = v;
-    lut_schedule_apply(0);
+    lut_schedule_apply(had != has_active_lut_recipe());
     lut_save_kv(0);
 }
 
 static void on_free_l2_chg(int32_t idx) {
+    int had = has_active_lut_recipe();
     s_free_l2_idx = idx;
     if (idx > 0 && (uint32_t)idx <= s_cat_cnt && s_mem)
         lut_str_copy(s_free_l2_name, sizeof(s_free_l2_name), s_mem->catalog[idx - 1].fname);
     else
         s_free_l2_name[0] = '\0';
-    lut_schedule_apply(0);
+    lut_schedule_apply(had != has_active_lut_recipe());
     lut_save_kv(0);
 }
 
 static void on_free_str2_chg(int32_t v) {
+    int had = has_active_lut_recipe();
     s_free_str2 = v;
-    lut_schedule_apply(0);
+    lut_schedule_apply(had != has_active_lut_recipe());
     lut_save_kv(0);
 }
 
@@ -1582,10 +1587,11 @@ static void on_film_sel_chg(int32_t idx) {
 }
 
 static void on_film_str_chg(int32_t v) {
+    int had = has_active_lut_recipe();
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     s_film_str = v;
-    lut_schedule_apply(0);
+    lut_schedule_apply(had != has_active_lut_recipe());
     lut_save_kv(0);
 }
 
@@ -1664,6 +1670,7 @@ static void on_opt_float_en_chg(int32_t v) {
 
 /* Float-bar shared strength callbacks (routes to Free, Preset, OR Film Sim!) */
 static void on_float_str1_chg(int32_t v) {
+    int had = has_active_lut_recipe();
     s_flt_str1 = v;
     if (s_work_mode == LUT_WORK_FREE) {
         s_free_str1 = v;
@@ -1673,11 +1680,12 @@ static void on_float_str1_chg(int32_t v) {
         s_presets[s_preset_idx - 1].str1 = (uint8_t)v;
         s_ed_str1 = v;
     }
-    lut_schedule_apply(0);
+    lut_schedule_apply(had != has_active_lut_recipe());
     lut_save_kv(0);
 }
 
 static void on_float_str2_chg(int32_t v) {
+    int had = has_active_lut_recipe();
     s_flt_str2 = v;
     if (s_work_mode == LUT_WORK_FREE) {
         s_free_str2 = v;
@@ -1685,7 +1693,7 @@ static void on_float_str2_chg(int32_t v) {
         s_presets[s_preset_idx - 1].str2 = (uint8_t)v;
         s_ed_str2 = v;
     }
-    lut_schedule_apply(0);
+    lut_schedule_apply(had != has_active_lut_recipe());
     lut_save_kv(0);
 }
 
@@ -1708,29 +1716,32 @@ static void on_ed_l1_chg(int32_t idx) {
 
 static void on_ed_str1_chg(int32_t v) {
     if (s_preset_idx <= 0 || s_preset_idx > s_preset_cnt) return;
+    int had = has_active_lut_recipe();
     s_ed_str1 = v;
     s_presets[s_preset_idx - 1].str1 = (uint8_t)v;
-    lut_apply_all(0);
+    lut_apply_all(had != has_active_lut_recipe());
     lut_save_kv(0);
 }
 
 static void on_ed_l2_chg(int32_t idx) {
     if (s_preset_idx <= 0 || s_preset_idx > s_preset_cnt) return;
+    int had = has_active_lut_recipe();
     S1LutPreset *pr = &s_presets[s_preset_idx - 1];
     s_ed_l2_idx = idx;
     if (idx > 0 && (uint32_t)idx <= s_cat_cnt && s_mem)
         lut_str_copy(pr->lut2, sizeof(pr->lut2), s_mem->catalog[idx - 1].fname);
     else
         pr->lut2[0] = '\0';
-    lut_apply_all(0);
+    lut_apply_all(had != has_active_lut_recipe());
     lut_save_kv(0);
 }
 
 static void on_ed_str2_chg(int32_t v) {
     if (s_preset_idx <= 0 || s_preset_idx > s_preset_cnt) return;
+    int had = has_active_lut_recipe();
     s_ed_str2 = v;
     s_presets[s_preset_idx - 1].str2 = (uint8_t)v;
-    lut_apply_all(0);
+    lut_apply_all(had != has_active_lut_recipe());
     lut_save_kv(0);
 }
 
@@ -1860,7 +1871,9 @@ static void lut_prepare_active_from_worker(void) {
     if (!s_enabled || !has_active_lut_recipe() || !s_mem)
         return;
     if (s_work_mode == LUT_WORK_FILM) {
-        s_deferred_uitsk_sync = 1u;
+        s_defer_style    = 1u;
+        s_defer_hb_ticks = LUT_SWITCH_DEBOUNCE_TICKS;
+        s_defer_apply    = 1u;
         return;
     }
 
@@ -2170,8 +2183,8 @@ static int act_rescan_luts(void *ctx) {
 #else
     s_reconfig_busy = 0u;
 #endif
-    lut_apply_all(0);
-    /* Preserve any LUT_ERR_NO_CACHE / read-error toast emitted by lut_apply_all(0)! */
+    lut_apply_all(1);
+    /* Preserve any LUT_ERR_NO_CACHE / read-error toast emitted by lut_apply_all(1)! */
     if (s_last_apply_rc == 0 && s_api->ui_show_toast)
         s_api->ui_show_toast((s_cat_cnt > 0u || s_film_cnt > 0u) ? "已刷新 LUT / 胶片列表|LUT & Film Refreshed" : "目录无可用文件|No LUT/Film Found",
                              (s_cat_cnt > 0u || s_film_cnt > 0u) ? S1_UI_TOAST_OK : S1_UI_TOAST_WARN);

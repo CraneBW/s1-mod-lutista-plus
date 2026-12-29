@@ -19,6 +19,8 @@
 
 extern void     s1_style_host_reset(uint8_t initial_fw_style);
 extern uint32_t s1_style_host_set_calls(void);
+extern uint32_t s1_style_host_commit_calls(void);
+extern void     s1_style_host_tick(void);
 
 typedef int (*s1_kv_host_read_fn)(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len);
 typedef int (*s1_kv_host_write_fn)(const char *path, const uint8_t *buf, uint32_t len);
@@ -548,6 +550,32 @@ static void test_v22_heap_style_and_text_input(void) {
     assert(s1_style_apply_safe(S1_STYLE_VLOG) == 0 && s1_style_host_set_calls() == 2u);
     /* Revert to STD */
     assert(s1_style_apply_safe(S1_STYLE_STD) == 0 && s1_style_get_fw_raw() == 0x00u);
+    assert(s1_style_host_commit_calls() == 3u);
+    s1_style_host_tick();
+    assert(s1_style_host_commit_calls() == 3u); /* No spurious recommit when already in Live View */
+
+    /* Main Menu style change -> latches one-shot Live View ISP recommit on Menu exit! */
+    {
+        uint32_t pkt_menu[22] = {0};
+        s1_key_process_packet(pkt_menu, 10u, S1_KEY_SCOPE_MENU);
+        assert(s1_style_apply_safe(S1_STYLE_VLOG) == 0 && s1_style_get_fw_raw() == 0x0Au);
+        assert(s1_style_host_commit_calls() == 4u);
+        s1_style_host_tick();
+        assert(s1_style_host_commit_calls() == 4u); /* Still in Menu: wait for Live View */
+
+        s1_key_process_packet(pkt_menu, 11u, S1_KEY_SCOPE_LIVEVIEW);
+        s1_style_host_tick();
+        assert(s1_style_host_commit_calls() == 5u); /* One-shot Live View ISP recommit fired! */
+        s1_style_host_tick();
+        assert(s1_style_host_commit_calls() == 5u); /* Strictly one-shot */
+
+        /* Playback defer -> auto-applies cleanly once back in Live View */
+        s1_key_process_packet(pkt_menu, 12u, S1_KEY_SCOPE_PLAYBACK);
+        assert(s1_style_apply_safe(S1_STYLE_STD) == 1 && s1_style_get_fw_raw() == 0x0Au);
+        s1_key_process_packet(pkt_menu, 13u, S1_KEY_SCOPE_LIVEVIEW);
+        s1_style_host_tick();
+        assert(s1_style_get_fw_raw() == 0x00u && s1_style_host_commit_calls() == 6u);
+    }
 
     /* 3. Pure-ASCII 4x10 English Text Input Modal */
     s1_ui_open_menu();

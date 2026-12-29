@@ -364,6 +364,7 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     (void)s1_ui_render_init();
     (void)s1_photo_init();
     (void)s1_avio_init();
+    s1_style_init();
 
     /* Populate v2.0 + v2.1 SDK API table */
     g_sdk_api.abi_major            = S1_SDK_ABI_MAJOR;

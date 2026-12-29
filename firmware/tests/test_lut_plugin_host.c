@@ -378,9 +378,15 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     on_free_style_chg((int32_t)S1_STYLE_UNSET);
     assert(s1_style_get_fw_raw() == 0x00u);
 
-    /* Switch back to VLOG, then disable Style Linkage -> turning LUT OFF must NOT change camera style! */
+    /* Switch back to VLOG, verify strength 0% <-> >0% updates Photo Style linkage too! */
     on_free_style_chg((int32_t)S1_STYLE_VLOG);
     assert(s1_style_get_fw_raw() == 0x0Au);
+    on_free_str2_chg(0);
+    on_free_str1_chg(0);
+    assert(s1_style_get_fw_raw() == 0x00u); /* Both LUT strengths 0% -> reverts to STD! */
+    on_free_str1_chg(100);
+    assert(s1_style_get_fw_raw() == 0x0Au); /* Restoring strength >0% -> back to VLOG! */
+    on_free_str2_chg(65);
     on_style_link_chg(0);
     on_enabled_chg(0);
     assert(s1_style_get_fw_raw() == 0x0Au); /* Unchanged because linkage OFF! */
