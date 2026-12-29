@@ -80,14 +80,15 @@ typedef struct S1OpticsParams {
     uint8_t reserved[3];
 } S1OpticsParams;
 
-/* Heap-resident scratch buffers inside S1LutHeapMem (~496 KiB in PB3 3.06 MiB heap) */
+/* Heap-resident scratch buffers inside S1LutHeapMem (~544 KiB in PB3 3.06 MiB heap) */
 typedef struct S1OpticsHeap {
     uint16_t glow_a[OPT_GLOW_MAX_PIXELS];    /* 192 KiB: downsampled highlight energy & ping-pong */
     uint16_t glow_b[OPT_GLOW_MAX_PIXELS];    /* 192 KiB: separable box-blur temp */
     uint8_t  glow_core[OPT_GLOW_MAX_PIXELS]; /*  96 KiB: tight core pass before wide tail blend */
-    int8_t   grain_tile[OPT_GRAIN_TILE_LEN]; /*  16 KiB: L1-hot seamless organic grain tile */
+    int8_t   grain_h[OPT_GRAIN_TILE_SZ][OPT_GRAIN_TILE_SZ * 2u]; /* 32 KiB: double-period rows (zero wrap!) */
+    int8_t   grain_t[OPT_GRAIN_TILE_SZ][OPT_GRAIN_TILE_SZ * 2u]; /* 32 KiB: 90-deg transposed double-period rows */
     uint8_t  grain_luma_lut[256];            /* 256 B  : interpolated Y -> granularity weight (0..255) */
-    uint8_t  tile_built_mode;                /* Cached grain_mode for grain_tile[] */
+    uint8_t  tile_built_mode;                /* Cached grain_mode for grain_h/grain_t */
     uint8_t  tile_valid;
     uint16_t pad;
 } S1OpticsHeap;
@@ -253,11 +254,18 @@ static void s1_optics_prepare_grain(S1OpticsHeap *hp, const S1OpticsParams *p) {
         rms = g ? g : 1u;
     }
 
-    for (uint32_t i = 0u; i < OPT_GRAIN_TILE_LEN; ++i) {
-        int32_t v = ((int32_t)t0[i] * 40) / (int32_t)rms;
-        if (v < -127) v = -127;
-        if (v >  127) v =  127;
-        hp->grain_tile[i] = (int8_t)v;
+    for (uint32_t y = 0u; y < OPT_GRAIN_TILE_SZ; ++y) {
+        uint32_t row = y * OPT_GRAIN_TILE_SZ;
+        for (uint32_t x = 0u; x < OPT_GRAIN_TILE_SZ; ++x) {
+            int32_t v = ((int32_t)t0[row + x] * 40) / (int32_t)rms;
+            if (v < -127) v = -127;
+            if (v >  127) v =  127;
+            int8_t s8 = (int8_t)v;
+            hp->grain_h[y][x]                     = s8;
+            hp->grain_h[y][x + OPT_GRAIN_TILE_SZ] = s8;
+            hp->grain_t[x][y]                     = s8;
+            hp->grain_t[x][y + OPT_GRAIN_TILE_SZ] = s8;
+        }
     }
     hp->tile_built_mode = p->grain_mode;
     hp->tile_valid = 1u;
@@ -602,18 +610,160 @@ static inline void s1_optics_apply_glow(S1SmpPool *smp, const S1SdkApi *api,
 }
 
 /* ============================================================================
- * Stage 3: Analog Film Grain (spektrafilm luminance-weighted organic tile)
+ * Stage 3: Analog Film Grain (16-px ARMv7 NEON vtbl4_u8 + Double-Period Tiles)
+ * Shared by BOTH in-tile LUT fusion (zero extra DDR!) and standalone grain pass.
  * ============================================================================ */
 
+typedef struct S1OpticsGrainCtx {
+    const int8_t (*tile_h)[OPT_GRAIN_TILE_SZ * 2u];
+    const int8_t (*tile_t)[OPT_GRAIN_TILE_SZ * 2u];
+    uint8_t        w32[32] __attribute__((aligned(8))); /* 32-bucket Y>>3 pre-multiplied weights (0..160) */
+} S1OpticsGrainCtx;
+
+/* Prepare 40-byte read-only per-pass grain descriptor (safe for concurrent CH0 & CH1 lanes!) */
+static inline int s1_optics_build_grain_ctx(S1OpticsGrainCtx *ctx, S1OpticsHeap *hp,
+                                            const S1OpticsParams *p, uint32_t pass_w) {
+    if (!ctx || !hp || !s1_optics_grain_active(p)) return 0;
+    if (!hp->tile_valid || hp->tile_built_mode != p->grain_mode)
+        s1_optics_prepare_grain(hp, p);
+
+    static const uint32_t k_mode_gain[4] = { 0u, 80u, 118u, 160u };
+    uint32_t amp_q8 = (k_mode_gain[p->grain_mode] * (uint32_t)p->grain_str + 50u) / 100u;
+    if (amp_q8 == 0u) return 0;
+    if (pass_w < 1024u)
+        amp_q8 = (amp_q8 * 170u) >> 8;
+
+    ctx->tile_h = (const int8_t (*)[OPT_GRAIN_TILE_SZ * 2u])hp->grain_h;
+    ctx->tile_t = (const int8_t (*)[OPT_GRAIN_TILE_SZ * 2u])hp->grain_t;
+    for (uint32_t b = 0u; b < 32u; ++b) {
+        uint32_t yc = (b << 3) + 4u;
+        uint32_t w  = ((uint32_t)hp->grain_luma_lut[yc] * amp_q8 + 128u) >> 8;
+        ctx->w32[b] = (uint8_t)(w > 255u ? 255u : w);
+    }
+    return 1;
+}
+
+/* Hot L1-tile grain kernel: 16px ARMv7 NEON vtbl4_u8 (zero memory gather, zero wrap branches,
+ * hardware saturating clamp!). Works identically when fused inside LUT bounce tile or standalone. */
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+__attribute__((optimize("O2"), hot, noinline))
+#endif
+static void opt_grain_apply_tile(const void *vctx, uint8_t *py, int8_t *pc,
+                                 uint32_t tx, uint32_t tw, uint32_t phys_y,
+                                 uint32_t seed, int do_c) {
+    const S1OpticsGrainCtx *gc = (const S1OpticsGrainCtx *)vctx;
+    const uint8_t *w32 = gc->w32;
+    const uint32_t cy  = phys_y >> 7;
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+    const uint8x8x4_t w_tbl = {{
+        vld1_u8(w32), vld1_u8(w32 + 8), vld1_u8(w32 + 16), vld1_u8(w32 + 24)
+    }};
+#endif
+
+    uint32_t lx0 = 0u;
+    while (lx0 < tw) {
+        uint32_t gx0 = tx + lx0;
+        uint32_t x_in_blk = gx0 & OPT_GRAIN_TILE_MASK;
+        uint32_t len = OPT_GRAIN_TILE_SZ - x_in_blk;
+        if (len > tw - lx0) len = tw - lx0;
+
+        uint32_t cx  = gx0 >> 7;
+        uint32_t h   = (cx * 374761393u) ^ (cy * 668265263u) ^ seed;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        uint32_t ox  = (h >> 16) & OPT_GRAIN_TILE_MASK;
+        uint32_t oy  = (h >> 24) & OPT_GRAIN_TILE_MASK;
+        uint32_t ori = (h >> 8) & 7u;
+
+        uint32_t ty_base = (phys_y + oy) & OPT_GRAIN_TILE_MASK;
+        if (ori & 2u) ty_base = OPT_GRAIN_TILE_MASK - ty_base;
+
+        const int8_t *trow   = (ori & 4u) ? gc->tile_t[ty_base] : gc->tile_h[ty_base];
+        uint32_t      ox_blk = (ox + x_in_blk) & OPT_GRAIN_TILE_MASK;
+        int           flip_x = (ori & 1u) ? 1 : 0;
+
+        uint8_t *yp = py + lx0;
+
+        /* Pass A: Subtle dye-cloud chroma grain BEFORE mutating Y (uses exact pre-grain luma!) */
+        if (do_c && pc) {
+            const int8_t *trow_c   = gc->tile_h[(phys_y + (oy ^ 53u)) & OPT_GRAIN_TILE_MASK];
+            uint32_t      ox_c_blk = ((ox ^ 77u) + (x_in_blk >> 1)) & OPT_GRAIN_TILE_MASK;
+            int8_t       *cp       = pc + lx0;
+            uint32_t      k        = 0u;
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+            for (; k + 16u <= len; k += 16u) {
+                uint8x16_t vy    = vld1q_u8(yp + k);
+                uint8x8_t  idx_c = vshrn_n_u16(vpaddlq_u8(vy), 4);
+                uint8x8_t  wc8   = vtbl4_u8(w_tbl, idx_c);
+                int8x8_t   nc8   = vld1_s8(trow_c + ox_c_blk + (k >> 1));
+                int16x8_t  p16   = vmulq_s16(vmovl_s8(nc8), vreinterpretq_s16_u16(vmovl_u8(wc8)));
+                int8x8_t   dcb   = vqmovn_s16(vrshrq_n_s16(p16, 10));
+                int8x8_t   dcr   = vqmovn_s16(vrshrq_n_s16(vnegq_s16(p16), 11));
+                int8x8x2_t vc    = vld2_s8(cp + k);
+                vc.val[0] = vqadd_s8(vc.val[0], dcb);
+                vc.val[1] = vqadd_s8(vc.val[1], dcr);
+                vst2_s8(cp + k, vc);
+            }
+#endif
+            for (; k + 1u < len; k += 2u) {
+                int32_t nc  = (int32_t)trow_c[ox_c_blk + (k >> 1)];
+                int32_t wc  = (int32_t)w32[((uint32_t)yp[k] + (uint32_t)yp[k + 1u]) >> 4];
+                int32_t p16 = nc * wc;
+                int32_t dcb = (p16 + 512) >> 10;
+                int32_t dcr = (-p16 + 1024) >> 11;
+                int32_t cb  = (int32_t)cp[k]      + dcb;
+                int32_t cr  = (int32_t)cp[k + 1u] + dcr;
+                if (cb < -128) cb = -128; else if (cb > 127) cb = 127;
+                if (cr < -128) cr = -128; else if (cr > 127) cr = 127;
+                cp[k]      = (int8_t)cb;
+                cp[k + 1u] = (int8_t)cr;
+            }
+        }
+
+        /* Pass B: Luminance silver-halide grain (16 pixels/iter NEON vtbl4_u8) */
+        uint32_t k = 0u;
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+        for (; k + 16u <= len; k += 16u) {
+            int8x16_t vn;
+            if (flip_x) {
+                int8x16_t raw = vld1q_s8(trow + ((240u - ox_blk - k) & OPT_GRAIN_TILE_MASK));
+                vn = vcombine_s8(vrev64_s8(vget_high_s8(raw)), vrev64_s8(vget_low_s8(raw)));
+            } else {
+                vn = vld1q_s8(trow + ox_blk + k);
+            }
+            uint8x16_t vy  = vld1q_u8(yp + k);
+            uint8x16_t idx = vshrq_n_u8(vy, 3);
+            uint8x8_t  wlo = vtbl4_u8(w_tbl, vget_low_u8(idx));
+            uint8x8_t  whi = vtbl4_u8(w_tbl, vget_high_u8(idx));
+            int16x8_t  dlo = vrshrq_n_s16(vmulq_s16(vmovl_s8(vget_low_s8(vn)),
+                                                    vreinterpretq_s16_u16(vmovl_u8(wlo))), 8);
+            int16x8_t  dhi = vrshrq_n_s16(vmulq_s16(vmovl_s8(vget_high_s8(vn)),
+                                                    vreinterpretq_s16_u16(vmovl_u8(whi))), 8);
+            uint8x8_t  olo = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(vy))), dlo));
+            uint8x8_t  ohi = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(vy))), dhi));
+            vst1q_u8(yp + k, vcombine_u8(olo, ohi));
+        }
+#endif
+        for (; k < len; ++k) {
+            uint32_t u = (ox_blk + k) & OPT_GRAIN_TILE_MASK;
+            if (flip_x) u = OPT_GRAIN_TILE_MASK - u;
+            int32_t  n  = (int32_t)trow[u];
+            uint32_t yv = yp[k];
+            int32_t  o  = (int32_t)yv + ((n * (int32_t)w32[yv >> 3] + 128) >> 8);
+            if (o < 0) o = 0; else if (o > 255) o = 255;
+            yp[k] = (uint8_t)o;
+        }
+
+        lx0 += len;
+    }
+}
+
 typedef struct OptGrainJob {
-    const S1PhotoPass  *pass;
-    const S1PhotoSlice *sl;
-    S1BakeBounce       *bounce;   /* 3 per-core Cached L1 burst tiles (critical on Uncached DRAM!) */
-    const int8_t       *tile;     /* 128x128 organic grain tile */
-    const uint8_t      *luma_lut; /* 256-entry Y -> weight (0..255) */
-    uint32_t            amp_q8;   /* Peak delta amplitude in Q8 */
-    uint32_t            chroma;   /* 0=Mono, 1=Subtle dye-cloud chroma (Cb > Cr) */
-    uint32_t            seed;     /* Unique per-shot hash */
+    const S1PhotoPass      *pass;
+    const S1PhotoSlice     *sl;
+    S1BakeBounce           *bounce;
+    const S1OpticsGrainCtx *gc;
+    uint32_t                chroma;
+    uint32_t                seed;
 } OptGrainJob;
 
 static void opt_grain_chunk(void *ctx, uint32_t r0, uint32_t r1, uint32_t worker_idx) {
@@ -624,10 +774,6 @@ static void opt_grain_chunk(void *ctx, uint32_t r0, uint32_t r1, uint32_t worker
     const uint32_t ys = sl->ys;
     const uint32_t cs = sl->cs;
     const int is_nv16 = pass->is_nv16 ? 1 : 0;
-    const uint32_t amp = j->amp_q8;
-    const uint32_t seed = j->seed;
-    const int8_t  *tile = j->tile;
-    const uint8_t *wlut = j->luma_lut;
     S1BakeBounce *bb = j->bounce ? &j->bounce[(worker_idx < 3u) ? worker_idx : 0u] : 0;
     const int bounce_y = (bb && !pass->y_cached) ? 1 : 0;
     const int bounce_c = (bb && !pass->c_cached) ? 1 : 0;
@@ -650,9 +796,7 @@ static void opt_grain_chunk(void *ctx, uint32_t r0, uint32_t r1, uint32_t worker
         uint8_t *y_dram = (uint8_t *)s1_bake_va(sl->y_va + r * ys);
         int do_c = (j->chroma && (is_nv16 || ((r & 1u) == 0u))) ? 1 : 0;
         int8_t *c_dram = do_c ? (int8_t *)s1_bake_va(sl->c_va + (is_nv16 ? r : (r >> 1)) * cs) : 0;
-        uint32_t cy = phys_y >> 7;
 
-        /* Tile in 1024-px L1-cached bursts (exact 8 x 128-px grain cells -> 60x faster on Uncached DRAM!) */
         for (uint32_t tx = 0u; tx < w; tx += S1_BAKE_BOUNCE_TILE_W) {
             uint32_t tw = w - tx;
             if (tw > S1_BAKE_BOUNCE_TILE_W) tw = S1_BAKE_BOUNCE_TILE_W;
@@ -662,53 +806,7 @@ static void opt_grain_chunk(void *ctx, uint32_t r0, uint32_t r1, uint32_t worker
             if (bounce_y) { s1_burst_copy(bb->y0, yp, tw); yp = bb->y0; }
             if (do_c && bounce_c) { s1_burst_copy((uint8_t *)bb->c, (const uint8_t *)cp, tw); cp = bb->c; }
 
-            for (uint32_t lx0 = 0u; lx0 < tw; lx0 += 128u) {
-                uint32_t lx1 = lx0 + 128u;
-                if (lx1 > tw) lx1 = tw;
-                uint32_t gx0 = tx + lx0;
-                uint32_t cx  = gx0 >> 7;
-                uint32_t h   = (cx * 374761393u) ^ (cy * 668265263u) ^ seed;
-                h = (h ^ (h >> 13)) * 1274126177u;
-                uint32_t ox  = (h >> 16) & OPT_GRAIN_TILE_MASK;
-                uint32_t oy  = (h >> 24) & OPT_GRAIN_TILE_MASK;
-                uint32_t ori = (h >> 8) & 7u;
-
-                uint32_t ty_base = (phys_y + oy) & OPT_GRAIN_TILE_MASK;
-                if (ori & 2u) ty_base = OPT_GRAIN_TILE_MASK - ty_base;
-
-                /* Independent pre-hashed chroma tile row (zero per-pixel hashing!) */
-                const int8_t *trow_c = tile + (((phys_y + (oy ^ 53u)) & OPT_GRAIN_TILE_MASK) << 7);
-                uint32_t ox_c = (ox ^ 77u) & OPT_GRAIN_TILE_MASK;
-                const int8_t *trow = tile + (ty_base << 7);
-                int flip_x = (ori & 1u) ? 1 : 0;
-                int swap_xy = (ori & 4u) ? 1 : 0;
-                for (uint32_t lx = lx0; lx + 1u < lx1; lx += 2u) {
-                    uint32_t u0 = (lx + ox) & OPT_GRAIN_TILE_MASK;
-                    uint32_t u1 = (lx + 1u + ox) & OPT_GRAIN_TILE_MASK;
-                    if (flip_x) { u0 = OPT_GRAIN_TILE_MASK - u0; u1 = OPT_GRAIN_TILE_MASK - u1; }
-                    int32_t n0 = (int32_t)(swap_xy ? tile[(u0 << 7) | ty_base] : trow[u0]);
-                    int32_t n1 = (int32_t)(swap_xy ? tile[(u1 << 7) | ty_base] : trow[u1]);
-                    uint32_t y0 = yp[lx], y1 = yp[lx + 1u];
-                    int32_t o0 = (int32_t)y0 + ((n0 * (int32_t)wlut[y0] * (int32_t)amp) >> 16);
-                    int32_t o1 = (int32_t)y1 + ((n1 * (int32_t)wlut[y1] * (int32_t)amp) >> 16);
-                    if (o0 < 0) o0 = 0; else if (o0 > 255) o0 = 255;
-                    if (o1 < 0) o1 = 0; else if (o1 > 255) o1 = 255;
-                    yp[lx]      = (uint8_t)o0;
-                    yp[lx + 1u] = (uint8_t)o1;
-                    if (do_c) {
-                        int32_t nc = (int32_t)trow_c[((lx >> 1) + ox_c) & OPT_GRAIN_TILE_MASK];
-                        int32_t wc = (int32_t)wlut[(y0 + y1) >> 1];
-                        int32_t dcb = (nc * wc * (int32_t)amp) >> 18;
-                        int32_t dcr = (-nc * wc * (int32_t)amp) >> 19;
-                        int32_t cb = (int32_t)cp[lx]      + dcb;
-                        int32_t cr = (int32_t)cp[lx + 1u] + dcr;
-                        if (cb < -128) cb = -128; else if (cb > 127) cb = 127;
-                        if (cr < -128) cr = -128; else if (cr > 127) cr = 127;
-                        cp[lx]      = (int8_t)cb;
-                        cp[lx + 1u] = (int8_t)cr;
-                    }
-                }
-            }
+            opt_grain_apply_tile(j->gc, yp, cp, tx, tw, phys_y, j->seed, do_c);
 
             if (bounce_y) s1_burst_copy(y_dram + tx, bb->y0, tw);
             if (do_c && bounce_c) s1_burst_copy((uint8_t *)(c_dram + tx), (const uint8_t *)bb->c, tw);
@@ -733,27 +831,14 @@ static void s1_optics_apply_grain(S1SmpPool *smp, const S1SdkApi *api,
                                   S1PhotoPass *pass, S1OpticsHeap *hp,
                                   S1BakeBounce *bounce,
                                   const S1OpticsParams *p, uint32_t shot_seed, int single_core) {
-    if (!pass || !hp || !s1_optics_grain_active(p)) return;
-    /* Only rebuild grain_tile / luma_lut if not already prepared by lut_apply_all(),
-     * keeping CH0 & CH1 photo lanes 100% read-only on hp->grain_tile & hp->grain_luma_lut! */
-    if (!hp->tile_valid || hp->tile_built_mode != p->grain_mode)
-        s1_optics_prepare_grain(hp, p);
-
-    /* Amplitude calibration: tile sigma=40, max luma_w=255 -> at str=100, peak sigma ~ 15..24 LSB */
-    static const uint32_t k_mode_gain[4] = { 0u, 80u, 118u, 160u };
-    uint32_t amp_q8 = (k_mode_gain[p->grain_mode] * (uint32_t)p->grain_str + 50u) / 100u;
-    if (amp_q8 == 0u) return;
-
-    /* Scale grain gently down on tiny thumbnails so 640px grid previews don't look overly crunchy */
-    if (pass->w < 1024u)
-        amp_q8 = (amp_q8 * 170u) >> 8;
+    S1OpticsGrainCtx gc;
+    if (!pass || !s1_optics_build_grain_ctx(&gc, hp, p, pass->w)) return;
 
     for (uint32_t s = 0u; s < pass->slice_count; ++s) {
         const S1PhotoSlice *sl = &pass->slices[s];
         if (sl->h == 0u) continue;
         OptGrainJob gj = {
-            pass, sl, bounce, hp->grain_tile, hp->grain_luma_lut,
-            amp_q8, p->grain_chroma, shot_seed ^ (s * 0x9E3779B9u)
+            pass, sl, bounce, &gc, p->grain_chroma, shot_seed ^ (s * 0x9E3779B9u)
         };
         if (single_core || !smp || sl->h < 128u)
             opt_grain_chunk(&gj, 0u, sl->h, 0u);

@@ -1806,6 +1806,73 @@ static void test_optics_and_film_packs(const char *tmp_root) {
     assert(rms_neg[1] > rms_neg[2] * 4.0);
     assert(rms_slide[0] > rms_slide[1] && rms_slide[0] > rms_slide[2] * 16.0);
 
+    /* 2b. Verify double-period + 90-deg transposed grain tile invariants & 0-LSB Fused-vs-Standalone parity
+     * across NV16/NV12, bounce/cached, color/mono, chroma=0/1, and non-multiple-of-128 width (1152x64)! */
+    for (uint32_t ty = 0u; ty < OPT_GRAIN_TILE_SZ; ++ty) {
+        for (uint32_t tx = 0u; tx < OPT_GRAIN_TILE_SZ; ++tx) {
+            int8_t v = s_mem->optics.grain_h[ty][tx];
+            assert(s_mem->optics.grain_h[ty][tx + OPT_GRAIN_TILE_SZ] == v);
+            assert(s_mem->optics.grain_t[tx][ty] == v);
+            assert(s_mem->optics.grain_t[tx][ty + OPT_GRAIN_TILE_SZ] == v);
+        }
+    }
+    {
+        const uint32_t FW = 1152u, FH = 64u; /* > 1024 bounce tile -> exercises tile boundary + non-128 tail! */
+        static uint8_t fy_a[1152 * 64], fy_b[1152 * 64];
+        static int8_t  fc_a[1152 * 64], fc_b[1152 * 64];
+        static uint32_t id_lut17[S1L_YCBCR17_NODES];
+        uint16_t dummy_beef[S1L_BEEF9_WORDS];
+        uint8_t dummy_mono = 0u;
+        s1_lut_compose_dual_ex(0, 0u, 0, 0, 0u, 0, 17u, id_lut17, s_mem->comp_ycbcr17,
+                               s_mem->y17_hot, dummy_beef, &dummy_mono);
+        s_s1_bake_host_hi = (uintptr_t)fy_a & ~(uintptr_t)0xFFFFFFFFu;
+        for (int is_nv16 = 0; is_nv16 <= 1; ++is_nv16) {
+            for (int cached = 0; cached <= 1; ++cached) {
+                for (int is_mono = 0; is_mono <= 1; ++is_mono) {
+                    for (int gchroma = 0; gchroma <= 1; ++gchroma) {
+                        for (uint32_t i = 0u; i < FW * FH; ++i) {
+                            fy_a[i] = fy_b[i] = (uint8_t)((i * 37u + (i / FW) * 19u) & 255u);
+                            fc_a[i] = fc_b[i] = (int8_t)(((int32_t)((i * 53u) & 127u)) - 64);
+                        }
+                        S1PhotoPass pa, pb;
+                        memset(&pa, 0, sizeof(pa)); memset(&pb, 0, sizeof(pb));
+                        pa.w = pb.w = FW; pa.bake_h = pb.bake_h = FH; pa.row_span = pb.row_span = FW;
+                        pa.is_nv16 = pb.is_nv16 = (uint8_t)is_nv16;
+                        pa.y_cached = pb.y_cached = cached;
+                        pa.c_cached = pb.c_cached = cached;
+                        pa.slice_count = pb.slice_count = 1u;
+                        pa.slices[0].y_va = (uint32_t)(uintptr_t)fy_a; pa.slices[0].c_va = (uint32_t)(uintptr_t)fc_a;
+                        pb.slices[0].y_va = (uint32_t)(uintptr_t)fy_b; pb.slices[0].c_va = (uint32_t)(uintptr_t)fc_b;
+                        pa.slices[0].h = pb.slices[0].h = FH;
+                        pa.slices[0].ys = pb.slices[0].ys = FW;
+                        pa.slices[0].cs = pb.slices[0].cs = FW;
+                        pa.slices[0].phys_step = pb.slices[0].phys_step = 1u;
+
+                        s1_optics_set_defaults(&op);
+                        op.grain_mode = OPT_GRAIN_MED; op.grain_str = 75u;
+                        op.grain_profile = OPT_GPROF_NEG; op.grain_chroma = (uint8_t)gchroma;
+                        S1OpticsGrainCtx gctx;
+                        assert(s1_optics_build_grain_ctx(&gctx, &s_mem->optics, &op, FW) == 1);
+
+                        /* Path A: Fused LUT + In-Tile Grain */
+                        s1_lut_bake_pass_fused(0, 0, &pa, 17u, (uint8_t)is_mono, S1_LUT_DITHER_STD,
+                                               s_mem->y17_hot, id_lut17, &s_mem->bn, 0, s_mem->bounce,
+                                               opt_grain_apply_tile, &gctx, 0xA55A1234u, op.grain_chroma);
+                        /* Path B: Separate LUT followed by standalone Grain */
+                        s1_lut_bake_pass_ex(0, 0, &pb, 17u, (uint8_t)is_mono, S1_LUT_DITHER_STD,
+                                            s_mem->y17_hot, id_lut17, &s_mem->bn, 0, s_mem->bounce);
+                        s1_optics_apply_grain(0, 0, &pb, &s_mem->optics, s_mem->bounce, &op, 0xA55A1234u, 1);
+
+                        assert(memcmp(fy_a, fy_b, sizeof(fy_a)) == 0);
+                        uint32_t c_bytes = is_nv16 ? (FW * FH) : (FW * (FH >> 1));
+                        assert(memcmp(fc_a, fc_b, c_bytes) == 0);
+                    }
+                }
+            }
+        }
+        s_s1_bake_host_hi = (uintptr_t)y_buf & ~(uintptr_t)0xFFFFFFFFu;
+    }
+
     /* 3. Build real .S1F (2-stock pack + corrupt-CRC pack) AND .INI + .S1L under A:\LUTISTA\FILM\ */
     char dir_l[512], dir_f[540], p_s1f[600], p_bad[600], p_ini[600], p_s1l[600];
     snprintf(dir_l, sizeof(dir_l), "%s/LUTISTA", tmp_root);

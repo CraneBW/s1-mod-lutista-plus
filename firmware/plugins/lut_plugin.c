@@ -803,12 +803,16 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
      * e.g. 160x120 / 320x212 / 800x600): runs on CH1's core with dedicated bounce_tiny so it
      * NEVER touches s_smp, glow_a/b/core, deband, CH0's bounce[0..2], or shared timing stats! */
     if (pass->w < 1024u && pass->bake_h < 1024u) {
+        S1OpticsGrainCtx gctx_tiny;
+        int fuse_grain = (do_lut && do_grain && s1_optics_build_grain_ctx(&gctx_tiny, &s_mem->optics, opt, pass->w));
         if (do_lut) {
-            s1_lut_bake_pass_single_ex(pass, bake_grid, s_comp_is_mono,
-                                       dmode, s_mem->y17_hot, bake_lut,
-                                       &s_mem->bn, &s_mem->bounce_tiny);
-        }
-        if (do_grain) {
+            s1_lut_bake_pass_single_fused(pass, bake_grid, s_comp_is_mono,
+                                          dmode, s_mem->y17_hot, bake_lut,
+                                          &s_mem->bn, &s_mem->bounce_tiny,
+                                          fuse_grain ? opt_grain_apply_tile : 0,
+                                          fuse_grain ? &gctx_tiny : 0,
+                                          s_grain_shot_seq, opt->grain_chroma);
+        } else if (do_grain) {
             s1_optics_apply_grain(0, s_api, pass, &s_mem->optics, &s_mem->bounce_tiny, opt, s_grain_shot_seq, 1);
         }
         return;
@@ -832,17 +836,21 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
 #endif
     }
 
-    /* Stage 2: Direct-YCbCr 17^3 / 33^3 3D-LUT (+ Pre-LUT Q2 Spatial Deband & 32x32 Blue Noise) */
+    /* Stage 2 + 3 Fused: Direct-YCbCr 3D-LUT (+ Pre-LUT Q2 Deband) + In-Tile NEON Film Grain!
+     * Running grain on hot L1 bounce tiles before DRAM writeback eliminates 96 MB Uncached DDR! */
+    if (do_grain && !pass->decimated && pass->w >= 2560u)
+        s_grain_shot_seq += 0x9E3779B9u;
     if (do_lut) {
-        s1_lut_bake_pass_ex(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
-                            dmode, s_mem->y17_hot, bake_lut,
-                            &s_mem->bn, &s_mem->deband, s_mem->bounce);
-    }
-
-    /* Stage 3: Physically-based Analog Film Grain AFTER 3D-LUT (spektrafilm luminance response) */
-    if (do_grain) {
-        if (!pass->decimated && pass->w >= 2560u)
-            s_grain_shot_seq += 0x9E3779B9u;
+        S1OpticsGrainCtx gctx;
+        int fuse_grain = (do_grain && s1_optics_build_grain_ctx(&gctx, &s_mem->optics, opt, pass->w));
+        s1_lut_bake_pass_fused(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
+                               dmode, s_mem->y17_hot, bake_lut,
+                               &s_mem->bn, &s_mem->deband, s_mem->bounce,
+                               fuse_grain ? opt_grain_apply_tile : 0,
+                               fuse_grain ? &gctx : 0,
+                               s_grain_shot_seq, opt->grain_chroma);
+    } else if (do_grain) {
+        /* Standalone pure-optics grain mode (LUT = OFF) */
         s1_optics_apply_grain(&s_smp, s_api, pass, &s_mem->optics, s_mem->bounce, opt, s_grain_shot_seq, 0);
     }
 
