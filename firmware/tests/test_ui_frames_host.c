@@ -452,8 +452,9 @@ static void inventory(void) {
     group(2, 0, CURTAIN, "01", "10");
     group(2, 1, FOCUS, "23", "20");
     group(2, 2, GUIDES, "45", "60");
-    group(2, 3, MONITOR, "6789", "B0EI");
-    group(2, 4, QUICK, "01", "00");
+    group(2, 3, MONITOR, "67", "B0");
+    group(2, 4, FALSE_COLOR, "89", "EI");
+    group(2, 5, QUICK, "01", "00");
     group(3, 0, EXPORT, "012", "000");
     key(0x10);
     assert(!packet(0, 2, 0x10, 1) && !export_count);
