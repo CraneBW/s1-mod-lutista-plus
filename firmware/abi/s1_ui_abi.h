@@ -191,6 +191,14 @@ typedef struct S1UiLvHudBox {
 
 typedef void (*s1_ui_lv_hud_cb_fn)(S1UiLvHudBox *out, void *ctx);
 
+/* Integer-only Live View Composition Guides descriptor (Zero-FPU safe!) */
+typedef struct S1UiLvGuides {
+    uint8_t frame;    /* 0=OFF, 1=2.39:1, 2=1.85:1, 3=16:9, 4=4:3, 5=9:16, 6=2.00:1, 7=1:1 */
+    uint8_t grid;     /* 0=OFF, 1=Thirds, 2=Golden, 3=Cross, 4=4x4, 5=Diag, 6=3x3+Cross, 7=3x3+Diag */
+    uint8_t safe;     /* 0=OFF, 1=90% Action, 2=80% Title, 3=Both */
+    uint8_t reserved;
+} S1UiLvGuides;
+
 /* Public plugin-facing UI API */
 int  s1_ui_register_plugin(const S1UiPluginDesc *desc);
 void s1_ui_show_toast(const char *msg, uint8_t kind);
@@ -204,6 +212,8 @@ void s1_ui_set_progress(int active, uint16_t cur, uint16_t total, uint8_t pct,
 int  s1_ui_get_progress(S1UiProgressState *out);
 int  s1_ui_register_lv_hud(s1_ui_lv_hud_cb_fn cb, void *ctx);
 int  s1_ui_query_lv_hud(S1UiLvHudBox *out);
+int  s1_ui_set_lv_guides(const S1UiLvGuides *g);
+int  s1_ui_query_lv_guides(S1UiLvGuides *out);
 
 /* v2.5 Remote UI Tree Reflection (for REMOTE.S1P / Companion Web & App) */
 uint32_t s1_ui_export_tree_json(char *buf, uint32_t cap);

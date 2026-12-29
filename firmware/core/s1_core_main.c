@@ -411,6 +411,7 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
 
     g_sdk.ui_skin_host              = ui_skin_host;
     g_sdk.ui_register_skin          = ui_register_skin;
+    g_sdk.ui_set_lv_guides          = s1_ui_set_lv_guides;
 
     core_log_str("LUTISTA_CORE_2_5");
 

@@ -10,8 +10,12 @@
  *      - Trigger Mode (Peak / Intrusion), 5-level Sensitivity (full-screen picker),
  *        and Live View Indicator (stock focus box + right-side sharpness meter)
  *      - Active only in Live View photo + effective MF + Drive Dial 1..3 (Single / Burst I / II)
- *   3. Quick Float Exposure:
- *      - Exposes Shutter Off, Trap Focus master switch, and Focus Meter toggle
+ *   3. Live View Composition Guides (tools_guides.h)
+ *      - Master toggle (KV-persisted) + dedicated Settings subpage
+ *      - 7 Frame Ratios, 7 Composition Grids, 2 Independent Safe Areas (Zero-FPU OSD overlay)
+ *      - Optional "Show in Quick Float" toggle dynamically adds/removes Guides in TOOLS float
+ *   4. Quick Float Exposure:
+ *      - Exposes Shutter Off, Trap Focus, Focus Thresh, Focus Meter (+ optional Guides controls)
  *      - Shares unified Core hotkey-merge logic (binding same long-press hotkey as LUT.S1P
  *        appends TOOLS float items cleanly to the end of the LUT float!)
  *
@@ -19,12 +23,14 @@
  */
 #include <stdint.h>
 #include "s1_sdk_abi.h"
+#include "s1_ui_skin_abi.h"
 #include "s1_fw_syms.h"
 
 static const S1SdkApi *s_tools_api = 0;
 
 #include "tools_shutoff.h"
 #include "tools_trapfocus.h"
+#include "tools_guides.h"
 
 /* ========================= Menu, Subpage & Quick Float Descriptors ========================= */
 
@@ -109,6 +115,43 @@ static const S1UiPage s_tf_settings_page = {
     .count = (uint16_t)(sizeof(s_tf_subpage_items) / sizeof(s_tf_subpage_items[0])),
 };
 
+static const S1UiItem s_gd_subpage_items[] = {
+    {
+        .label      = "画幅线|Frame Lines",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 7u,
+        .u.enm      = { &s_gd_frame, k_gd_frame_opts, GD_FRAME_COUNT, on_gd_param_chg },
+    },
+    {
+        .label      = "构图网格|Guides",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 8u,
+        .u.enm      = { &s_gd_grid, k_gd_grid_opts, GD_GRID_COUNT, on_gd_param_chg },
+    },
+    {
+        .label      = "安全区|Safe Areas",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 9u,
+        .u.enm      = { &s_gd_safe, k_gd_safe_opts, GD_SAFE_COUNT, on_gd_param_chg },
+    },
+    {
+        .label      = "加入快捷浮窗|Show in Quick Float",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 10u,
+        .u.toggle   = { &s_gd_float_en, on_gd_float_en_chg },
+    },
+};
+
+static const S1UiPage s_gd_settings_page = {
+    .title = "构图辅助设置|Guide Settings",
+    .items = s_gd_subpage_items,
+    .count = (uint16_t)(sizeof(s_gd_subpage_items) / sizeof(s_gd_subpage_items[0])),
+};
+
 static const S1UiItem s_tools_menu_items[] = {
     {
         .label      = "关机关闭快门帘|Close Curtain on Off",
@@ -138,39 +181,108 @@ static const S1UiItem s_tools_menu_items[] = {
         .persist_id = 0u,
         .u.subpage  = { .page = &s_tf_settings_page, .fmt_summary = tf_fmt_settings_summary },
     },
+    {
+        .label      = "构图辅助|Composition Guides",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 6u,
+        .u.toggle   = { &s_gd_enabled, on_gd_enabled_chg },
+    },
+    {
+        .label      = "构图辅助设置|Guide Settings",
+        .type       = S1_UI_SUBPAGE,
+        .flags      = 0u,
+        .persist_id = 0u,
+        .u.subpage  = { .page = &s_gd_settings_page, .fmt_summary = gd_fmt_settings_summary },
+    },
+};
+
+enum {
+    TOOLS_FI_SHTO = 0,
+    TOOLS_FI_TF_EN,
+    TOOLS_FI_TF_SENS,
+    TOOLS_FI_TF_HUD,
+    TOOLS_FI_GD_EN,
+    TOOLS_FI_GD_FRAME,
+    TOOLS_FI_GD_GRID,
+    TOOLS_FI_GD_SAFE,
+    TOOLS_FI_COUNT
 };
 
 /* Exposed in Live View Quick Float (merges automatically when bound to same hotkey as LUT.S1P!) */
-static const S1UiItem s_tools_float_items[] = {
-    {
+static S1UiItem s_tools_float_items[TOOLS_FI_COUNT] = {
+    [TOOLS_FI_SHTO] = {
         .label      = "关机快门帘|Shutter Off",
         .type       = S1_UI_PICKER,
         .flags      = 0u,
         .persist_id = 0u,
         .u.picker   = { &s_shto_mode, k_shto_mode_opts, SHTO_MODE_COUNT, 0, 0, 0, on_shto_mode_chg },
     },
-    {
+    [TOOLS_FI_TF_EN] = {
         .label      = "陷阱对焦|Trap Focus",
         .type       = S1_UI_TOGGLE,
         .flags      = 0u,
         .persist_id = 0u,
         .u.toggle   = { &s_tf_enabled, on_tf_enabled_chg },
     },
-    {
+    [TOOLS_FI_TF_SENS] = {
         .label      = "对焦阈值|Focus Thresh",
         .type       = S1_UI_PICKER,
         .flags      = 0u,
         .persist_id = 0u,
         .u.picker   = { &s_tf_sens, 0, TF_PRESET_COUNT, tf_get_sens_count, tf_get_sens_label, 0, on_tf_sens_chg },
     },
-    {
+    [TOOLS_FI_TF_HUD] = {
         .label      = "焦点指示器|Focus Meter",
         .type       = S1_UI_TOGGLE,
         .flags      = 0u,
         .persist_id = 0u,
         .u.toggle   = { &s_tf_hud_en, on_tf_hud_chg },
     },
+    [TOOLS_FI_GD_EN] = {
+        .label      = "构图辅助|Guides",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_HIDDEN,
+        .persist_id = 0u,
+        .u.toggle   = { &s_gd_enabled, on_gd_enabled_chg },
+    },
+    [TOOLS_FI_GD_FRAME] = {
+        .label      = "画幅线|Frame",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_HIDDEN,
+        .persist_id = 0u,
+        .u.enm      = { &s_gd_frame, k_gd_frame_opts, GD_FRAME_COUNT, on_gd_param_chg },
+    },
+    [TOOLS_FI_GD_GRID] = {
+        .label      = "构图网格|Grid",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_HIDDEN,
+        .persist_id = 0u,
+        .u.enm      = { &s_gd_grid, k_gd_grid_opts, GD_GRID_COUNT, on_gd_param_chg },
+    },
+    [TOOLS_FI_GD_SAFE] = {
+        .label      = "安全区|Safe",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_HIDDEN,
+        .persist_id = 0u,
+        .u.enm      = { &s_gd_safe, k_gd_safe_opts, GD_SAFE_COUNT, on_gd_param_chg },
+    },
 };
+
+static void tools_sync_guides_float_visibility(void) {
+    if (s_gd_float_en) {
+        s_tools_float_items[TOOLS_FI_GD_EN].flags &= (uint8_t)~S1_UI_FLAG_HIDDEN;
+    } else {
+        s_tools_float_items[TOOLS_FI_GD_EN].flags |= S1_UI_FLAG_HIDDEN;
+    }
+    int show_params = (s_gd_float_en && s_gd_enabled) ? 1 : 0;
+    for (uint32_t i = TOOLS_FI_GD_FRAME; i <= TOOLS_FI_GD_SAFE; ++i) {
+        if (show_params)
+            s_tools_float_items[i].flags &= (uint8_t)~S1_UI_FLAG_HIDDEN;
+        else
+            s_tools_float_items[i].flags |= S1_UI_FLAG_HIDDEN;
+    }
+}
 
 static const S1UiPluginDesc s_tools_ui_desc = {
     .tab_title        = "TOOLS",
@@ -184,6 +296,7 @@ static const S1UiPluginDesc s_tools_ui_desc = {
 
 static void tools_on_deinit(void *ctx, uint32_t reason) {
     (void)ctx;
+    gd_on_deinit(reason);
     tf_on_deinit(reason);
     shto_on_deinit(reason);
 }
@@ -196,10 +309,12 @@ int plugin_init(const S1SdkApi *api) {
 
     shto_reset_defaults();
     tf_reset_defaults();
+    gd_reset_defaults();
     tf_load_presets_kv();
     if (!api->ui_register_plugin || api->ui_register_plugin(&s_tools_ui_desc) < 0)
         return -2;
     tools_sync_tf_ui_visibility();
+    tools_sync_guides_float_visibility();
 
     if (api->deinit_register)
         (void)api->deinit_register(tools_on_deinit, 0);
@@ -207,6 +322,7 @@ int plugin_init(const S1SdkApi *api) {
     shto_init();
     shto_boot_sync_from_kv();
     tf_init();
+    gd_init();
 
     if (api->log_str) api->log_str("TOOLS_PLUGIN_OK");
     return 0;

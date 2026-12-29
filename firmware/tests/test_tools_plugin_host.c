@@ -5,6 +5,8 @@
 #include <string.h>
 
 #include "s1_sdk_abi.h"
+#include "s1_ui_skin_abi.h"
+#include "s1_guides.h"
 #include "s1_fw_syms.h"
 #include "s1_hook.h"
 
@@ -177,11 +179,13 @@ static void reset_hw(void) {
     g_sim_s1_fail_ev8 = 0; g_sim_s2_timeout = 0; g_sim_bad_fp = 0;
 }
 
+static S1UiSkinSdk g_tools_skin_sdk;
+
 static void boot_tools(S1SdkApi *api) {
     memset(api, 0, sizeof(*api));
     api->abi_major          = 2u;
-    api->abi_minor          = 4u;
-    api->struct_size        = (uint32_t)sizeof(*api);
+    api->abi_minor          = 5u;
+    api->struct_size        = (uint32_t)sizeof(S1UiSkinSdk);
     api->hook_bl            = mock_hook_bl;
     api->hook_remove        = mock_hook_remove;
     api->ui_register_plugin = s1_ui_register_plugin;
@@ -200,6 +204,10 @@ static void boot_tools(S1SdkApi *api) {
     api->key_is_phys_held   = s1_key_is_phys_held;
     api->ui_register_lv_hud = s1_ui_register_lv_hud;
 
+    memset(&g_tools_skin_sdk, 0, sizeof(g_tools_skin_sdk));
+    g_tools_skin_sdk.base             = *api;
+    g_tools_skin_sdk.ui_set_lv_guides = s1_ui_set_lv_guides;
+
     (void)s1_sched_init();
     s1_kv_host_set_io(kv_rd, kv_wr);
     s1_kv_init(0u);
@@ -207,7 +215,7 @@ static void boot_tools(S1SdkApi *api) {
     (void)s1_key_init();
     (void)s1_ui_init();
     s1_ui_set_loading_owner(2, "TOOLS.S1P");
-    assert(plugin_init(api) == 0);
+    assert(plugin_init(&g_tools_skin_sdk.base) == 0);
 }
 
 static void test_shutoff_state_machine_and_guards(void) {
@@ -807,6 +815,139 @@ static void test_trapfocus_custom_thresh_and_hud_keepalive(void) {
     printf("[PASS] test_trapfocus_custom_thresh_and_hud_keepalive (16-slot presets + KV + HUD)\n");
 }
 
+static void test_guides_layout_kv_and_float_toggle(void) {
+    /* 1. Exhaustive pure-integer guide layout verification across all 768 combinations
+     *    (8 frame ratios x 8 grids x 4 safe areas x 3 viewports: LCD / EVF 60 / EVF 120) */
+    static const int32_t k_views[3][2] = { { 1024, 682 }, { 1600, 1200 }, { 1600, 600 } };
+    uint32_t checked = 0u;
+    for (uint32_t v = 0u; v < 3u; ++v) {
+        S1GuideRect view = { 0, 0, k_views[v][0], k_views[v][1] };
+        for (uint8_t fr = 0u; fr < GD_FRAME_COUNT; ++fr) {
+            for (uint8_t gr = 0u; gr < GD_GRID_COUNT; ++gr) {
+                for (uint8_t sf = 0u; sf < GD_SAFE_COUNT; ++sf) {
+                    S1UiLvGuides g = { fr, gr, sf, 0u };
+                    S1GuidePlan plan;
+                    s1_guide_layout(&plan, view, &g);
+                    assert(plan.count <= 20u);
+                    if (!fr && !gr && !sf) {
+                        assert(plan.count == 0u);
+                    } else {
+                        assert(plan.count > 0u);
+                        for (uint32_t i = 0u; i < plan.count; ++i) {
+                            const S1GuideRect *r = &plan.fills[i].rect;
+                            assert(r->x >= 0 && r->y >= 0 && r->w > 0 && r->h > 0);
+                            assert(r->x + r->w <= view.w && r->y + r->h <= view.h);
+                        }
+                    }
+                    checked++;
+                }
+            }
+        }
+    }
+    assert(checked == 768u);
+
+    /* 2. Master toggle, summary, Core Live View query & non-LV blocking */
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+    reset_hw();
+    S1SdkApi api;
+    boot_tools(&api);
+
+    S1UiLvGuides active;
+    char sum[64];
+    gd_fmt_settings_summary(sum, sizeof(sum));
+    assert(strcmp(sum, "未选|None") == 0);
+    assert(s1_ui_query_lv_guides(&active) == 0);
+
+    /* Select 2.39:1 + Thirds + 90% Action while master OFF -> still inactive in Live View */
+    s_gd_frame = 1; on_gd_param_chg(1);
+    s_gd_grid  = 1; on_gd_param_chg(1);
+    s_gd_safe  = 1; on_gd_param_chg(1);
+    assert(s1_ui_query_lv_guides(&active) == 0);
+    gd_fmt_settings_summary(sum, sizeof(sum));
+    assert(strstr(sum, "2.39:1") != 0 && strstr(sum, "三分线") != 0 && strstr(sum, "Thirds") != 0);
+
+    /* Master ON -> active ONLY in LIVEVIEW scope */
+    uint32_t lv_pkt[22] = { 0 };
+    s1_key_process_packet(lv_pkt, 10u, S1_KEY_SCOPE_LIVEVIEW);
+    on_gd_enabled_chg(1);
+    assert(s1_ui_query_lv_guides(&active) == 1);
+    assert(active.frame == 1u && active.grid == 1u && active.safe == 1u);
+
+    s1_key_process_packet(lv_pkt, 11u, S1_KEY_SCOPE_PLAYBACK);
+    assert(s1_ui_query_lv_guides(&active) == 0);
+    s1_key_process_packet(lv_pkt, 12u, S1_KEY_SCOPE_MENU);
+    assert(s1_ui_query_lv_guides(&active) == 0);
+    s1_key_process_packet(lv_pkt, 13u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_query_lv_guides(&active) == 1);
+
+    /* 3. Dynamic "Show in Quick Float" toggle with merged LUT + TOOLS float! */
+    static int32_t dummy_lut = 1;
+    static const S1UiItem lut_flt[2] = {
+        { .label = "LUT",  .type = S1_UI_TOGGLE, .u.toggle = { &dummy_lut, 0 } },
+        { .label = "LUT1", .type = S1_UI_TOGGLE, .u.toggle = { &dummy_lut, 0 } },
+    };
+    static const S1UiPluginDesc lut_desc = {
+        .tab_title = "LUT", .main_items = lut_flt, .main_count = 1u,
+        .float_items = lut_flt, .float_count = 2u,
+        .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
+    };
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&lut_desc) == 1);
+
+    /* Enable TOOLS float on same hotkey (S1_UI_HOTKEY_EXPOSE) via KV + reopen */
+    s1_ui_open_menu();
+    const S1UiItem *m_items[16];
+    uint16_t m_cnt = s1_ui_get_active_items(m_items, 16u);
+    assert(m_cnt == 8u); /* 6 TOOLS main items + 2 injected float items */
+    *m_items[m_cnt - 2u]->u.toggle.val = 1; /* Enable TOOLS float */
+    s1_ui_close();
+
+    /* Re-sync long press with TOOLS float enabled + s_gd_float_en == 0 (default OFF):
+     * Merged float must contain 2 (LUT) + 4 (TOOLS base) = 6 items (ZERO guides!) */
+    s1_ui_open_menu();
+    s1_ui_close();
+    uint32_t exp_pkt[22] = { 0 };
+    exp_pkt[0] = exp_pkt[1] = 0x02000000u; /* EXPOSE press */
+    s1_key_process_packet(exp_pkt, 100u, S1_KEY_SCOPE_LIVEVIEW);
+    memset(exp_pkt, 0, sizeof(exp_pkt)); exp_pkt[0] = 0x02000000u;
+    s1_key_process_packet(exp_pkt, 145u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_FLOAT);
+    const S1UiItem *flt[16];
+    assert(s1_ui_get_active_items(flt, 16u) == 6u);
+
+    /* Turn ON "Show in Quick Float" while s_gd_enabled == 1 -> 2 + 8 = 10 items! */
+    on_gd_float_en_chg(1);
+    assert(s1_ui_get_active_items(flt, 16u) == 10u);
+
+    /* Turn OFF Guides master -> keeps Guides toggle in float, hides Frame/Grid/Safe -> 2 + 5 = 7 items! */
+    on_gd_enabled_chg(0);
+    assert(s1_ui_get_active_items(flt, 16u) == 7u);
+    assert(s1_ui_query_lv_guides(&active) == 0);
+
+    /* Turn OFF "Show in Quick Float" -> removes Guides from float completely -> 6 items! */
+    on_gd_float_en_chg(0);
+    assert(s1_ui_get_active_items(flt, 16u) == 6u);
+    s1_ui_close();
+
+    /* 4. KV persistence across cold reboot for all 5 Guide keys (persist_id 6..10) */
+    on_gd_enabled_chg(1);
+    on_gd_float_en_chg(1);
+    s_gd_frame = 3; s_gd_grid = 5; s_gd_safe = 2;
+    s1_ui_open_menu();
+    s1_ui_close();
+
+    boot_tools(&api);
+    assert(s_gd_enabled == 1 && s_gd_frame == 3 && s_gd_grid == 5 && s_gd_safe == 2 && s_gd_float_en == 1);
+    s1_key_process_packet(lv_pkt, 200u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_query_lv_guides(&active) == 1);
+    assert(active.frame == 3u && active.grid == 5u && active.safe == 2u);
+
+    /* 5. Deinit cleanly clears Core Live View guides */
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(s1_ui_query_lv_guides(&active) == 0);
+    printf("[PASS] test_guides_layout_kv_and_float_toggle (768 layouts + KV + dynamic float)\n");
+}
+
 int main(void) {
     test_shutoff_state_machine_and_guards();
     test_merged_float_hotkey();
@@ -815,6 +956,7 @@ int main(void) {
     test_trapfocus_l5_10bit_3in4();
     test_trapfocus_steepness_texture_invariance();
     test_trapfocus_custom_thresh_and_hud_keepalive();
+    test_guides_layout_kv_and_float_toggle();
     printf("[ALL TOOLS.S1P HOST TESTS PASSED]\n");
     return 0;
 }

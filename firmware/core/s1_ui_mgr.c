@@ -82,6 +82,7 @@ static S1UiToast        s_toast;
 static S1UiProgressState s_prog;
 static s1_ui_lv_hud_cb_fn s_lv_hud_cb = 0;
 static void              *s_lv_hud_ctx = 0;
+static S1UiLvGuides       s_lv_guides;
 static S1KvHandle       s_core_kv = S1_KV_INVALID_HANDLE;
 static int32_t          s_global_float_en = 1;
 static uint16_t         s_core_cursor = 0u;
@@ -1731,6 +1732,10 @@ int s1_ui_init(void) {
     s_prog.detail[0] = '\0';
     s_lv_hud_cb = 0;
     s_lv_hud_ctx = 0;
+    s_lv_guides.frame = 0u;
+    s_lv_guides.grid = 0u;
+    s_lv_guides.safe = 0u;
+    s_lv_guides.reserved = 0u;
     s_core_cursor = 0u;
 
     for (uint32_t i = 0u; i < S1_UI_MAX_PLUGINS; ++i) s_plugins[i].in_use = 0u;
@@ -2206,6 +2211,36 @@ int s1_ui_query_lv_hud(S1UiLvHudBox *out) {
     for (uint32_t i = 0u; i < (uint32_t)sizeof(S1UiLvHudBox); ++i) p[i] = 0u;
     s_lv_hud_cb(dst, s_lv_hud_ctx);
     return dst->visible ? 1 : 0;
+}
+
+int s1_ui_set_lv_guides(const S1UiLvGuides *g) {
+    uint8_t frame = 0u, grid = 0u, safe = 0u;
+    if (g) {
+        if (g->frame >= 8u || g->grid >= 8u || g->safe >= 4u) return -1;
+        frame = g->frame;
+        grid  = g->grid;
+        safe  = g->safe;
+    }
+    s_lv_guides.frame = frame;
+    s_lv_guides.grid  = grid;
+    s_lv_guides.safe  = safe;
+    s_lv_guides.reserved = 0u;
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+    s1_ui_invalidate();
+    return 0;
+}
+
+int s1_ui_query_lv_guides(S1UiLvGuides *out) {
+    S1UiLvGuides snap = s_lv_guides;
+    if (!snap.frame && !snap.grid && !snap.safe) return 0;
+    if (s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW) return 0;
+#ifndef S1_HOST_TEST
+    if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE != 1u) return 0;
+#endif
+    if (out) *out = snap;
+    return 1;
 }
 
 /* ---------- v2.5 Remote UI Tree Reflection (for REMOTE.S1P / Companion Web & App) ---------- */

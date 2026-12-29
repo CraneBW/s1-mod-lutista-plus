@@ -10,6 +10,7 @@
  */
 #include <stdint.h>
 #include "s1_ui_skin.h"
+#include "s1_guides.h"
 #include "s1_fw_syms.h"
 #include "s1_hook.h"
 
@@ -1339,13 +1340,60 @@ static void render_lv_hud(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1Ui
               (score >= thresh) ? COL_HUD_TRIG : COL_WHITE, VG_FILL_PATH);
 }
 
+/* Live View Composition Guides overlay (Frame Lines, Grids, Safe Areas).
+ * Pure integer layout cached across frames; Zero-FPU, bounded <= 20 OpenVG calls. */
+__attribute__((noinline))
+static void render_lv_guides(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiLvGuides *g) {
+    static S1GuidePlan s_plan;
+    static uint32_t    s_prev_key = 0xFFFFFFFFu;
+    static int32_t     s_prev_w = 0, s_prev_h = 0;
+
+    uint32_t key = (uint32_t)g->frame | ((uint32_t)g->grid << 4) | ((uint32_t)g->safe << 8);
+    if (key != s_prev_key || vp_w != s_prev_w || vp_h != s_prev_h) {
+        S1GuideRect view = { 0, 0, vp_w, vp_h };
+        s1_guide_layout(&s_plan, view, g);
+        s_prev_key = key;
+        s_prev_w   = vp_w;
+        s_prev_h   = vp_h;
+    }
+
+    int hi = (vp_h >= 900);
+    for (uint32_t i = 0u; i < s_plan.count; ++i) {
+        const S1GuideFill *f = &s_plan.fills[i];
+        const S1GuideRect *r = &f->rect;
+        if (f->kind == S1_GUIDE_DOWN || f->kind == S1_GUIDE_UP) {
+            static const uint8_t k_seg[2] = { SEG_MOVE_TO, SEG_LINE_TO };
+            int32_t y_top = surf_h - r->y;
+            int32_t y_bot = y_top - r->h;
+            int16_t pts[4] = {
+                (int16_t)r->x,         (int16_t)(f->kind == S1_GUIDE_DOWN ? y_top : y_bot),
+                (int16_t)(r->x + r->w),(int16_t)(f->kind == S1_GUIDE_DOWN ? y_bot : y_top)
+            };
+            FW_VG_SETF(VG_STROKE_LINE_WIDTH, hi ? F32_2_0 : F32_1_0);
+            set_paint_rgba(s_paint_stroke, f->rgba);
+            FW_VG_PATH_DMP(0u, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0, 2, k_seg, pts, VG_STROKE_PATH);
+            FW_VG_SETF(VG_STROKE_LINE_WIDTH, F32_2_0);
+        } else if (f->kind == S1_GUIDE_BORDER) {
+            FW_VG_SETF(VG_STROKE_LINE_WIDTH, hi ? F32_2_0 : F32_1_0);
+            draw_rect(surf_h, r->x, r->y, r->w, r->h, f->rgba, VG_STROKE_PATH);
+            FW_VG_SETF(VG_STROKE_LINE_WIDTH, F32_2_0);
+        } else {
+            draw_rect(surf_h, r->x, r->y, r->w, r->h, f->rgba, VG_FILL_PATH);
+        }
+    }
+}
+
 static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     const S1UiRuntimeState *st = s1_ui_get_state();
     S1UiLvHudBox lv_hud;
-    int has_hud = (st && st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_progress(0))
-                  ? s1_ui_query_lv_hud(&lv_hud) : 0;
+    S1UiLvGuides lv_guides;
+    int has_prog   = s1_ui_get_progress(0);
+    int has_guides = (st && (st->mode == S1_UI_MODE_CLOSED || st->mode == S1_UI_MODE_FLOAT) && !has_prog)
+                     ? s1_ui_query_lv_guides(&lv_guides) : 0;
+    int has_hud    = (st && st->mode == S1_UI_MODE_CLOSED && !has_prog)
+                     ? s1_ui_query_lv_hud(&lv_hud) : 0;
     if (!st || (st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_toast(0) &&
-                !s1_ui_get_progress(0) && !has_hud))
+                !has_prog && !has_hud && !has_guides))
         return;
     if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u)
         return;
@@ -1467,15 +1515,21 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     s_last_vp_h  = vp_h;
     load_base_path_matrix(surf_h);
 
-    if (s1_ui_get_progress(0)) {
+    if (has_prog) {
         render_progress_modal(surf_h, vp_w, vp_h);
     } else {
         const S1UiSkinOps *skin = ui_active_skin();
         if (st->mode == S1_UI_MODE_MENU) {
             if (!skin || !skin->render_menu(&s_draw)) render_menu_panel(surf_h, vp_w, vp_h, st);
-        } else if (st->mode == S1_UI_MODE_FLOAT) {
-            if (!skin || !skin->render_quick_bar(&s_draw)) render_two_row_float(surf_h, vp_w, vp_h, st);
-        } else if (has_hud) render_lv_hud(surf_h, vp_w, vp_h, &lv_hud);
+        } else {
+            /* Guides render underneath Quick Float (instant live preview!) and Trap Focus HUD */
+            if (has_guides) render_lv_guides(surf_h, vp_w, vp_h, &lv_guides);
+            if (st->mode == S1_UI_MODE_FLOAT) {
+                if (!skin || !skin->render_quick_bar(&s_draw)) render_two_row_float(surf_h, vp_w, vp_h, st);
+            } else if (has_hud) {
+                render_lv_hud(surf_h, vp_w, vp_h, &lv_hud);
+            }
+        }
         (void)render_toast(surf_h, vp_w, vp_h);
     }
     s_render_cnt++;
