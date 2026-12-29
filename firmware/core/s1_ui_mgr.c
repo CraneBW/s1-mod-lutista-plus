@@ -220,7 +220,7 @@ static const S1UiItem S_CORE_ITEMS[5] = {
         .type = S1_UI_TOGGLE,
         .flags = S1_UI_FLAG_PERSIST,
         .persist_id = 1u,
-        .label = "全局 Live View 浮窗总开关|Global Quick Float",
+        .label = "浮窗总开关|Global Quick Float",
         .u.toggle = { &s_global_float_en, on_global_float_chg }
     },
     {
@@ -336,13 +336,13 @@ static int act_core_save(void *ctx) {
 }
 
 static void ui_sync_long_press_bindings(void);
-static void ui_notify_hotkey_merge(uint8_t changed_idx);
+static void ui_notify_float_change(uint8_t changed_idx);
 
 static void on_inj_float_hotkey_chg(int32_t nv) {
     (void)nv;
     ui_sync_long_press_bindings();
     if (s_ui.active_tab < s_ui.plugin_count)
-        ui_notify_hotkey_merge(s_ui.active_tab);
+        ui_notify_float_change(s_ui.active_tab);
 }
 
 static void on_global_float_chg(int32_t v) {
@@ -682,7 +682,12 @@ static void ui_resolve_float_owner(uint16_t cursor) {
     s_ui.active_float_idx = owners[cursor];
 }
 
-static void ui_notify_hotkey_merge(uint8_t changed_idx) {
+static void ui_notify_float_change(uint8_t changed_idx) {
+    if (!s_global_float_en) {
+        s1_ui_show_toast("浮窗总开关已关闭\n请前往 CORE 页开启|Global Quick Float is OFF\nEnable in CORE tab",
+                         S1_UI_TOAST_WARN);
+        return;
+    }
     const S1UiPluginRec *a = &s_plugins[changed_idx];
     if (!a->in_use || !a->float_en || !a->desc || !a->desc->float_items) return;
     uint8_t shared = 0u;
@@ -836,8 +841,9 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
         if (s_ui.mode == S1_UI_MODE_MENU && s_ui.nav_depth == 0u && s_ui.active_tab < s_ui.plugin_count &&
             it == &s_plugins[s_ui.active_tab].inj_float_en) {
             ui_sync_long_press_bindings();
-            s1_ui_show_toast(nv ? "快速浮窗已开启|Quick Float ON" : "快速浮窗已关闭（透传原厂）|Quick Float OFF", S1_UI_TOAST_INFO);
-            if (nv) ui_notify_hotkey_merge(s_ui.active_tab);
+            if (!nv || s_global_float_en)
+                s1_ui_show_toast(nv ? "快速浮窗已开启|Quick Float ON" : "快速浮窗已关闭（透传原厂）|Quick Float OFF", S1_UI_TOAST_INFO);
+            if (nv) ui_notify_float_change(s_ui.active_tab);
         }
     } else if (it->type == S1_UI_ENUM && it->u.enm.val && it->u.enm.count > 0u) {
         int32_t n = (int32_t)it->u.enm.count;
@@ -1732,10 +1738,9 @@ int s1_ui_init(void) {
 
     s_core_kv = s1_kv_open_internal(S1_KV_SYS_MOD_NAME, 1u);
     int32_t gflt = 1;
-    if (s_core_kv >= 0 && s1_kv_get_i32(s_core_kv, "_g_flt", &gflt) == S1_KV_OK) {
-        s_global_float_en = gflt ? 1 : 0;
-        s_ui.global_float_en = (uint8_t)s_global_float_en;
-    }
+    if (s_core_kv >= 0) (void)s1_kv_get_i32(s_core_kv, "_g_flt", &gflt);
+    s_global_float_en = gflt ? 1 : 0;
+    s_ui.global_float_en = (uint8_t)s_global_float_en;
 
     /* High-priority (250) UI key interceptor for Menu/Float active states */
     s1_key_set_loading_owner(-1);

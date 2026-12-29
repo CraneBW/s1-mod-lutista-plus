@@ -247,6 +247,68 @@ static void test_menu_position(const S1UiSkinSdk *api, int stock) {
     puts(stock ? "[PASS] test_menu_position_stock" : "[PASS] test_menu_position_builtin");
 }
 
+static void test_float_settings_entry(const S1UiSkinSdk *api, int stock) {
+    const S1UiSkinHost *ui = ui_skin_host();
+    s1_kv_host_set_io(0, 0);
+    s1_kv_init(0);
+    assert(!s1_key_init() && !s1_ui_init());
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(!s1_ui_register_plugin(&desc));
+    if (stock) {
+        s1_ui_set_loading_owner(6, "UI_STOCK.S1P");
+        assert(!plugin_init(&api->base));
+    }
+    const S1UiItem *global = ui->module(1, 0)->main_items;
+    assert(ui->state->global_float_en && *global->u.toggle.val);
+    s1_ui_open_menu();
+    menu_key_packet(K_RIGHT, 0);
+    if (stock) {
+        menu_key_packet(K_SET, 0); /* Configuration group */
+        menu_key_packet(K_SET, 0); /* Global switch row */
+    } else {
+        menu_key_packet(K_DOWN, 0);
+    }
+    menu_row(1, 0, global);
+    menu_key_packet(K_SET, 0);
+    assert(!ui->state->global_float_en);
+    if (stock) {
+        menu_key_packet(K_BACK, 0);
+        menu_key_packet(K_BACK, 0);
+    } else {
+        menu_key_packet(K_UP, 0);
+    }
+    menu_key_packet(K_RIGHT, 0); /* Wrap CORE -> LUT */
+    const S1UiItem *rows[UI_CAP];
+    unsigned n = ui->items(rows, UI_CAP);
+    /* Plugin tabs stay decoupled: only local float enable + hotkey (no CORE master injected) */
+    assert(n == 3 && rows[n - 2] != global);
+    if (stock) {
+        menu_key_packet(K_SET, 0);
+        menu_key_packet(K_DOWN, 0);
+        UiMenu quick;
+        ui_project(&quick);
+        assert(quick.groups[quick.group] == QUICK && quick.count == 2);
+        for (unsigned i = 0; i < 2; ++i) assert(quick.items[i] == rows[n - 2 + i]);
+        menu_key_packet(K_SET, 0);
+    } else {
+        menu_key_packet(K_DOWN, 0);
+        menu_key_packet(K_DOWN, 0);
+    }
+    menu_row(0, 0, rows[n - 2]);
+    menu_key_packet(K_SET, 0); /* Local OFF */
+    menu_key_packet(K_SET, 0); /* Local ON, but blocked globally -> guides user to CORE tab */
+    uint8_t kind = 0;
+    const char *toast = s1_ui_get_toast(&kind);
+    assert(toast && strstr(toast, "CORE") && kind == S1_UI_TOAST_WARN);
+    /* Re-init with fresh KV after turning global OFF must default back to ON */
+    s1_ui_close();
+    s1_kv_init(0);
+    assert(!s1_key_init() && !s1_ui_init());
+    assert(ui->state->global_float_en && *global->u.toggle.val);
+    puts(stock ? "[PASS] test_float_settings_entry_stock" :
+                 "[PASS] test_float_settings_entry_builtin");
+}
+
 int main(void) {
     s1_hook_init(0);
     s1_kv_init(0);
@@ -332,5 +394,7 @@ int main(void) {
     api.ui_skin_host = ui_skin_host;
     test_menu_position(&api, 0);
     test_menu_position(&api, 1);
+    test_float_settings_entry(&api, 0);
+    test_float_settings_entry(&api, 1);
     return 0;
 }
