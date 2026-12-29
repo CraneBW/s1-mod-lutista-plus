@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include "s1_sdk_abi.h"
+#include "s1_avio_abi.h"
 
 #define S1_UI_SKIN_ABI 1u
 
@@ -83,16 +84,50 @@ typedef struct {
     const S1UiSkinHost *(*ui_skin_host)(void);
     int (*ui_register_skin)(int32_t owner_slot, const S1UiSkinOps *ops);
     int (*ui_set_lv_guides)(const S1UiLvGuides *g);
+    int (*ui_set_lv_monitor_bar)(const S1UiLvMonitorBar *bar);
+    S1AvioHandle    (*avio_register)(const S1AvioLayerSpec *spec);
+    int             (*avio_unregister)(S1AvioHandle h);
+    int             (*avio_set_layer)(S1AvioHandle h, int active, const uint16_t *beef_buf);
+    const uint16_t *(*avio_get_lower_table)(S1AvioHandle h);
 } S1UiSkinSdk;
 
+#define S1_SKIN_SDK_HAS(api, field) \
+    ((api) && (api)->abi_major == 2u && (api)->abi_minor >= 5u && \
+     (api)->struct_size >= offsetof(S1UiSkinSdk, field) + sizeof(((const S1UiSkinSdk *)0)->field))
+
 static inline int s1_sdk_set_lv_guides(const S1SdkApi *api, const S1UiLvGuides *g) {
-    if (!api || api->abi_major != 2u || api->abi_minor < 5u) return -1;
-    if (api->struct_size < offsetof(S1UiSkinSdk, ui_set_lv_guides) +
-                           sizeof(((const S1UiSkinSdk *)0)->ui_set_lv_guides))
-        return -1;
+    if (!S1_SKIN_SDK_HAS(api, ui_set_lv_guides)) return -1;
     const S1UiSkinSdk *sdk = (const S1UiSkinSdk *)api;
-    if (!sdk->ui_set_lv_guides) return -1;
-    return sdk->ui_set_lv_guides(g);
+    return sdk->ui_set_lv_guides ? sdk->ui_set_lv_guides(g) : -1;
+}
+
+static inline int s1_sdk_set_lv_monitor_bar(const S1SdkApi *api, const S1UiLvMonitorBar *bar) {
+    if (!S1_SKIN_SDK_HAS(api, ui_set_lv_monitor_bar)) return -1;
+    const S1UiSkinSdk *sdk = (const S1UiSkinSdk *)api;
+    return sdk->ui_set_lv_monitor_bar ? sdk->ui_set_lv_monitor_bar(bar) : -1;
+}
+
+static inline int s1_sdk_has_avio(const S1SdkApi *api) {
+    if (!S1_SKIN_SDK_HAS(api, avio_get_lower_table)) return 0;
+    const S1UiSkinSdk *sdk = (const S1UiSkinSdk *)api;
+    return (sdk->avio_register && sdk->avio_unregister &&
+            sdk->avio_set_layer && sdk->avio_get_lower_table) ? 1 : 0;
+}
+
+static inline S1AvioHandle s1_sdk_avio_register(const S1SdkApi *api, const S1AvioLayerSpec *spec) {
+    return s1_sdk_has_avio(api) ? ((const S1UiSkinSdk *)api)->avio_register(spec) : S1_AVIO_INVALID_HANDLE;
+}
+
+static inline int s1_sdk_avio_unregister(const S1SdkApi *api, S1AvioHandle h) {
+    return s1_sdk_has_avio(api) ? ((const S1UiSkinSdk *)api)->avio_unregister(h) : -1;
+}
+
+static inline int s1_sdk_avio_set_layer(const S1SdkApi *api, S1AvioHandle h, int active, const uint16_t *beef_buf) {
+    return s1_sdk_has_avio(api) ? ((const S1UiSkinSdk *)api)->avio_set_layer(h, active, beef_buf) : -1;
+}
+
+static inline const uint16_t *s1_sdk_avio_get_lower_table(const S1SdkApi *api, S1AvioHandle h) {
+    return s1_sdk_has_avio(api) ? ((const S1UiSkinSdk *)api)->avio_get_lower_table(h) : 0;
 }
 
 #endif

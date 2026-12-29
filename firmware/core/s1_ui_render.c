@@ -1383,17 +1383,106 @@ static void render_lv_guides(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S
     }
 }
 
+static uint32_t mon_fmt_u32(char *dst, uint32_t pos, uint32_t cap, uint32_t v) {
+    char tmp[12];
+    uint32_t n = 0u;
+    if (v == 0u) tmp[n++] = '0';
+    else while (v && n < sizeof(tmp)) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while (n && pos + 1u < cap) dst[pos++] = tmp[--n];
+    if (cap) dst[pos] = '\0';
+    return pos;
+}
+
+static uint32_t mon_fmt_str(char *dst, uint32_t pos, uint32_t cap, const char *s) {
+    while (s && *s && pos + 1u < cap) dst[pos++] = *s++;
+    if (cap) dst[pos] = '\0';
+    return pos;
+}
+
+static void mon_format_ei_label(char *dst, uint32_t cap, uint8_t ei_base, int8_t thirds) {
+    static const uint16_t k_ei640[13] = {
+        160u, 200u, 250u, 320u, 400u, 500u, 640u, 800u, 1000u, 1250u, 1600u, 2000u, 2500u
+    };
+    static const uint16_t k_ei4000[13] = {
+        1000u, 1250u, 1600u, 2000u, 2500u, 3200u, 4000u, 5000u, 6400u, 8000u, 10000u, 12800u, 16000u
+    };
+    static const char *const k_ev[13] = {
+        "-2.0", "-1.7", "-1.3", "-1.0", "-0.7", "-0.3", "0.0",
+        "+0.3", "+0.7", "+1.0", "+1.3", "+1.7", "+2.0"
+    };
+    if (!dst || cap == 0u) return;
+    int idx = (int)thirds + 6;
+    if (idx < 0) idx = 0;
+    if (idx > 12) idx = 12;
+    uint16_t iso = (ei_base == 2u) ? k_ei4000[idx] : k_ei640[idx];
+    uint32_t p = 0u;
+    p = mon_fmt_str(dst, p, cap, "EI ");
+    p = mon_fmt_u32(dst, p, cap, iso);
+    p = mon_fmt_str(dst, p, cap, " (");
+    p = mon_fmt_str(dst, p, cap, k_ev[idx]);
+    (void)mon_fmt_str(dst, p, cap, ")");
+}
+
+/* Live View bottom status/legend bar for EI & False Color (hidden during Menu & Quick Float). */
+__attribute__((noinline))
+static void render_lv_monitor_bar(int32_t surf_h, int32_t vp_w, int32_t vp_h,
+                                  const S1UiLvMonitorBar *bar) {
+    static const char *const k_bands[6] = { "<5", "5-15", "36-46", "55-70", "86-98", "98+" };
+    static const uint32_t k_cols[6] = {
+        0x8B45FFFFu, 0x2580FFFFu, 0x28D66BFFu, 0xFF80B8FFu, 0xFFDA28FFu, 0xFF3030FFu
+    };
+    if (!bar || !bar->visible || (!bar->ei_base && !bar->fc_mode) || !fdl_ready())
+        return;
+
+    int32_t ei_w = bar->ei_base ? sx(236) : 0;
+    int32_t fc_w = bar->fc_mode ? sx(534) : 0;
+    int32_t total_w = ei_w + fc_w + sx(16);
+    if (total_w > vp_w - sx(24)) total_w = vp_w - sx(24);
+    int32_t left = (vp_w - total_w) / 2;
+    int32_t h    = sy(46);
+    int32_t top  = vp_h - sy(116);
+
+    draw_rect(surf_h, left, top, total_w, h, 0x0B1019E4u, VG_FILL_PATH);
+    draw_rect(surf_h, left, top, total_w, h, COL_BORDER, VG_STROKE_PATH);
+
+    int32_t cx = left + sx(8);
+    if (bar->ei_base) {
+        char ebuf[32];
+        mon_format_ei_label(ebuf, sizeof(ebuf), bar->ei_base, bar->ei_thirds);
+        uint32_t col = (bar->ei_thirds != 0) ? COL_ORANGE : COL_WHITE;
+        draw_text_center(surf_h, cx + ei_w / 2, top + h / 2, (uint8_t)sx(20), col, ebuf);
+        cx += ei_w;
+        if (bar->fc_mode)
+            draw_rect(surf_h, cx, top + sy(8), 1, h - sy(16), COL_BORDER, VG_FILL_PATH);
+    }
+    if (bar->fc_mode) {
+        draw_text_center(surf_h, cx + sx(48), top + h / 2, (uint8_t)sx(17), COL_TEXT_MUTED,
+                         (bar->fc_mode == 1u) ? "视频%|VID %" : "完整%|FULL%");
+        int32_t sx0 = cx + sx(96);
+        int32_t sw  = sx(64);
+        int32_t stp = sx(72);
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            int32_t bx = sx0 + (int32_t)i * stp;
+            draw_rect(surf_h, bx, top + sy(8), sw, sy(9), k_cols[i], VG_FILL_PATH);
+            draw_text_center(surf_h, bx + sw / 2, top + sy(31), (uint8_t)sx(15), COL_WHITE, k_bands[i]);
+        }
+    }
+}
+
 static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     const S1UiRuntimeState *st = s1_ui_get_state();
     S1UiLvHudBox lv_hud;
     S1UiLvGuides lv_guides;
+    S1UiLvMonitorBar lv_mon;
     int has_prog   = s1_ui_get_progress(0);
     int has_guides = (st && (st->mode == S1_UI_MODE_CLOSED || st->mode == S1_UI_MODE_FLOAT) && !has_prog)
                      ? s1_ui_query_lv_guides(&lv_guides) : 0;
+    int has_mon    = (st && st->mode == S1_UI_MODE_CLOSED && !has_prog)
+                     ? s1_ui_query_lv_monitor_bar(&lv_mon) : 0;
     int has_hud    = (st && st->mode == S1_UI_MODE_CLOSED && !has_prog)
                      ? s1_ui_query_lv_hud(&lv_hud) : 0;
     if (!st || (st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_toast(0) &&
-                !has_prog && !has_hud && !has_guides))
+                !has_prog && !has_hud && !has_guides && !has_mon))
         return;
     if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u)
         return;
@@ -1526,8 +1615,9 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
             if (has_guides) render_lv_guides(surf_h, vp_w, vp_h, &lv_guides);
             if (st->mode == S1_UI_MODE_FLOAT) {
                 if (!skin || !skin->render_quick_bar(&s_draw)) render_two_row_float(surf_h, vp_w, vp_h, st);
-            } else if (has_hud) {
-                render_lv_hud(surf_h, vp_w, vp_h, &lv_hud);
+            } else {
+                if (has_hud) render_lv_hud(surf_h, vp_w, vp_h, &lv_hud);
+                if (has_mon) render_lv_monitor_bar(surf_h, vp_w, vp_h, &lv_mon);
             }
         }
         (void)render_toast(surf_h, vp_w, vp_h);

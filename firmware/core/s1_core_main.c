@@ -58,6 +58,7 @@ static uint32_t hook_dram_sleep_teardown(void) {
     s1_get_core_id_fn next = s_next_dram_sleep;
     if (__sync_lock_test_and_set(&s_shutting_down, 1u) == 0u) {
         s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+        s1_avio_shutdown();
         s1_sched_shutdown();
         s1_photo_shutdown();
         s1_kv_shutdown();
@@ -212,6 +213,7 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
     s1_photo_set_loading_owner((int32_t)slot);
     s1_sched_set_loading_owner((int32_t)slot);
     s1_deinit_set_loading_owner((int32_t)slot);
+    s1_avio_set_loading_owner((int32_t)slot);
 
 #ifdef S1_HOST_TEST
     s1_plugin_init_fn entry = s_host_entry;
@@ -229,9 +231,11 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
     s1_photo_set_loading_owner(-1);
     s1_sched_set_loading_owner(-1);
     s1_deinit_set_loading_owner(-1);
+    s1_avio_set_loading_owner(-1);
 
     if (rc != 0) {
         s1_deinit_run_owner((int32_t)slot, S1_DEINIT_ROLLBACK);
+        s1_avio_remove_owner((int32_t)slot);
         s1_sched_remove_owner((int32_t)slot);
         (void)s1_hook_remove_owner((int32_t)slot);
         (void)s1_key_remove_owner((int32_t)slot);
@@ -323,6 +327,7 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     (void)s1_ui_init();
     (void)s1_ui_render_init();
     (void)s1_photo_init();
+    (void)s1_avio_init();
 
     /* Populate v2.0 + v2.1 SDK API table */
     g_sdk_api.abi_major            = S1_SDK_ABI_MAJOR;
@@ -412,6 +417,11 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk.ui_skin_host              = ui_skin_host;
     g_sdk.ui_register_skin          = ui_register_skin;
     g_sdk.ui_set_lv_guides          = s1_ui_set_lv_guides;
+    g_sdk.ui_set_lv_monitor_bar     = s1_ui_set_lv_monitor_bar;
+    g_sdk.avio_register             = s1_avio_register;
+    g_sdk.avio_unregister           = s1_avio_unregister;
+    g_sdk.avio_set_layer            = s1_avio_set_layer;
+    g_sdk.avio_get_lower_table      = s1_avio_get_lower_table;
 
     core_log_str("LUTISTA_CORE_2_5");
 

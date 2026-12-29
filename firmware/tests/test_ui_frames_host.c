@@ -348,11 +348,11 @@ static void deferred(void) {
     }
 }
 
-static const S1UiItem *seen[64];
+static const S1UiItem *seen[80];
 static int rows, pages, persist, confirmations, types[7];
 
 static void visit(const S1UiItem *it, int id) {
-    assert(rows < 64 && !(it->flags & S1_UI_FLAG_HIDDEN));
+    assert(rows < 80 && !(it->flags & S1_UI_FLAG_HIDDEN));
     for (int i = 0; i < rows; ++i) assert(seen[i] != it);
     seen[rows++] = it;
     char name[24];
@@ -400,11 +400,12 @@ static void group(int tab, int rank, int id, const char *indices, const char *id
                                    : tab == 4  ? S_CORE_ITEMS + idx
                                                : r->desc->main_items + idx;
         assert(s_focus == UI_ITEM && *anchor() == expected && m.items[i] == expected);
-        visit(expected, ids[i] - '0');
+        int row_pid = ids[i] <= '9' ? ids[i] - '0' : ids[i] - 'A' + 10;
+        visit(expected, row_pid);
         if (expected->type == S1_UI_SUBPAGE) {
             const S1UiPage *pg = expected->u.subpage.page;
             const char *sub = tab == 0 ? "000000" : tab == 1 ? "6780"
-                            : id == GUIDES ? "789A" : "3400050";
+                            : id == MONITOR ? "CDEFG0" : id == GUIDES ? "789A" : "3400050";
             key(2);
             UiMenu child;
             ui_project(&child);
@@ -451,7 +452,8 @@ static void inventory(void) {
     group(2, 0, CURTAIN, "01", "10");
     group(2, 1, FOCUS, "23", "20");
     group(2, 2, GUIDES, "45", "60");
-    group(2, 3, QUICK, "01", "00");
+    group(2, 3, MONITOR, "67", "B0");
+    group(2, 4, QUICK, "01", "00");
     group(3, 0, EXPORT, "012", "000");
     key(0x10);
     assert(!packet(0, 2, 0x10, 1) && !export_count);
@@ -465,8 +467,8 @@ static void inventory(void) {
     key(0x400);
     group(4, 0, CONFIG, "01", "10");
     group(4, 1, SYSTEM, "234", "000");
-    static const int totals[] = {15, 6, 4, 11, 4, 12, 12};
-    assert(rows == 64 && pages == 4 && confirmations == 3 && persist == 17);
+    static const int totals[] = {18, 8, 5, 11, 5, 13, 12};
+    assert(rows == 72 && pages == 5 && confirmations == 3 && persist == 23);
     assert(!memcmp(totals, types, sizeof(types)));
     key(0x40);
     frame("help");

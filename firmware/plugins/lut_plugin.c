@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "s1_sdk_abi.h"
+#include "s1_ui_skin_abi.h"
 #include "s1_fw_syms.h"
 #include "lut_math.h"
 #include "lut_lv_avio.h"
@@ -90,6 +91,7 @@ static volatile uint32_t s_deferred_uitsk_sync = 0u;
 static char            s_batch_msg[96];
 
 static S1LvAvioState   s_lv;
+static S1AvioHandle    s_avio_h          = S1_AVIO_INVALID_HANDLE;
 static s1_lv_style_fn  s_next_style_gate = 0;
 static s1_lv_apply_fn  s_next_lv_apply   = 0;
 static s1_lv_hw_push_fn s_next_hw_lut    = 0;
@@ -579,7 +581,18 @@ static int lut_ensure_slot_loaded(const char *fname, char loaded_name[64],
 }
 
 static int lv_want_enable(void) {
-    return (s_enabled && s_comp_ready && s_beef_ready && s1_lv_beef_valid(&s_lv));
+    return (s_enabled && s_comp_ready && s_beef_ready &&
+            (s_avio_h != S1_AVIO_INVALID_HANDLE
+                 ? (s_beef_buf[s_beef_idx][0] == 0xBEEFu && s_beef_buf[s_beef_idx][1] == 1u)
+                 : s1_lv_beef_valid(&s_lv)));
+}
+
+static void lut_avio_sync(int active) {
+    if (s_avio_h != S1_AVIO_INVALID_HANDLE) {
+        (void)s1_sdk_avio_set_layer(s_api, s_avio_h, active, active ? s_beef_buf[s_beef_idx] : 0);
+    } else {
+        s1_lv_avio_sync(&s_lv, active);
+    }
 }
 
 static void sync_photo_active(int active) {
@@ -685,7 +698,7 @@ static void lut_apply_all(int allow_style_switch) {
         s_comp_ready = 0u;
         s_beef_ready = 0u;
         sync_photo_active(0);
-        s1_lv_avio_sync(&s_lv, 0);
+        lut_avio_sync(0);
         if (allow_style_switch) lut_apply_style_linkage();
         goto out_unlock;
     }
@@ -694,7 +707,7 @@ static void lut_apply_all(int allow_style_switch) {
         s_comp_ready = 0u;
         s_beef_ready = 0u;
         sync_photo_active(0);
-        s1_lv_avio_sync(&s_lv, 0);
+        lut_avio_sync(0);
         goto out_unlock;
     }
 
@@ -722,7 +735,7 @@ static void lut_apply_all(int allow_style_switch) {
         s_comp_ready = 0u;
         s_beef_ready = 0u;
         sync_photo_active(0);
-        s1_lv_avio_sync(&s_lv, 0);
+        lut_avio_sync(0);
         goto out_unlock;
     }
     if (rc1 != 0 || rc2 != 0)
@@ -733,7 +746,7 @@ static void lut_apply_all(int allow_style_switch) {
     if (!p1 && !p2) {
         s_comp_ready = 0u;
         s_beef_ready = 0u;
-        s1_lv_avio_sync(&s_lv, 0);
+        lut_avio_sync(0);
         if (allow_style_switch) lut_apply_style_linkage();
         goto out_unlock;
     }
@@ -766,7 +779,7 @@ static void lut_apply_all(int allow_style_switch) {
     sync_photo_active(1);
 
     if (allow_style_switch) lut_apply_style_linkage();
-    s1_lv_avio_sync(&s_lv, lv_want_enable());
+    lut_avio_sync(lv_want_enable());
 
 out_unlock:
 #ifndef S1_HOST_TEST
@@ -810,16 +823,18 @@ static void lut_flush_deferred(void) {
 
 static void lut_heartbeat_tick(void) {
     if (s_batch_busy) return;
-    if (s1_lv_is_playback(&s_lv)) {
-        s_pb_entering = 0u;
-    } else if (s_pb_entering > 0u) {
-        s_pb_entering--;
+    if (s_avio_h == S1_AVIO_INVALID_HANDLE) {
+        if (s1_lv_is_playback(&s_lv)) {
+            s_pb_entering = 0u;
+        } else if (s_pb_entering > 0u) {
+            s_pb_entering--;
+        }
     }
     if (s_deferred_uitsk_sync) {
         s_deferred_uitsk_sync = 0u;
         lut_apply_style_linkage();
-        s1_lv_avio_sync(&s_lv, (s_pb_entering == 0u) ? lv_want_enable() : 0);
-    } else if (s_pb_entering == 0u) {
+        lut_avio_sync((s_pb_entering == 0u) ? lv_want_enable() : 0);
+    } else if (s_avio_h == S1_AVIO_INVALID_HANDLE && s_pb_entering == 0u) {
         s1_lv_avio_tick(&s_lv, lv_want_enable());
     }
     if (s_defer_apply) {
@@ -1263,7 +1278,7 @@ static int on_batch_key_hook(const S1KeyEventInfo *ev, void *ctx) {
     if (s_deferred_uitsk_sync) {
         s_deferred_uitsk_sync = 0u;
         lut_apply_style_linkage();
-        s1_lv_avio_sync(&s_lv, lv_want_enable());
+        lut_avio_sync(lv_want_enable());
     }
     /* Immediately flush any debounced Live View LUT switch before capture, confirm, or UI exit! */
     if (s_defer_apply && ev && ev->ev_type == S1_KEY_EV_PRESS) {
@@ -1338,17 +1353,19 @@ static void lut_prepare_active_from_worker(void) {
         s_api->dcache_clean((uint32_t)(uintptr_t)next_beef, S1L_BEEF9_BYTES);
 
     s_beef_idx = next_idx;
-    s1_lv_avio_set_buf(&s_lv, next_beef);
-    if (!s1_lv_is_playback(&s_lv)) {
-        s1_lv_bind_slot1(&s_lv);
-        s_lv.applied = 1u;
-    } else {
-        s1_lv_restore_slot1(&s_lv);
-        s_lv.applied = 0u;
+    if (s_avio_h == S1_AVIO_INVALID_HANDLE) {
+        s1_lv_avio_set_buf(&s_lv, next_beef);
+        if (!s1_lv_is_playback(&s_lv)) {
+            s1_lv_bind_slot1(&s_lv);
+            s_lv.applied = 1u;
+        } else {
+            s1_lv_restore_slot1(&s_lv);
+            s_lv.applied = 0u;
+        }
+        s_lv.pending_disable = 0u;
+        s_lv.pending_dirty   = 1u;
+        s1_lv_mark_force_dirty(&s_lv);
     }
-    s_lv.pending_disable = 0u;
-    s_lv.pending_dirty   = 1u;
-    s1_lv_mark_force_dirty(&s_lv);
     s_comp_ready = 1u;
     s_beef_ready = 1u;
 
@@ -1545,7 +1562,7 @@ static int act_build_lut_cache(void *ctx) {
     s_comp_ready = 0u;
     s_beef_ready = 0u;
     sync_photo_active(0);
-    s1_lv_avio_sync(&s_lv, 0);
+    lut_avio_sync(0);
     s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
     s_loaded_l2[0] = '\0'; s_lut2_grid = 0u;
 
@@ -1966,13 +1983,24 @@ int plugin_init(const S1SdkApi *api) {
     sync_edit_and_float_mirrors();
     sync_ui_visibility();
 
-    /* Install verified %4 == 0 AVIO Live View 9^3 LUT BL hooks & uiTSK scheduler tick */
+    /* Register with Core Unified AVIO Arbiter (priority S1_AVIO_PRI_LUT = 50),
+     * falling back to legacy private AVIO hooks only on older Cores without s1_avio. */
+    s_avio_h = S1_AVIO_INVALID_HANDLE;
+    if (s1_sdk_has_avio(api)) {
+        S1AvioLayerSpec aspec = {
+            .priority        = S1_AVIO_PRI_LUT,
+            .reserved        = { 0u, 0u, 0u },
+            .on_lower_change = 0,
+            .ctx             = 0,
+        };
+        s_avio_h = s1_sdk_avio_register(api, &aspec);
+    }
     s_defer_mode_en  = 0u;
     s_defer_apply    = 0u;
     s_defer_style    = 0u;
     s_defer_hb_ticks = 0u;
     s_sched_hb_id    = S1_SCHED_INVALID_ID;
-    if (api->hook_bl) {
+    if (s_avio_h == S1_AVIO_INVALID_HANDLE && api->hook_bl) {
         (void)api->hook_bl(S1_SITE_LV_STYLE_GATE, (void *)hook_lv_style_gate,
                            &s_hid_style_gate, (void **)&s_next_style_gate);
         (void)api->hook_bl(S1_SITE_LV_LUT_APPLY, (void *)hook_lv_lut_apply,

@@ -91,6 +91,7 @@ def run_host_tests(name: str = "test_lutista_host") -> None:
         str(CORE_DIR / "s1_style.c"),
         str(CORE_DIR / "s1_photo.c"),
         str(CORE_DIR / "s1_sched.c"),
+        str(CORE_DIR / "s1_avio.c"),
         str(TEST_DIR / f"{name}.c"),
         "-o", str(bin_path),
     ]
@@ -118,6 +119,7 @@ def run_lut_host_tests() -> None:
         str(CORE_DIR / "s1_style.c"),
         str(CORE_DIR / "s1_photo.c"),
         str(CORE_DIR / "s1_sched.c"),
+        str(CORE_DIR / "s1_avio.c"),
         str(TEST_DIR / "test_lut_plugin_host.c"),
         "-o", str(bin_path),
     ]
@@ -154,6 +156,7 @@ def run_tools_host_tests() -> None:
         str(CORE_DIR / "s1_key.c"),
         str(CORE_DIR / "s1_ui_mgr.c"),
         str(CORE_DIR / "s1_sched.c"),
+        str(CORE_DIR / "s1_avio.c"),
         str(TEST_DIR / "test_tools_plugin_host.c"),
         "-o", str(bin_path),
     ]
@@ -448,6 +451,7 @@ def main() -> None:
             CORE_DIR / "s1_style.c",
             CORE_DIR / "s1_photo.c",
             CORE_DIR / "s1_sched.c",
+            CORE_DIR / "s1_avio.c",
         ],
         base_va=S1_MOD_LOAD_VA,
         max_size=S1_MOD_MAX_SIZE,

@@ -14,8 +14,13 @@
  *      - Master toggle (KV-persisted) + dedicated Settings subpage
  *      - 7 Frame Ratios, 7 Composition Grids, 2 Independent Safe Areas (Zero-FPU OSD overlay)
  *      - Optional "Show in Quick Float" toggle dynamically adds/removes Guides in TOOLS float
- *   4. Quick Float Exposure:
- *      - Exposes Shutter Off, Trap Focus, Focus Thresh, Focus Meter (+ optional Guides controls)
+ *   4. Live View Exposure Monitor (tools_monitor.h)
+ *      - EI Exposure Reference (Base 640 / 4000, -2.0..+2.0 EV in 1/3 stops) + 6-band False Color
+ *      - Registers S1_AVIO_PRI_MONITOR (100) on Core AVIO 9^3 arbiter (composes over LUT.S1P
+ *        if active, works completely standalone if LUT.S1P is disabled)
+ *      - Optional Bottom Legend Bar (default ON) + optional "Show in Quick Float" toggle
+ *   5. Quick Float Exposure:
+ *      - Exposes Shutter Off, Trap Focus, Focus Thresh, Focus Meter (+ optional Guides / Monitor)
  *      - Shares unified Core hotkey-merge logic (binding same long-press hotkey as LUT.S1P
  *        appends TOOLS float items cleanly to the end of the LUT float!)
  *
@@ -31,6 +36,7 @@ static const S1SdkApi *s_tools_api = 0;
 #include "tools_shutoff.h"
 #include "tools_trapfocus.h"
 #include "tools_guides.h"
+#include "tools_monitor.h"
 
 /* ========================= Menu, Subpage & Quick Float Descriptors ========================= */
 
@@ -152,6 +158,57 @@ static const S1UiPage s_gd_settings_page = {
     .count = (uint16_t)(sizeof(s_gd_subpage_items) / sizeof(s_gd_subpage_items[0])),
 };
 
+static const S1UiItem s_mon_subpage_items[] = {
+    {
+        .label      = "EI 基准|EI Base",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 12u,
+        .u.enm      = { &s_mon_ei_base, k_mon_ei_base_opts, MON_EI_BASE_COUNT, on_mon_param_chg },
+    },
+    {
+        .label      = "EI 预览补偿|EI Offset",
+        .type       = S1_UI_INT,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 13u,
+        .u.num      = { &s_mon_ei_thirds, MON_EI_MIN, MON_EI_MAX, 1, 3, 0, "/3 EV", on_mon_param_chg },
+    },
+    {
+        .label      = "伪色模式|False Color",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 14u,
+        .u.enm      = { &s_mon_fc_mode, k_mon_fc_opts, MON_FC_MODE_COUNT, on_mon_param_chg },
+    },
+    {
+        .label      = "底部状态条|Bottom Legend Bar",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 15u,
+        .u.toggle   = { &s_mon_bar_en, on_mon_param_chg },
+    },
+    {
+        .label      = "加入快捷浮窗|Show in Quick Float",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 16u,
+        .u.toggle   = { &s_mon_float_en, on_mon_float_en_chg },
+    },
+    {
+        .label      = "实时参考|Live Ref",
+        .type       = S1_UI_INFO,
+        .flags      = 0u,
+        .persist_id = 0u,
+        .u.info     = { .refresh_ms = 500u, .fmt_value = mon_fmt_live_ref },
+    },
+};
+
+static const S1UiPage s_mon_settings_page = {
+    .title = "曝光监看设置|Exposure Monitor Set",
+    .items = s_mon_subpage_items,
+    .count = (uint16_t)(sizeof(s_mon_subpage_items) / sizeof(s_mon_subpage_items[0])),
+};
+
 static const S1UiItem s_tools_menu_items[] = {
     {
         .label      = "关机关闭快门帘|Close Curtain on Off",
@@ -195,6 +252,20 @@ static const S1UiItem s_tools_menu_items[] = {
         .persist_id = 0u,
         .u.subpage  = { .page = &s_gd_settings_page, .fmt_summary = gd_fmt_settings_summary },
     },
+    {
+        .label      = "曝光监看|Exposure Monitor",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 11u,
+        .u.toggle   = { &s_mon_enabled, on_mon_enabled_chg },
+    },
+    {
+        .label      = "曝光监看设置|Exposure Monitor Set",
+        .type       = S1_UI_SUBPAGE,
+        .flags      = 0u,
+        .persist_id = 0u,
+        .u.subpage  = { .page = &s_mon_settings_page, .fmt_summary = mon_fmt_settings_summary },
+    },
 };
 
 enum {
@@ -206,6 +277,9 @@ enum {
     TOOLS_FI_GD_FRAME,
     TOOLS_FI_GD_GRID,
     TOOLS_FI_GD_SAFE,
+    TOOLS_FI_MON_EN,
+    TOOLS_FI_MON_EI,
+    TOOLS_FI_MON_FC,
     TOOLS_FI_COUNT
 };
 
@@ -267,6 +341,27 @@ static S1UiItem s_tools_float_items[TOOLS_FI_COUNT] = {
         .persist_id = 0u,
         .u.enm      = { &s_gd_safe, k_gd_safe_opts, GD_SAFE_COUNT, on_gd_param_chg },
     },
+    [TOOLS_FI_MON_EN] = {
+        .label      = "曝光监看|Exp Mon",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_HIDDEN,
+        .persist_id = 0u,
+        .u.toggle   = { &s_mon_enabled, on_mon_enabled_chg },
+    },
+    [TOOLS_FI_MON_EI] = {
+        .label      = "EI 补偿|EI EV",
+        .type       = S1_UI_INT,
+        .flags      = S1_UI_FLAG_HIDDEN,
+        .persist_id = 0u,
+        .u.num      = { &s_mon_ei_thirds, MON_EI_MIN, MON_EI_MAX, 1, 3, 0, "/3 EV", on_mon_param_chg },
+    },
+    [TOOLS_FI_MON_FC] = {
+        .label      = "伪色|False Col",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_HIDDEN,
+        .persist_id = 0u,
+        .u.enm      = { &s_mon_fc_mode, k_mon_fc_short_opts, MON_FC_MODE_COUNT, on_mon_param_chg },
+    },
 };
 
 static void tools_sync_guides_float_visibility(void) {
@@ -284,6 +379,23 @@ static void tools_sync_guides_float_visibility(void) {
     }
 }
 
+static void tools_sync_mon_float_visibility(void) {
+    if (s_mon_float_en)
+        s_tools_float_items[TOOLS_FI_MON_EN].flags &= (uint8_t)~S1_UI_FLAG_HIDDEN;
+    else
+        s_tools_float_items[TOOLS_FI_MON_EN].flags |= S1_UI_FLAG_HIDDEN;
+
+    if (s_mon_float_en && s_mon_enabled && s_mon_ei_base)
+        s_tools_float_items[TOOLS_FI_MON_EI].flags &= (uint8_t)~S1_UI_FLAG_HIDDEN;
+    else
+        s_tools_float_items[TOOLS_FI_MON_EI].flags |= S1_UI_FLAG_HIDDEN;
+
+    if (s_mon_float_en && s_mon_enabled)
+        s_tools_float_items[TOOLS_FI_MON_FC].flags &= (uint8_t)~S1_UI_FLAG_HIDDEN;
+    else
+        s_tools_float_items[TOOLS_FI_MON_FC].flags |= S1_UI_FLAG_HIDDEN;
+}
+
 static const S1UiPluginDesc s_tools_ui_desc = {
     .tab_title        = "TOOLS",
     .main_items       = s_tools_menu_items,
@@ -296,6 +408,7 @@ static const S1UiPluginDesc s_tools_ui_desc = {
 
 static void tools_on_deinit(void *ctx, uint32_t reason) {
     (void)ctx;
+    mon_on_deinit(reason);
     gd_on_deinit(reason);
     tf_on_deinit(reason);
     shto_on_deinit(reason);
@@ -310,11 +423,13 @@ int plugin_init(const S1SdkApi *api) {
     shto_reset_defaults();
     tf_reset_defaults();
     gd_reset_defaults();
+    mon_reset_defaults();
     tf_load_presets_kv();
     if (!api->ui_register_plugin || api->ui_register_plugin(&s_tools_ui_desc) < 0)
         return -2;
     tools_sync_tf_ui_visibility();
     tools_sync_guides_float_visibility();
+    tools_sync_mon_float_visibility();
 
     if (api->deinit_register)
         (void)api->deinit_register(tools_on_deinit, 0);
@@ -323,6 +438,7 @@ int plugin_init(const S1SdkApi *api) {
     shto_boot_sync_from_kv();
     tf_init();
     gd_init();
+    mon_init();
 
     if (api->log_str) api->log_str("TOOLS_PLUGIN_OK");
     return 0;

@@ -199,6 +199,14 @@ typedef struct S1UiLvGuides {
     uint8_t reserved;
 } S1UiLvGuides;
 
+/* Live View bottom status/legend bar for EI & False Color (Zero-FPU safe!) */
+typedef struct S1UiLvMonitorBar {
+    uint8_t visible;   /* 1 = show bottom status bar in Live View (hidden in Menu/Float) */
+    uint8_t ei_base;   /* 0=OFF, 1=640, 2=4000 */
+    int8_t  ei_thirds; /* -6..+6 (-2.0 .. +2.0 EV in 1/3 stops) */
+    uint8_t fc_mode;   /* 0=OFF, 1=Video (16-235), 2=Full (0-255) */
+} S1UiLvMonitorBar;
+
 /* Public plugin-facing UI API */
 int  s1_ui_register_plugin(const S1UiPluginDesc *desc);
 void s1_ui_show_toast(const char *msg, uint8_t kind);
@@ -214,6 +222,8 @@ int  s1_ui_register_lv_hud(s1_ui_lv_hud_cb_fn cb, void *ctx);
 int  s1_ui_query_lv_hud(S1UiLvHudBox *out);
 int  s1_ui_set_lv_guides(const S1UiLvGuides *g);
 int  s1_ui_query_lv_guides(S1UiLvGuides *out);
+int  s1_ui_set_lv_monitor_bar(const S1UiLvMonitorBar *bar);
+int  s1_ui_query_lv_monitor_bar(S1UiLvMonitorBar *out);
 
 /* v2.5 Remote UI Tree Reflection (for REMOTE.S1P / Companion Web & App) */
 uint32_t s1_ui_export_tree_json(char *buf, uint32_t cap);

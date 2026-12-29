@@ -83,6 +83,7 @@ static S1UiProgressState s_prog;
 static s1_ui_lv_hud_cb_fn s_lv_hud_cb = 0;
 static void              *s_lv_hud_ctx = 0;
 static S1UiLvGuides       s_lv_guides;
+static S1UiLvMonitorBar   s_lv_mon_bar;
 static S1KvHandle       s_core_kv = S1_KV_INVALID_HANDLE;
 static int32_t          s_global_float_en = 1;
 static uint16_t         s_core_cursor = 0u;
@@ -1736,6 +1737,10 @@ int s1_ui_init(void) {
     s_lv_guides.grid = 0u;
     s_lv_guides.safe = 0u;
     s_lv_guides.reserved = 0u;
+    s_lv_mon_bar.visible = 0u;
+    s_lv_mon_bar.ei_base = 0u;
+    s_lv_mon_bar.ei_thirds = 0;
+    s_lv_mon_bar.fc_mode = 0u;
     s_core_cursor = 0u;
 
     for (uint32_t i = 0u; i < S1_UI_MAX_PLUGINS; ++i) s_plugins[i].in_use = 0u;
@@ -2235,6 +2240,38 @@ int s1_ui_set_lv_guides(const S1UiLvGuides *g) {
 int s1_ui_query_lv_guides(S1UiLvGuides *out) {
     S1UiLvGuides snap = s_lv_guides;
     if (!snap.frame && !snap.grid && !snap.safe) return 0;
+    if (s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW) return 0;
+#ifndef S1_HOST_TEST
+    if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE != 1u) return 0;
+#endif
+    if (out) *out = snap;
+    return 1;
+}
+
+int s1_ui_set_lv_monitor_bar(const S1UiLvMonitorBar *bar) {
+    if (!bar) {
+        s_lv_mon_bar.visible   = 0u;
+        s_lv_mon_bar.ei_base   = 0u;
+        s_lv_mon_bar.ei_thirds = 0;
+        s_lv_mon_bar.fc_mode   = 0u;
+    } else {
+        if (bar->ei_base > 2u || bar->ei_thirds < -6 || bar->ei_thirds > 6 || bar->fc_mode > 2u)
+            return -1;
+        s_lv_mon_bar.visible   = bar->visible ? 1u : 0u;
+        s_lv_mon_bar.ei_base   = bar->ei_base;
+        s_lv_mon_bar.ei_thirds = bar->ei_thirds;
+        s_lv_mon_bar.fc_mode   = bar->fc_mode;
+    }
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+    s1_ui_invalidate();
+    return 0;
+}
+
+int s1_ui_query_lv_monitor_bar(S1UiLvMonitorBar *out) {
+    S1UiLvMonitorBar snap = s_lv_mon_bar;
+    if (!snap.visible || (!snap.ei_base && !snap.fc_mode)) return 0;
     if (s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW) return 0;
 #ifndef S1_HOST_TEST
     if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE != 1u) return 0;

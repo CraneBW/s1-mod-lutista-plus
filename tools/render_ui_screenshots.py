@@ -52,7 +52,7 @@ def capture():
             objects.append(obj)
         exe = Path(tmp) / "frames"
         core = [ROOT / "firmware/core" / f"s1_{c}.c"
-                for c in ("key", "kv", "heap", "hook", "style", "photo", "sched", "fs")]
+                for c in ("key", "kv", "heap", "hook", "style", "photo", "sched", "fs", "avio")]
         subprocess.run([*flags, "-Wl,--gc-sections", *core, *objects, "-o", exe],
                        cwd=tmp, check=True)
 

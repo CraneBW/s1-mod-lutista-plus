@@ -21,6 +21,9 @@ extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
 extern const S1UiRuntimeState *s1_ui_get_state(void);
 extern uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs);
 extern uint16_t s1_ui_get_active_cursor(void);
+extern void s1_avio_host_set_hw(uint8_t disp_mode, uint8_t suppress);
+extern int32_t s1_avio_host_get_active_handle(void);
+extern const uint16_t *s1_avio_host_get_hw_beef(void);
 
 /* ========================= Mock Hardware State ========================= */
 static uint8_t  g_kv_a[S1_KV_WIRE_BUF_BYTES];
@@ -205,17 +208,26 @@ static void boot_tools(S1SdkApi *api) {
     api->ui_register_lv_hud = s1_ui_register_lv_hud;
 
     memset(&g_tools_skin_sdk, 0, sizeof(g_tools_skin_sdk));
-    g_tools_skin_sdk.base             = *api;
-    g_tools_skin_sdk.ui_set_lv_guides = s1_ui_set_lv_guides;
+    g_tools_skin_sdk.base                 = *api;
+    g_tools_skin_sdk.ui_set_lv_guides     = s1_ui_set_lv_guides;
+    g_tools_skin_sdk.ui_set_lv_monitor_bar = s1_ui_set_lv_monitor_bar;
+    g_tools_skin_sdk.avio_register        = s1_avio_register;
+    g_tools_skin_sdk.avio_unregister      = s1_avio_unregister;
+    g_tools_skin_sdk.avio_set_layer       = s1_avio_set_layer;
+    g_tools_skin_sdk.avio_get_lower_table = s1_avio_get_lower_table;
 
     (void)s1_sched_init();
+    s1_avio_host_set_hw(1u, 0u);
+    (void)s1_avio_init();
     s1_kv_host_set_io(kv_rd, kv_wr);
     s1_kv_init(0u);
     s1_kv_set_loading_owner("TOOLS.S1P");
     (void)s1_key_init();
     (void)s1_ui_init();
     s1_ui_set_loading_owner(2, "TOOLS.S1P");
+    s1_avio_set_loading_owner(2);
     assert(plugin_init(&g_tools_skin_sdk.base) == 0);
+    s1_avio_set_loading_owner(-1);
 }
 
 static void test_shutoff_state_machine_and_guards(void) {
@@ -898,7 +910,7 @@ static void test_guides_layout_kv_and_float_toggle(void) {
     s1_ui_open_menu();
     const S1UiItem *m_items[16];
     uint16_t m_cnt = s1_ui_get_active_items(m_items, 16u);
-    assert(m_cnt == 8u); /* 6 TOOLS main items + 2 injected float items */
+    assert(m_cnt == 10u); /* 8 TOOLS main items + 2 injected float items */
     *m_items[m_cnt - 2u]->u.toggle.val = 1; /* Enable TOOLS float */
     s1_ui_close();
 
@@ -948,6 +960,226 @@ static void test_guides_layout_kv_and_float_toggle(void) {
     printf("[PASS] test_guides_layout_kv_and_float_toggle (768 layouts + KV + dynamic float)\n");
 }
 
+static void mon_decode_slot(const uint16_t *beef, uint32_t ri, uint32_t gi, uint32_t bi,
+                            uint32_t *out_r, uint32_t *out_g, uint32_t *out_b) {
+    uint32_t slot = s1_avio_beef9_slot_off(ri, gi, bi);
+    uint16_t lo = beef[2u + slot * 2u];
+    uint16_t hi = beef[3u + slot * 2u];
+    uint32_t r6 = (uint32_t)(lo & 63u);
+    uint32_t b6 = (uint32_t)((lo >> 6) & 63u);
+    uint32_t g6 = (uint32_t)(((lo >> 12) & 15u) | ((hi & 3u) << 4));
+    *out_r = (r6 * 255u + 31u) / 63u;
+    *out_g = (g6 * 255u + 31u) / 63u;
+    *out_b = (b6 * 255u + 31u) / 63u;
+}
+
+static void mon_fill_tinted_beef(uint16_t *dst, int r_bias, int g_bias, int b_bias) {
+    dst[0] = 0xBEEFu;
+    dst[1] = 1u;
+    for (uint32_t bi = 0u; bi < 9u; ++bi) {
+        for (uint32_t gi = 0u; gi < 9u; ++gi) {
+            for (uint32_t ri = 0u; ri < 9u; ++ri) {
+                int r = (int)((ri * 255u + 4u) / 8u) + r_bias;
+                int g = (int)((gi * 255u + 4u) / 8u) + g_bias;
+                int b = (int)((bi * 255u + 4u) / 8u) + b_bias;
+                if (r < 0) r = 0;
+                if (r > 255) r = 255;
+                if (g < 0) g = 0;
+                if (g > 255) g = 255;
+                if (b < 0) b = 0;
+                if (b > 255) b = 255;
+                uint32_t r6 = ((uint32_t)r * 63u + 127u) / 255u;
+                uint32_t g6 = ((uint32_t)g * 63u + 127u) / 255u;
+                uint32_t b6 = ((uint32_t)b * 63u + 127u) / 255u;
+                uint32_t slot = s1_avio_beef9_slot_off(ri, gi, bi);
+                dst[2u + slot * 2u] = (uint16_t)(r6 | (b6 << 6) | ((g6 & 15u) << 12));
+                dst[3u + slot * 2u] = (uint16_t)(g6 >> 4);
+            }
+        }
+    }
+    for (uint32_t i = 2u + 729u * 2u; i < S1_AVIO_BEEF9_WORDS; ++i) dst[i] = 0u;
+}
+
+static void test_avio_arbiter_and_exposure_monitor(void) {
+    static uint16_t lut_warm[S1_AVIO_BEEF9_WORDS];
+    static uint16_t lut_cool[S1_AVIO_BEEF9_WORDS];
+    mon_fill_tinted_beef(lut_warm, +32, 0, -24);
+    mon_fill_tinted_beef(lut_cool, -24, 0, +32);
+
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+    reset_hw();
+    S1SdkApi api;
+    boot_tools(&api);
+
+    uint32_t lv_pkt[22] = { 0 };
+    s1_key_process_packet(lv_pkt, 10u, S1_KEY_SCOPE_LIVEVIEW);
+
+    /* Default state: master OFF, bottom legend bar default ON (hidden while master OFF), AVIO inactive */
+    assert(s_mon_enabled == 0 && s_mon_bar_en == 1 && s_mon_float_en == 0);
+    assert(s_mon_avio_h != S1_AVIO_INVALID_HANDLE);
+    assert(s1_avio_host_get_active_handle() == S1_AVIO_INVALID_HANDLE);
+    S1UiLvMonitorBar bar;
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 0);
+
+    /* 1. Register mock LUT layer at S1_AVIO_PRI_LUT (50) and activate warm LUT */
+    S1AvioLayerSpec lut_spec = { S1_AVIO_PRI_LUT, { 0u, 0u, 0u }, 0, 0 };
+    s1_avio_set_loading_owner(0);
+    S1AvioHandle lut_h = s1_avio_register(&lut_spec);
+    s1_avio_set_loading_owner(-1);
+    assert(lut_h >= 0 && lut_h != s_mon_avio_h);
+    assert(s1_avio_set_layer(lut_h, 1, lut_warm) == 0);
+    assert(s1_avio_host_get_active_handle() == lut_h);
+
+    /* 2. Enable Exposure Monitor with EI=640, 0.0 EV, FC=OFF:
+     *    0.0 EV neutral needs NO AVIO override (LUT stays active untouched!) while bottom bar IS shown! */
+    s_mon_ei_base = 1; s_mon_ei_thirds = 0; s_mon_fc_mode = 0;
+    on_mon_enabled_chg(1);
+    assert(s1_avio_host_get_active_handle() == lut_h);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1);
+    assert(bar.ei_base == 1u && bar.ei_thirds == 0 && bar.fc_mode == 0u);
+
+    /* 3. Set EI +1.0 EV (thirds=+3): TOOLS (pri 100) overrides LUT (pri 50) & composes over warm LUT! */
+    s_mon_ei_thirds = 3;
+    on_mon_param_chg(3);
+    assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
+    const uint16_t *hw = s1_avio_host_get_hw_beef();
+    assert(hw != 0);
+    uint32_t r = 0, g = 0, b = 0;
+    /* Node (2,2,2) -> base 64 -> warm LUT (96, 64, 40) -> +1 EV (2x) -> (~192, ~128, ~80) */
+    mon_decode_slot(hw, 2u, 2u, 2u, &r, &g, &b);
+    assert(r > g + 35u && g > b + 35u && g >= 118u && g <= 138u);
+
+    /* 4. Live LUT switch while EI +1.0 EV is ON -> on_lower_change automatically recomposes cool LUT! */
+    assert(s1_avio_set_layer(lut_h, 1, lut_cool) == 0);
+    assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
+    hw = s1_avio_host_get_hw_beef();
+    mon_decode_slot(hw, 2u, 2u, 2u, &r, &g, &b);
+    assert(b > g + 35u && g > r + 35u);
+
+    /* 5. Simultaneous EI +1.0 EV + False Color Video (16-235):
+     *    Unregister LUT first to test clean identity + EI + FC math! */
+    assert(s1_avio_unregister(lut_h) == 0);
+    assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
+    s_mon_fc_mode = 1; /* Video 16-235 */
+    on_mon_param_chg(1);
+    hw = s1_avio_host_get_hw_beef();
+    /* Node (2,2,2) -> base 64 -> Video black=16, (64-16)*2 + 16 = 112 -> (112-16)/219 = 43.8% -> GREEN! */
+    mon_decode_slot(hw, 2u, 2u, 2u, &r, &g, &b);
+    assert(g > 190u && r < 60u && b < 130u); /* Green middle-gray band (0x28D66B) */
+    /* Node (0,0,0) -> 0 -> <5% -> PURPLE (0x8B45FF) */
+    mon_decode_slot(hw, 0u, 0u, 0u, &r, &g, &b);
+    assert(b > 220u && r > 110u && g < 90u);
+    /* Node (8,8,8) -> 255 -> >=98% -> RED (0xFF3030) */
+    mon_decode_slot(hw, 8u, 8u, 8u, &r, &g, &b);
+    assert(r > 230u && g < 70u && b < 70u);
+
+    /* Check Full range (0-255) & EI monotonicity across -6..+6 thirds (with FC OFF) */
+    s_mon_fc_mode = 2;
+    s_mon_ei_thirds = 0;
+    on_mon_param_chg(2);
+    hw = s1_avio_host_get_hw_beef();
+    /* Node (5,5,5) -> 159/255 = 62.4% -> PINK (55-70% skin band, 0xFF80B8) */
+    mon_decode_slot(hw, 5u, 5u, 5u, &r, &g, &b);
+    assert(r > 230u && b > 160u && g >= 110u && g <= 150u);
+    /* Node (7,7,7) -> 223/255 = 87.5% -> YELLOW (86-98%, 0xFFDA28) */
+    mon_decode_slot(hw, 7u, 7u, 7u, &r, &g, &b);
+    assert(r > 230u && g > 195u && b < 60u);
+
+    s_mon_fc_mode = 0;
+    uint32_t prev_g = 0u;
+    for (int32_t t = MON_EI_MIN; t <= MON_EI_MAX; ++t) {
+        s_mon_ei_thirds = t;
+        on_mon_param_chg(t);
+        if (t == 0) {
+            assert(s1_avio_host_get_active_handle() == S1_AVIO_INVALID_HANDLE);
+            prev_g = 64u;
+            continue;
+        }
+        hw = s1_avio_host_get_hw_beef();
+        mon_decode_slot(hw, 2u, 2u, 2u, &r, &g, &b);
+        assert(g >= prev_g);
+        prev_g = g;
+    }
+
+    /* 6. Fallback back to LUT when Exposure Monitor turns OFF! */
+    lut_h = s1_avio_register(&lut_spec);
+    assert(s1_avio_set_layer(lut_h, 1, lut_warm) == 0);
+    s_mon_ei_thirds = 3;
+    on_mon_param_chg(3);
+    assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
+    on_mon_enabled_chg(0);
+    assert(s1_avio_host_get_active_handle() == lut_h);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 0);
+
+    /* 7. Bottom bar toggle OFF hides bar; non-LV scope hides bar */
+    on_mon_enabled_chg(1);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1);
+    s_mon_bar_en = 0;
+    on_mon_param_chg(0);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 0);
+    s_mon_bar_en = 1;
+    on_mon_param_chg(1);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1);
+    s1_key_process_packet(lv_pkt, 11u, S1_KEY_SCOPE_PLAYBACK);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 0);
+    s1_key_process_packet(lv_pkt, 12u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1);
+
+    /* 8. Dynamic "Show in Quick Float" toggle for Exposure Monitor (via real MENU toggle!) */
+    s1_ui_open_menu();
+    const S1UiItem *m_items[16];
+    uint16_t m_cnt = s1_ui_get_active_items(m_items, 16u);
+    assert(m_cnt == 10u);
+    uint32_t nav_pkt[22] = { 0 };
+    uint32_t tk = 20u;
+    /* DOWN once exits tab focus to item 0, then (m_cnt - 2) DOWNs reaches inj_float_en */
+    for (uint32_t step = 0u; step < (uint32_t)m_cnt - 1u; ++step) {
+        memset(nav_pkt, 0, sizeof(nav_pkt)); nav_pkt[0] = nav_pkt[1] = 0x08u;
+        s1_key_process_packet(nav_pkt, tk++, S1_KEY_SCOPE_MENU);
+    }
+    assert(s1_ui_get_active_cursor() == m_cnt - 2u);
+    memset(nav_pkt, 0, sizeof(nav_pkt)); nav_pkt[0] = nav_pkt[1] = 0x10u; /* CENTER toggles float ON */
+    s1_key_process_packet(nav_pkt, tk++, S1_KEY_SCOPE_MENU);
+    assert(*m_items[m_cnt - 2u]->u.toggle.val == 1);
+    s1_ui_close();
+
+    uint32_t exp_pkt[22] = { 0 };
+    exp_pkt[0] = exp_pkt[1] = 0x02000000u;
+    s1_key_process_packet(exp_pkt, 100u, S1_KEY_SCOPE_LIVEVIEW);
+    memset(exp_pkt, 0, sizeof(exp_pkt)); exp_pkt[0] = 0x02000000u;
+    s1_key_process_packet(exp_pkt, 145u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_FLOAT);
+    const S1UiItem *flt[16];
+    assert(s1_ui_get_active_items(flt, 16u) == 4u); /* Base TOOLS 4 items only (float_en OFF) */
+    on_mon_float_en_chg(1);
+    assert(s1_ui_get_active_items(flt, 16u) == 7u); /* + Exp Mon, EI EV, False Col */
+    s_mon_ei_base = 0; on_mon_param_chg(0);
+    assert(s1_ui_get_active_items(flt, 16u) == 6u); /* EI OFF hides EI EV slider */
+    on_mon_enabled_chg(0);
+    assert(s1_ui_get_active_items(flt, 16u) == 5u); /* Master OFF keeps Exp Mon toggle only */
+    on_mon_float_en_chg(0);
+    assert(s1_ui_get_active_items(flt, 16u) == 4u);
+    s1_ui_close();
+
+    /* 9. KV persistence across cold reboot for persist_id 11..16 */
+    s_mon_enabled = 1; s_mon_ei_base = 2; s_mon_ei_thirds = -4;
+    s_mon_fc_mode = 1; s_mon_bar_en = 0; s_mon_float_en = 1;
+    s1_ui_open_menu();
+    s1_ui_close();
+
+    boot_tools(&api);
+    assert(s_mon_enabled == 1 && s_mon_ei_base == 2 && s_mon_ei_thirds == -4);
+    assert(s_mon_fc_mode == 1 && s_mon_bar_en == 0 && s_mon_float_en == 1);
+    assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
+
+    /* 10. Clean deinit releases AVIO layer & clears bottom bar */
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(s1_avio_host_get_active_handle() == S1_AVIO_INVALID_HANDLE);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 0);
+
+    printf("[PASS] test_avio_arbiter_and_exposure_monitor (priority + compose + EI + FC + KV + float)\n");
+}
+
 int main(void) {
     test_shutoff_state_machine_and_guards();
     test_merged_float_hotkey();
@@ -957,6 +1189,7 @@ int main(void) {
     test_trapfocus_steepness_texture_invariance();
     test_trapfocus_custom_thresh_and_hud_keepalive();
     test_guides_layout_kv_and_float_toggle();
+    test_avio_arbiter_and_exposure_monitor();
     printf("[ALL TOOLS.S1P HOST TESTS PASSED]\n");
     return 0;
 }
