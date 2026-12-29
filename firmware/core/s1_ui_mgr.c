@@ -43,8 +43,17 @@ typedef struct {
 
 typedef struct {
     const S1UiPage *page;
+    const S1UiItem *entry;
     uint16_t        cursor;
 } S1UiNavFrame;
+
+/* Session-only bookmark. The navigation frames survive close and Quick Float;
+ * their borrowed pointers must match the live menu tree before reuse. */
+typedef struct {
+    const S1UiItem *item;
+    uint16_t choice;
+    uint8_t valid, tab, depth, tab_focus, picker;
+} S1UiMenuPosition;
 
 typedef struct {
     uint8_t  active;
@@ -68,6 +77,7 @@ static const char *const S_HOTKEY_OPTS[S1_UI_HOTKEY_OPT_COUNT] = {
 static S1UiRuntimeState s_ui;
 static S1UiPluginRec    s_plugins[S1_UI_MAX_PLUGINS];
 static S1UiNavFrame     s_nav[S1_UI_NAV_DEPTH];
+static S1UiMenuPosition s_menu_position;
 static S1UiToast        s_toast;
 static S1UiProgressState s_prog;
 static s1_ui_lv_hud_cb_fn s_lv_hud_cb = 0;
@@ -186,7 +196,6 @@ void ui_unregister_skin(int32_t owner_slot) {
     if (owner_slot < 0 || owner_slot != __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&s_skin_owner, -1, __ATOMIC_RELEASE);
     ui_reset_touch_state();
-    s_tab_focus = s_ui.nav_depth == 0;
     s_ui.dirty = 1;
 }
 
@@ -211,7 +220,7 @@ static const S1UiItem S_CORE_ITEMS[5] = {
         .type = S1_UI_TOGGLE,
         .flags = S1_UI_FLAG_PERSIST,
         .persist_id = 1u,
-        .label = "全局 Live View 浮窗总开关|Global Quick Float",
+        .label = "浮窗总开关|Global Quick Float",
         .u.toggle = { &s_global_float_en, on_global_float_chg }
     },
     {
@@ -327,13 +336,13 @@ static int act_core_save(void *ctx) {
 }
 
 static void ui_sync_long_press_bindings(void);
-static void ui_notify_hotkey_merge(uint8_t changed_idx);
+static void ui_notify_float_change(uint8_t changed_idx);
 
 static void on_inj_float_hotkey_chg(int32_t nv) {
     (void)nv;
     ui_sync_long_press_bindings();
     if (s_ui.active_tab < s_ui.plugin_count)
-        ui_notify_hotkey_merge(s_ui.active_tab);
+        ui_notify_float_change(s_ui.active_tab);
 }
 
 static void on_global_float_chg(int32_t v) {
@@ -673,7 +682,12 @@ static void ui_resolve_float_owner(uint16_t cursor) {
     s_ui.active_float_idx = owners[cursor];
 }
 
-static void ui_notify_hotkey_merge(uint8_t changed_idx) {
+static void ui_notify_float_change(uint8_t changed_idx) {
+    if (!s_global_float_en) {
+        s1_ui_show_toast("浮窗总开关已关闭\n请前往 CORE 页开启|Global Quick Float is OFF\nEnable in CORE tab",
+                         S1_UI_TOAST_WARN);
+        return;
+    }
     const S1UiPluginRec *a = &s_plugins[changed_idx];
     if (!a->in_use || !a->float_en || !a->desc || !a->desc->float_items) return;
     uint8_t shared = 0u;
@@ -754,13 +768,9 @@ static void ui_sync_long_press_bindings(void) {
 }
 
 /* --- Active item resolution (includes core-injected float controls & dynamic hiding) --- */
-uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs) {
-    if (!out_ptrs || max_ptrs == 0u) return 0u;
-    if (s_ui.mode == S1_UI_MODE_FLOAT) {
-        return ui_collect_merged_float(s_active_float_hk, out_ptrs, 0, max_ptrs);
-    }
-    if (s_ui.nav_depth > 0u) {
-        const S1UiPage *pg = s_nav[s_ui.nav_depth - 1u].page;
+static uint16_t menu_items(uint8_t depth, const S1UiItem **out_ptrs, uint16_t max_ptrs) {
+    if (depth > 0u) {
+        const S1UiPage *pg = s_nav[depth - 1u].page;
         uint16_t n = 0u;
         for (uint16_t i = 0u; i < pg->count && n < max_ptrs; ++i) {
             if (pg->items[i].flags & S1_UI_FLAG_HIDDEN) continue;
@@ -788,17 +798,26 @@ uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs) {
     return n;
 }
 
+uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs) {
+    if (!out_ptrs || max_ptrs == 0u) return 0u;
+    if (s_ui.mode == S1_UI_MODE_FLOAT)
+        return ui_collect_merged_float(s_active_float_hk, out_ptrs, 0, max_ptrs);
+    return menu_items(s_ui.nav_depth, out_ptrs, max_ptrs);
+}
+
+static uint16_t *menu_cursor(uint8_t depth) {
+    if (depth > 0u) return &s_nav[depth - 1u].cursor;
+    if (s_ui.active_tab >= s_ui.plugin_count) return &s_core_cursor;
+    return &s_plugins[s_ui.active_tab].menu_cursor;
+}
+
 uint16_t s1_ui_get_active_cursor(void) {
     if (s_ui.mode == S1_UI_MODE_FLOAT) {
         if (s_active_float_hk >= 0 && s_active_float_hk < (int32_t)S1_UI_HOTKEY_OPT_COUNT)
             return s_float_hk_cursor[s_active_float_hk];
         return 0u;
     }
-    if (s_ui.nav_depth > 0u)
-        return s_nav[s_ui.nav_depth - 1u].cursor;
-    if (s_ui.active_tab >= s_ui.plugin_count)
-        return s_core_cursor;
-    return s_plugins[s_ui.active_tab].menu_cursor;
+    return *menu_cursor(s_ui.nav_depth);
 }
 
 static void set_active_cursor(uint16_t c) {
@@ -807,12 +826,8 @@ static void set_active_cursor(uint16_t c) {
             s_float_hk_cursor[s_active_float_hk] = c;
             ui_resolve_float_owner(c);
         }
-    } else if (s_ui.nav_depth > 0u) {
-        s_nav[s_ui.nav_depth - 1u].cursor = c;
-    } else if (s_ui.active_tab >= s_ui.plugin_count) {
-        s_core_cursor = c;
     } else {
-        s_plugins[s_ui.active_tab].menu_cursor = c;
+        *menu_cursor(s_ui.nav_depth) = c;
     }
 }
 
@@ -826,8 +841,9 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
         if (s_ui.mode == S1_UI_MODE_MENU && s_ui.nav_depth == 0u && s_ui.active_tab < s_ui.plugin_count &&
             it == &s_plugins[s_ui.active_tab].inj_float_en) {
             ui_sync_long_press_bindings();
-            s1_ui_show_toast(nv ? "快速浮窗已开启|Quick Float ON" : "快速浮窗已关闭（透传原厂）|Quick Float OFF", S1_UI_TOAST_INFO);
-            if (nv) ui_notify_hotkey_merge(s_ui.active_tab);
+            if (!nv || s_global_float_en)
+                s1_ui_show_toast(nv ? "快速浮窗已开启|Quick Float ON" : "快速浮窗已关闭（透传原厂）|Quick Float OFF", S1_UI_TOAST_INFO);
+            if (nv) ui_notify_float_change(s_ui.active_tab);
         }
     } else if (it->type == S1_UI_ENUM && it->u.enm.val && it->u.enm.count > 0u) {
         int32_t n = (int32_t)it->u.enm.count;
@@ -881,8 +897,10 @@ static void trigger_item(const S1UiItem *it) {
                 }
             }
         }
-    } else if (it->type == S1_UI_SUBPAGE && it->u.subpage.page && s_ui.nav_depth < S1_UI_NAV_DEPTH) {
+    } else if (it->type == S1_UI_SUBPAGE && it->u.subpage.page &&
+               s_ui.mode == S1_UI_MODE_MENU && s_ui.nav_depth < S1_UI_NAV_DEPTH) {
         s_nav[s_ui.nav_depth].page = it->u.subpage.page;
+        s_nav[s_ui.nav_depth].entry = it;
         s_nav[s_ui.nav_depth].cursor = 0u;
         s_ui.nav_depth++;
         s_ui.dirty = 1u;
@@ -1674,6 +1692,7 @@ static void ui_on_online_manual_open(uint32_t mode, uint32_t flag) {
 
 int s1_ui_init(void) {
     ui_skin_shutdown();
+    s_menu_position.valid = 0u;
     s_set_tail = 0;
     s_ui.magic = S1_UI_STATE_MAGIC;
     s_ui.mode = S1_UI_MODE_CLOSED;
@@ -1694,6 +1713,9 @@ int s1_ui_init(void) {
     s_confirm_item = 0;
     s_picker_item = 0;
     s_picker_cursor = 0u;
+    s_txt_open = 0u;
+    s_txt_cb = 0;
+    s_txt_ctx = 0;
     s_tab_focus = 0u;
     s_float_row2_focus = 0u;
     s_active_float_hk = -1;
@@ -1716,10 +1738,9 @@ int s1_ui_init(void) {
 
     s_core_kv = s1_kv_open_internal(S1_KV_SYS_MOD_NAME, 1u);
     int32_t gflt = 1;
-    if (s_core_kv >= 0 && s1_kv_get_i32(s_core_kv, "_g_flt", &gflt) == S1_KV_OK) {
-        s_global_float_en = gflt ? 1 : 0;
-        s_ui.global_float_en = (uint8_t)s_global_float_en;
-    }
+    if (s_core_kv >= 0) (void)s1_kv_get_i32(s_core_kv, "_g_flt", &gflt);
+    s_global_float_en = gflt ? 1 : 0;
+    s_ui.global_float_en = (uint8_t)s_global_float_en;
 
     /* High-priority (250) UI key interceptor for Menu/Float active states */
     s1_key_set_loading_owner(-1);
@@ -1960,8 +1981,89 @@ void s1_ui_invalidate(void) {
 #endif
 }
 
+static uint16_t menu_find(const S1UiItem *const *rows, uint16_t n, const S1UiItem *item) {
+    uint16_t i = 0u;
+    while (i < n && rows[i] != item) ++i;
+    return i;
+}
+
+/* Resolve from the root, stopping at the first retired, hidden or disabled
+ * edge. Never dereference a remembered page through an unverified edge. */
+static uint8_t menu_path_depth(uint8_t depth, int restore) {
+    const S1UiItem *rows[S1_UI_MAX_MERGED_ITEMS];
+    uint8_t d = 0u;
+    for (; d < depth; ++d) {
+        uint16_t n = menu_items(d, rows, S1_UI_MAX_MERGED_ITEMS);
+        uint16_t i = menu_find(rows, n, s_nav[d].entry);
+        if (i == n || rows[i]->flags & S1_UI_FLAG_DISABLED ||
+            rows[i]->type != S1_UI_SUBPAGE || rows[i]->u.subpage.page != s_nav[d].page)
+            break;
+        if (restore) *menu_cursor(d) = i;
+    }
+    return d;
+}
+
+static void remember_menu(void) {
+    const S1UiItem *rows[S1_UI_MAX_MERGED_ITEMS];
+    uint8_t depth = menu_path_depth(s_ui.nav_depth, 0);
+    uint16_t n = menu_items(depth, rows, S1_UI_MAX_MERGED_ITEMS);
+    uint16_t cursor = *menu_cursor(depth);
+    s_menu_position.valid = 1u;
+    /* CORE is not tied to the tab index used before plugin registration. */
+    s_menu_position.tab = s_ui.active_tab < s_ui.plugin_count ? s_ui.active_tab : S1_UI_MAX_PLUGINS;
+    s_menu_position.depth = depth;
+    s_menu_position.tab_focus = s_tab_focus;
+    s_menu_position.item = cursor < n ? rows[cursor] : 0;
+    s_menu_position.picker = !s_txt_open && depth == s_ui.nav_depth &&
+                             s_picker_item && s_picker_item == s_menu_position.item;
+    s_menu_position.choice = s_picker_cursor;
+}
+
+static void restore_menu(void) {
+    const S1UiMenuPosition *p = &s_menu_position;
+    s_tab_focus = 1u;
+    if (!p->valid || (p->tab != S1_UI_MAX_PLUGINS && p->tab >= s_ui.plugin_count)) {
+        s_ui.active_tab = 0u;
+        return;
+    }
+    s_ui.active_tab = p->tab == S1_UI_MAX_PLUGINS ? s_ui.plugin_count : p->tab;
+    uint8_t depth = menu_path_depth(p->depth, 1);
+    s_ui.nav_depth = depth;
+    s_tab_focus = !depth && p->tab_focus;
+    const S1UiItem *rows[S1_UI_MAX_MERGED_ITEMS];
+    uint16_t n = menu_items(depth, rows, S1_UI_MAX_MERGED_ITEMS);
+    uint16_t *cursor = menu_cursor(depth);
+    uint16_t row = menu_find(rows, n, depth == p->depth ? p->item : 0);
+    if (row == n || rows[row]->flags & S1_UI_FLAG_DISABLED) {
+        /* Keep the nearest usable row to the old position (prefer the next
+         * row on a tie); an all-disabled page still supports Back. */
+        *cursor = *cursor < n ? *cursor : n ? n - 1u : 0u;
+        unsigned best = S1_UI_MAX_MERGED_ITEMS;
+        for (uint16_t i = 0; i < n; ++i) {
+            unsigned distance = i > *cursor ? i - *cursor : *cursor - i;
+            if (!(rows[i]->flags & S1_UI_FLAG_DISABLED) && distance <= best) {
+                best = distance;
+                row = i;
+            }
+        }
+        if (best == S1_UI_MAX_MERGED_ITEMS) {
+            s_tab_focus = !depth;
+            return;
+        }
+    } else if (p->picker && depth == p->depth && ui_is_full_list_item(rows[row])) {
+        const S1UiItem *it = rows[row];
+        int32_t *val = it->type == S1_UI_ENUM ? it->u.enm.val : it->u.picker.val;
+        uint16_t count = val ? s1_ui_picker_count(it) : 0u;
+        if (count) {
+            s_picker_item = it;
+            s_picker_cursor = p->choice < count ? p->choice : count - 1u;
+        }
+    }
+    *cursor = row;
+}
+
 void s1_ui_open_menu(void) {
-    if (s_ui.mode != S1_UI_MODE_CLOSED && ui_active_skin()) return;
+    if (s_ui.mode == S1_UI_MODE_MENU || (s_ui.mode != S1_UI_MODE_CLOSED && ui_active_skin())) return;
     s_ui.mode = S1_UI_MODE_MENU;
     s_ui.disp_peek = 0u;
     s_ui.nav_depth = 0u;
@@ -1970,7 +2072,7 @@ void s1_ui_open_menu(void) {
     s_txt_open = 0u;
     s_txt_cb = 0;
     s_txt_ctx = 0;
-    s_tab_focus = 1u; /* Default focus on Top Tab Bar on entry! */
+    restore_menu();
     s_float_row2_focus = 0u;
     ui_reset_touch_state();
     s1_key_set_ui_intercept(1u);
@@ -1981,6 +2083,10 @@ void s1_ui_open_menu(void) {
 
 void s1_ui_close(void) {
     if (s_ui.mode == S1_UI_MODE_CLOSED) return;
+    if (s_ui.mode == S1_UI_MODE_MENU) {
+        remember_menu();
+        if (s_confirm_item) s_toast.active = 0u;
+    }
     s_ui.mode = S1_UI_MODE_CLOSED;
     skin_mode_changed();
     s_ui.disp_peek = 0u;
@@ -2413,6 +2519,12 @@ static void skin_picker(const S1UiItem *item, uint16_t cursor) {
     s_ui.dirty = 1;
 }
 
+static int skin_menu_path(const S1UiItem **entries) {
+    if (s_ui.mode != S1_UI_MODE_MENU) return 0;
+    for (uint8_t i = 0; i < s_ui.nav_depth; ++i) entries[i] = s_nav[i].entry;
+    return s1_ui_is_tab_focused();
+}
+
 const S1UiSkinHost *ui_skin_host(void) {
     static const S1UiSkinHost host = {
         .abi_version = S1_UI_SKIN_ABI, .struct_size = sizeof(S1UiSkinHost), .state = &s_ui,
@@ -2426,7 +2538,7 @@ const S1UiSkinHost *ui_skin_host(void) {
         .peek = skin_peek, .cancel_confirm = skin_cancel, .set_picker = skin_picker,
         .text_key = skin_text_key, .trigger = trigger_item, .adjust = adjust_item,
         .commit = skin_commit, .slider = touch_set_int_from_x,
-        .invalidate = s1_ui_invalidate, .close = s1_ui_close
+        .invalidate = s1_ui_invalidate, .close = s1_ui_close, .menu_path = skin_menu_path
     };
     return &host;
 }

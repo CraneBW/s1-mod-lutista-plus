@@ -1,5 +1,6 @@
 /* UI_STOCK.S1P: MC892 V2.40 three-tier menu and Live View quick bar.
  * Only skin-local navigation, touch capture and palette reside in this slot. */
+#include <stddef.h>
 #include "s1_ui_skin_abi.h"
 #include "s1_ui_layout.h"
 
@@ -12,6 +13,11 @@ static const S1UiItem *parents[S1_UI_NAV_DEPTH], *children[S1_UI_NAV_DEPTH];
 static uint16_t s_picker_count;
 static int stock_area, stock_active, stock_dragged, stock_last_y;
 static const S1UiItem *s_slider;
+
+static int has_menu_path(void) {
+    return host->struct_size >= offsetof(S1UiSkinHost, menu_path) + sizeof(host->menu_path) &&
+           host->menu_path;
+}
 
 static void reset_touch(void) {
     stock_active = stock_dragged = stock_last_y = 0;
@@ -101,11 +107,13 @@ static void ui_project(UiMenu *m) {
     if (host->state->nav_depth) m->parent = parents[host->state->nav_depth - 1];
     const S1UiItem *selected = *anchor();
     unsigned cur = host->cursor(), src = 0;
+    int found = 0;
     /* Compact in place. The core already filtered hidden items and appended
      * hotkey controls. Keep flat indices so the public cursor is unchanged. */
     unsigned visible = host->items(m->items, UI_CAP);
     for (unsigned flat = 0; flat < visible; ++flat) {
         const S1UiItem *it = m->items[flat];
+        if (it == selected) found = 1;
         if (!host->state->nav_depth) {
             while (src < n && &d->main_items[src] != it) ++src;
             if ((src < n ? source_group(mod, src, n) : QUICK) != m->groups[m->group]) continue;
@@ -114,7 +122,8 @@ static void ui_project(UiMenu *m) {
         m->flat[m->count] = flat;
         m->items[m->count++] = it;
     }
-    if (selected && (selected->flags & S1_UI_FLAG_HIDDEN))
+    /* A previously selected pointer need not belong to the current list. */
+    if (selected && !found)
         while (m->row + 1 < m->count && m->flat[m->row] < cur) ++m->row;
 }
 
@@ -391,11 +400,54 @@ static int stock_key(uint16_t k) {
     return S1_SKIN_HANDLED;
 }
 
+/* A removed row can move the flat cursor into a neighboring group. If the
+ * remembered group still offers usable rows, keep focus in that group. */
+static void restore_group(uint8_t tab, unsigned cursor) {
+    UiMenu m;
+    ui_project(&m);
+    if (!m.group_count || m.groups[m.group] != s_group[tab]) return;
+    unsigned best = UI_CAP;
+    for (unsigned i = 0; i < m.count; ++i) {
+        unsigned flat = m.flat[i], distance = flat > cursor ? flat - cursor : cursor - flat;
+        if (!(m.items[i]->flags & S1_UI_FLAG_DISABLED) && distance <= best) {
+            best = distance;
+            s_anchor[tab] = m.items[i];
+        }
+    }
+}
+
 static void stock_mode(uint8_t mode) {
     reset_touch();
-    if (mode == S1_UI_MODE_MENU) select_module(host->state->active_tab);
+    if (mode == S1_UI_MODE_MENU) {
+        uint8_t tab = host->state->active_tab, depth = host->state->nav_depth;
+        if (!has_menu_path()) {
+            select_module(tab);
+            return;
+        }
+        /* The core restored a live path and flat cursor before notification.
+         * Rebuild the stock projection, not the old borrowed row pointers. */
+        int tab_focus = host->menu_path(parents);
+        const S1UiItem *rows[UI_CAP];
+        unsigned n = host->items(rows, UI_CAP), cursor = host->cursor();
+        const S1UiItem *selected = cursor < n ? rows[cursor] : 0;
+        const S1UiItem *old = *anchor();
+        *anchor() = selected;
+        for (unsigned i = 0; i + 1 < depth; ++i) children[i] = parents[i + 1];
+        if (depth) s_anchor[tab] = parents[0];
+        else if (old && old != selected && !host->picker(0)) restore_group(tab, cursor);
+        const S1UiItem *root = s_anchor[tab];
+        if (root) {
+            const S1UiPluginDesc *d = host->module(tab, 0);
+            unsigned i = 0;
+            while (i < d->main_count && root != &d->main_items[i]) ++i;
+            s_group[tab] = i < d->main_count ? source_group(ui_module(tab), i, d->main_count) : QUICK;
+        }
+        s_focus = tab_focus ? UI_MODULE : (depth || s_focus == UI_MODULE ? UI_ITEM : s_focus);
+        s_picker_count = host->count(host->picker(0));
+        sync_menu();
+    }
     if (mode == S1_UI_MODE_CLOSED) {
-        s_focus = UI_MODULE;
+        if (!has_menu_path()) s_focus = UI_MODULE;
         s_help = 0;
         s_catalog_count = 0;
         for (unsigned i = 0; i < sizeof(s_stars); ++i) s_stars[i] = 0;
@@ -1187,12 +1239,24 @@ int plugin_init(const S1SdkApi *api) {
     const S1UiSkinSdk *sdk = (const S1UiSkinSdk *)api;
     if (!sdk->ui_skin_host || !sdk->ui_register_skin) return -1;
     const S1UiSkinHost *h = sdk->ui_skin_host();
-    if (!h || h->abi_version != S1_UI_SKIN_ABI || h->struct_size < sizeof(*h) || !h->state ||
+    if (!h || h->abi_version != S1_UI_SKIN_ABI ||
+        h->struct_size < offsetof(S1UiSkinHost, menu_path) || !h->state ||
         !h->module || !h->tab_file || !h->tab_title || !h->page_title || !h->items || !h->cursor ||
         !h->picker || !h->count || !h->choice || !h->confirming || !h->row2 || !h->text_input ||
         !h->lowercase || !h->select_tab || !h->set_cursor || !h->set_row2 || !h->peek ||
         !h->cancel_confirm || !h->set_picker || !h->text_key || !h->trigger || !h->adjust ||
         !h->commit || !h->slider || !h->invalidate || !h->close) return -2;
     host = h;
-    return sdk->ui_register_skin(STOCK_SLOT, &stock_ops);
+    int rc = sdk->ui_register_skin(STOCK_SLOT, &stock_ops);
+    if (!rc) {
+        s_focus = UI_MODULE;
+        for (unsigned i = 0; i <= S1_UI_MAX_PLUGINS; ++i) {
+            s_group[i] = 0;
+            s_anchor[i] = 0;
+        }
+        /* Normally registered before entry. Also handle switching skins
+         * while a built-in menu is already showing. */
+        stock_mode(h->state->mode);
+    }
+    return rc;
 }

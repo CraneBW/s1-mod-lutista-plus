@@ -50,6 +50,11 @@ typedef struct {
     void (*slider)(const S1UiItem *, int32_t x, int32_t left, int32_t width);
     void (*invalidate)(void);
     void (*close)(void);
+
+    /* Optional tail, gated by struct_size. In mode_changed(MENU), copy the
+     * current submenu entries to a S1_UI_NAV_DEPTH array and return whether
+     * the core has tab focus. Entries are borrowed like items(). */
+    int (*menu_path)(const S1UiItem **entries);
 } S1UiSkinHost;
 
 enum { S1_SKIN_DELEGATE, S1_SKIN_HANDLED, S1_SKIN_CLOSE_SET };

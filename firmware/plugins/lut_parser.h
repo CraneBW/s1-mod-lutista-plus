@@ -104,7 +104,7 @@ static inline void lut_build_path(char *out, uint32_t cap, uint8_t drv,
 
 /* Deterministic FAT32 8.3 cache filename: 4 alnum chars + 4-hex hash + .S1L */
 static inline void lut_make_cache_name(const char *src_fname, uint8_t fmt, char out[16]) {
-    static const char k_hex[16] = "0123456789ABCDEF";
+    static const char k_hex[] = "0123456789ABCDEF";
     uint32_t h = 2166136261u;
     uint32_t p = 0u;
     for (const char *s = src_fname; *s; ++s) {
