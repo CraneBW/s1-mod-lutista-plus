@@ -20,6 +20,8 @@
 #include "lut_smp_pool.h"
 #include "lut_parser.h"
 #include "lut_bake.h"
+#include "lut_optics.h"
+#include "lut_film.h"
 
 #ifndef S1_HOST_TEST
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -42,6 +44,7 @@ void *memset(void *dst, int c, size_t n) {
 enum {
     LUT_WORK_FREE   = 0,
     LUT_WORK_PRESET = 1,
+    LUT_WORK_FILM   = 2,
 };
 
 typedef struct S1LutPreset {
@@ -55,7 +58,7 @@ typedef struct S1LutPreset {
     uint8_t  flags;
 } S1LutPreset;
 
-/* Heap-allocated heavy buffers (~495 KiB in PB3 tail RAM, 0 bloat in 64 KiB slot) */
+/* Heap-allocated heavy buffers (~1.80 MiB in PB3 3.06 MiB tail RAM, freeing ~10 KiB in 64 KiB slot!) */
 typedef struct S1LutHeapMem {
     uint32_t          lut1_raw[S1L_YCBCR33_NODES];
     uint32_t          lut2_raw[S1L_YCBCR33_NODES];
@@ -65,7 +68,12 @@ typedef struct S1LutHeapMem {
     S1BakeBounce      bounce[3]                        __attribute__((aligned(64))); /* 3x3 KiB Cached L1 burst tiles */
     S1BakeBounce      bounce_tiny                      __attribute__((aligned(64))); /* 1x3 KiB dedicated CH1 tiny-thumb tile */
     uint32_t          smp_stk[2][2048]                 __attribute__((aligned(64))); /* 2x8 KiB shared SMP & Batch stacks */
+    uint16_t          beef_buf[2][S1L_BEEF9_WORDS]     __attribute__((aligned(64))); /* Double-buffered ping-pong 9^3 0xBEEF */
+    uint8_t           io_buf[S1_LUT_IO_CHUNK]          __attribute__((aligned(64))); /* Fallback I/O chunk buffer */
     S1LutCatalogEntry catalog[LUT_MAX_CATALOG];
+    S1FilmEntry       films[LUT_MAX_FILMS];
+    uint8_t           film_ini_buf[16384]              __attribute__((aligned(64)));
+    S1OpticsHeap      optics                           __attribute__((aligned(64)));
 } S1LutHeapMem;
 
 /* --- Persistent Plugin State --- */
@@ -73,7 +81,6 @@ static const S1SdkApi *s_api = 0;
 static S1KvHandle      s_kv  = S1_KV_INVALID_HANDLE;
 static S1LutHeapMem   *s_mem = 0;
 
-static uint8_t         s_io_buf[S1_LUT_IO_CHUNK]     __attribute__((aligned(64)));
 #ifdef S1_HOST_TEST
 static uint8_t         s_host_uncached_io[S1_LUT_BATCH_IO] __attribute__((aligned(64)));
 #else
@@ -81,14 +88,16 @@ static uint8_t        *s_uncached_io     = 0;
 static uint32_t        s_uncached_io_cap = 0u;
 static uint8_t         s_uncached_tried  = 0u;
 #endif
-/* Double-buffered ping-pong 9^3 0xBEEF tables: AVIO DMA reads s_beef_buf[s_beef_idx]
- * while lut_apply_all() composes/caches into s_beef_buf[s_beef_idx ^ 1u] (zero tearing!). */
-static uint16_t        s_beef_buf[2][S1L_BEEF9_WORDS] __attribute__((aligned(64)));
 static uint8_t         s_beef_idx = 0u;
 static volatile uint32_t s_reconfig_busy       = 0u;
 static volatile uint32_t s_batch_busy          = 0u;
 static volatile uint32_t s_deferred_uitsk_sync = 0u;
+static volatile uint32_t s_glow_busy           = 0u;
 static char            s_batch_msg[96];
+
+static inline uint16_t *lut_beef_ptr(uint8_t idx) {
+    return s_mem ? s_mem->beef_buf[idx & 1u] : 0;
+}
 
 static S1LvAvioState   s_lv;
 static S1AvioHandle    s_avio_h          = S1_AVIO_INVALID_HANDLE;
@@ -118,13 +127,17 @@ static volatile uint8_t  s_defer_hb_ticks = 0u;
 static volatile uint32_t s_defer_last_ms  = 0u;
 
 static S1PhotoHandle   s_photo_h         = S1_PHOTO_INVALID_HANDLE;
+static S1PhotoHandle   s_photo_h_full    = S1_PHOTO_INVALID_HANDLE;
 static S1SmpPool       s_smp             __attribute__((aligned(64)));
 static uint32_t        s_baked_shots     = 0u;
+static uint32_t        s_grain_shot_seq  = 0x13579BDFu;
 
 static uint32_t        s_cat_cnt       = 0u;
 static uint32_t        s_cat_cnt_a     = 0u;
 static uint32_t        s_cat_cnt_b     = 0u;
 static uint32_t        s_cat_cnt_c     = 0u;
+static uint32_t        s_film_cnt      = 0u;
+static uint32_t        s_loaded_film_id = 0u;
 static int32_t         s_scan_rc_a     = 0;
 static int32_t         s_scan_rc_b     = 0;
 static int32_t         s_scan_rc_c     = 0;
@@ -156,21 +169,39 @@ static char            s_free_l2_name[64];
 
 /* Preset Group mode state (initially EMPTY = 0 presets!) */
 static S1LutPreset     s_presets[LUT_MAX_PRESETS];
+static S1OpticsParams  s_preset_optics[LUT_MAX_PRESETS];
 static int32_t         s_preset_cnt    = 0;
 static int32_t         s_preset_idx    = 0; /* 0=OFF (or empty), 1..s_preset_cnt */
 
-/* Mirror variables for Edit-Preset subpage & Float strength sliders */
-static int32_t         s_ed_l1_idx     = 0;
-static int32_t         s_ed_str1       = 100;
-static int32_t         s_ed_l2_idx     = 0;
-static int32_t         s_ed_str2       = 50;
-static int32_t         s_ed_style      = (int32_t)S1_STYLE_UNSET;
-static int32_t         s_flt_str1      = 100;
-static int32_t         s_flt_str2      = 50;
+/* Film Simulation & Optical Effects state (all persisted in s_kv) */
+static S1OpticsParams  s_free_optics;
+static S1OpticsParams  s_film_optics;
+static int32_t         s_film_idx      = 0;   /* 0=OFF, 1..s_film_cnt */
+static int32_t         s_film_str      = 100; /* 0..100% */
+static char            s_film_title[24];
+static int32_t         s_opt_float_en  = 1;   /* Default ON: expose Glow & Grain in Quick Float */
 
-static const char *const k_work_mode_opts[2] = {
+/* Mirror variables for Edit-Preset subpage, Optics subpage & Float sliders */
+static int32_t         s_ed_l1_idx        = 0;
+static int32_t         s_ed_str1          = 100;
+static int32_t         s_ed_l2_idx        = 0;
+static int32_t         s_ed_str2          = 50;
+static int32_t         s_ed_style         = (int32_t)S1_STYLE_UNSET;
+static int32_t         s_flt_str1         = 100;
+static int32_t         s_flt_str2         = 50;
+static int32_t         s_opt_glow_mode    = 0;
+static int32_t         s_opt_glow_str     = 35;
+static int32_t         s_opt_glow_rad     = OPT_RAD_MED;
+static int32_t         s_opt_glow_thr     = 60;
+static int32_t         s_opt_grain_mode   = 0;
+static int32_t         s_opt_grain_str    = 30;
+static int32_t         s_opt_grain_prof   = OPT_GPROF_NEG;
+static int32_t         s_opt_grain_chroma = 0;
+
+static const char *const k_work_mode_opts[3] = {
     "自由 LUT|Free LUT",
-    "预设组|Presets"
+    "预设组|Presets",
+    "胶片模拟|Film Sim"
 };
 
 static const char *const k_prec_opts[2] = {
@@ -178,9 +209,37 @@ static const char *const k_prec_opts[2] = {
     "33^3 精细|33^3 Fine"
 };
 
+static const char *const k_glow_mode_opts[OPT_GLOW_COUNT] = {
+    "关闭|OFF",
+    "黑柔光|Black Mist",
+    "电影光晕|Halation",
+    "黑柔+光晕|Mist+Hal"
+};
+
+static const char *const k_glow_rad_opts[OPT_RAD_COUNT] = {
+    "小|Small",
+    "中|Medium",
+    "大|Large"
+};
+
+static const char *const k_grain_mode_opts[OPT_GRAIN_COUNT] = {
+    "关闭|OFF",
+    "细腻|Fine",
+    "中等|Medium",
+    "粗犷|Coarse"
+};
+
+static const char *const k_grain_prof_opts[OPT_GPROF_COUNT] = {
+    "负片(柔和)|Negative",
+    "反转片(暗部)|Slide",
+    "迫冲/黑白|Pushed",
+    "胶片原厂|Film Native"
+};
+
 /* Forward declarations */
 static void sync_ui_visibility(void);
 static void lut_apply_all(int allow_style_switch);
+static void lut_apply_optics_only(void);
 static void lut_schedule_apply(int allow_style_switch);
 static void lut_flush_deferred(void);
 static void lut_save_kv(int do_flush);
@@ -253,9 +312,28 @@ static uint8_t *get_dfs_io_buf(uint32_t *out_cap) {
         if (out_cap) *out_cap = s_uncached_io_cap;
         return s_uncached_io;
     }
-    if (out_cap) *out_cap = S1_LUT_IO_CHUNK;
-    return s_io_buf;
+    if (out_cap) *out_cap = s_mem ? S1_LUT_IO_CHUNK : 0u;
+    return s_mem ? s_mem->io_buf : 0;
 #endif
+}
+
+static int find_film_by_title(const char *title) {
+    if (!s_mem || !title || !title[0]) return 0;
+    for (uint32_t i = 0u; i < s_film_cnt; ++i) {
+        if (film_streq_ci(s_mem->films[i].title, title))
+            return (int)(i + 1u);
+    }
+    return 0;
+}
+
+static S1OpticsParams *get_active_optics_mut(void) {
+    if (s_work_mode == LUT_WORK_FREE)
+        return &s_free_optics;
+    if (s_work_mode == LUT_WORK_PRESET && s_preset_idx > 0 && s_preset_idx <= s_preset_cnt)
+        return &s_preset_optics[s_preset_idx - 1];
+    if (s_work_mode == LUT_WORK_FILM)
+        return &s_film_optics;
+    return &s_free_optics;
 }
 
 static int ensure_heap_mem(void) {
@@ -455,15 +533,21 @@ static void lut_scan_catalog(void) {
     /* Re-resolve filename bindings cleanly after scan */
     s_free_l1_idx = find_catalog_by_fname(s_free_l1_name);
     s_free_l2_idx = find_catalog_by_fname(s_free_l2_name);
+
+    /* Layer 3: Scan Film Simulation expansion packs (<A|B>:\LUTISTA\FILM\*.S1F & *.INI) */
+    s_film_cnt = s1_film_scan_all(s_api, s_mem->film_ini_buf, (uint32_t)sizeof(s_mem->film_ini_buf),
+                                  probe_io, probe_cap, s_mem->films);
+    s_loaded_film_id = 0u;
+    s_film_idx = find_film_by_title(s_film_title);
 }
 
 /* Lazy rescan if card mounted after early boot plugin_init() */
 static void lut_ensure_catalog(void) {
-    if (s_cat_cnt == 0u)
+    if (s_cat_cnt == 0u && s_film_cnt == 0u)
         lut_scan_catalog();
 }
 
-/* --- Active Recipe Resolution (Free LUT vs Preset Mode) --- */
+/* --- Active Recipe Resolution (Free LUT vs Preset vs Film Sim Mode) --- */
 static void get_active_recipe(const char **out_l1, int32_t *out_s1,
                               const char **out_l2, int32_t *out_s2,
                               uint8_t *out_style) {
@@ -479,7 +563,7 @@ static void get_active_recipe(const char **out_l1, int32_t *out_s1,
         *out_s1 = s_free_str1;
         *out_s2 = s_free_str2;
         *out_style = (uint8_t)s_free_style;
-    } else {
+    } else if (s_work_mode == LUT_WORK_PRESET) {
         if (s_preset_idx > 0 && s_preset_idx <= s_preset_cnt) {
             const S1LutPreset *pr = &s_presets[s_preset_idx - 1];
             *out_l1 = pr->lut1;
@@ -488,10 +572,22 @@ static void get_active_recipe(const char **out_l1, int32_t *out_s1,
             *out_s2 = (int32_t)pr->str2;
             *out_style = pr->style;
         }
+    } else if (s_work_mode == LUT_WORK_FILM) {
+        if (s_film_idx > 0 && (uint32_t)s_film_idx <= s_film_cnt && s_mem) {
+            const S1FilmEntry *fe = &s_mem->films[s_film_idx - 1];
+            *out_l1 = fe->path;
+            *out_s1 = s_film_str;
+            *out_style = fe->style_id;
+        }
     }
 }
 
 static int has_active_lut_recipe(void) {
+    if (s_work_mode == LUT_WORK_FILM) {
+        if (s_film_idx > 0 && (uint32_t)s_film_idx <= s_film_cnt && s_mem && s_film_str > 0)
+            return (s_mem->films[s_film_idx - 1].path[0] != '\0');
+        return 0;
+    }
     const char *l1, *l2;
     int32_t s1, s2;
     uint8_t st;
@@ -499,10 +595,17 @@ static int has_active_lut_recipe(void) {
     return ((l1[0] != '\0' && s1 > 0) || (l2[0] != '\0' && s2 > 0));
 }
 
+static int has_active_any_effect(void) {
+    return has_active_lut_recipe() || s1_optics_any_active(get_active_optics_mut());
+}
+
 static void sync_edit_and_float_mirrors(void) {
     if (s_work_mode == LUT_WORK_FREE) {
         s_flt_str1 = s_free_str1;
         s_flt_str2 = s_free_str2;
+    } else if (s_work_mode == LUT_WORK_FILM) {
+        s_flt_str1 = s_film_str;
+        s_flt_str2 = 0;
     } else if (s_preset_idx > 0 && s_preset_idx <= s_preset_cnt) {
         const S1LutPreset *pr = &s_presets[s_preset_idx - 1];
         s_ed_l1_idx = find_catalog_by_fname(pr->lut1);
@@ -518,6 +621,16 @@ static void sync_edit_and_float_mirrors(void) {
         s_ed_style  = (int32_t)S1_STYLE_UNSET;
         s_flt_str1  = 0; s_flt_str2 = 0;
     }
+
+    const S1OpticsParams *op = get_active_optics_mut();
+    s_opt_glow_mode    = (int32_t)op->glow_mode;
+    s_opt_glow_str     = (int32_t)op->glow_str;
+    s_opt_glow_rad     = (int32_t)op->glow_rad;
+    s_opt_glow_thr     = (int32_t)op->glow_thr;
+    s_opt_grain_mode   = (int32_t)op->grain_mode;
+    s_opt_grain_str    = (int32_t)op->grain_str;
+    s_opt_grain_prof   = (int32_t)op->grain_profile;
+    s_opt_grain_chroma = (int32_t)op->grain_chroma;
 }
 
 /* --- Photo Style Linkage (strictly per user spec: OFF/Unset -> STD) --- */
@@ -558,7 +671,7 @@ static int lut_ensure_slot_loaded(const char *fname, char loaded_name[64],
     uint8_t rebaked = 0u;
     uint32_t io_cap = 0u;
     uint8_t *io_ptr = get_dfs_io_buf(&io_cap);
-    uint16_t *scratch_beef = s_beef_buf[s_beef_idx ^ 1u];
+    uint16_t *scratch_beef = lut_beef_ptr((uint8_t)(s_beef_idx ^ 1u));
     int rc = lut_load_entry_ex(s_api, &s_mem->catalog[idx - 1], io_ptr, io_cap, scratch_beef,
                                raw_buf, out_grid, &rebaked, 0 /* cache-only! */, 0, 0, 0);
     if (rc != 0) {
@@ -581,23 +694,36 @@ static int lut_ensure_slot_loaded(const char *fname, char loaded_name[64],
 }
 
 static int lv_want_enable(void) {
-    return (s_enabled && s_comp_ready && s_beef_ready &&
+    uint16_t *cur_beef = lut_beef_ptr(s_beef_idx);
+    return (s_enabled && s_comp_ready && s_beef_ready && cur_beef &&
             (s_avio_h != S1_AVIO_INVALID_HANDLE
-                 ? (s_beef_buf[s_beef_idx][0] == 0xBEEFu && s_beef_buf[s_beef_idx][1] == 1u)
+                 ? (cur_beef[0] == 0xBEEFu && cur_beef[1] == 1u)
                  : s1_lv_beef_valid(&s_lv)));
 }
 
 static void lut_avio_sync(int active) {
+    uint16_t *cur_beef = lut_beef_ptr(s_beef_idx);
     if (s_avio_h != S1_AVIO_INVALID_HANDLE) {
-        (void)s1_sdk_avio_set_layer(s_api, s_avio_h, active, active ? s_beef_buf[s_beef_idx] : 0);
+        (void)s1_sdk_avio_set_layer(s_api, s_avio_h, active, (active && cur_beef) ? cur_beef : 0);
     } else {
+        if (cur_beef) s1_lv_avio_set_buf(&s_lv, cur_beef);
         s1_lv_avio_sync(&s_lv, active);
     }
 }
 
 static void sync_photo_active(int active) {
-    if (s_api && s_api->photo_set_active && s_photo_h != S1_PHOTO_INVALID_HANDLE)
+    if (!s_api || !s_api->photo_set_active) return;
+    if (s_photo_h != S1_PHOTO_INVALID_HANDLE)
         (void)s_api->photo_set_active(s_photo_h, active ? 1 : 0);
+    if (s_photo_h_full != S1_PHOTO_INVALID_HANDLE) {
+        int want_full = (active && s1_optics_glow_active(get_active_optics_mut())) ? 1 : 0;
+        (void)s_api->photo_set_active(s_photo_h_full, want_full);
+    }
+}
+
+static void lut_on_photo_full_noop(void *ctx, S1PhotoPass *pass) {
+    (void)ctx;
+    (void)pass;
 }
 
 static volatile uint32_t s_last_bake_ms = 0u;
@@ -618,7 +744,13 @@ static uint32_t lut_bake_now_ms(void) {
 
 static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     (void)ctx;
-    if (!pass || !s_enabled || !s_comp_ready || !s_mem)
+    if (!pass || !s_enabled || !s_mem)
+        return;
+    const S1OpticsParams *opt = get_active_optics_mut();
+    int do_glow  = s1_optics_glow_active(opt);
+    int do_lut   = (s_comp_ready != 0u) ? 1 : 0;
+    int do_grain = s1_optics_grain_active(opt);
+    if (!do_glow && !do_lut && !do_grain)
         return;
 #ifndef S1_HOST_TEST
     /* Never bake any CDU pass while in Playback mode (disp_mode == 2, sole write @ 0x4A4C18
@@ -645,16 +777,48 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
 
     /* Dedicated single-core fast lane for small EXIF / Playback-Grid thumbnails (< 1024x1024,
      * e.g. 160x120 / 320x212 / 800x600): runs on CH1's core with dedicated bounce_tiny so it
-     * NEVER touches s_smp, s_lut_bake_job, CH0's bounce[0..2], or shared timing stats! */
+     * NEVER touches s_smp, glow_a/b/core, CH0's bounce[0..2], or shared timing stats! */
     if (pass->w < 1024u && pass->bake_h < 1024u) {
-        s1_lut_bake_pass_single(pass, bake_grid, s_comp_is_mono,
-                                dmode, s_mem->y17_hot, bake_lut, &s_mem->bounce_tiny);
+        if (do_lut) {
+            s1_lut_bake_pass_single(pass, bake_grid, s_comp_is_mono,
+                                    dmode, s_mem->y17_hot, bake_lut, &s_mem->bounce_tiny);
+        }
+        if (do_grain) {
+            s1_optics_apply_grain(0, s_api, pass, &s_mem->optics, opt, s_grain_shot_seq, 1);
+        }
         return;
     }
 
     uint32_t t0 = lut_bake_now_ms();
-    s1_lut_bake_pass(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
-                     dmode, s_mem->y17_hot, bake_lut, s_mem->bounce);
+    /* Stage 1: Optical Glow / Halation BEFORE 3D-LUT (matching physical filter / emulsion bounce) */
+    if (do_glow && !pass->decimated) {
+#ifndef S1_HOST_TEST
+        while (__sync_lock_test_and_set(&s_glow_busy, 1u) != 0u)
+            __asm__ volatile("yield" ::: "memory");
+#else
+        s_glow_busy = 1u;
+#endif
+        s1_optics_apply_glow(&s_smp, s_api, pass, &s_mem->optics, opt, 0);
+#ifndef S1_HOST_TEST
+        __sync_lock_release(&s_glow_busy);
+#else
+        s_glow_busy = 0u;
+#endif
+    }
+
+    /* Stage 2: Direct-YCbCr 17^3 / 33^3 3D-LUT */
+    if (do_lut) {
+        s1_lut_bake_pass(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
+                         dmode, s_mem->y17_hot, bake_lut, s_mem->bounce);
+    }
+
+    /* Stage 3: Physically-based Analog Film Grain AFTER 3D-LUT (spektrafilm luminance response) */
+    if (do_grain) {
+        if (!pass->decimated && pass->w >= 2560u)
+            s_grain_shot_seq += 0x9E3779B9u;
+        s1_optics_apply_grain(&s_smp, s_api, pass, &s_mem->optics, opt, s_grain_shot_seq, 0);
+    }
+
     uint32_t dt = (uint32_t)(lut_bake_now_ms() - t0);
     if (pass->w >= 2560u) {
         /* On DC-S1 V2.40, Pass 1 of the 6000x4000 Main JPEG is a FULL-FRAME estimate
@@ -673,6 +837,23 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     }
     if (!pass->decimated)
         s_baked_shots++;
+}
+
+/* Fast zero-SD-I/O refresh when only Glow / Grain optical parameters change! */
+static void lut_apply_optics_only(void) {
+    sync_edit_and_float_mirrors();
+    sync_ui_visibility();
+    const S1OpticsParams *opt = get_active_optics_mut();
+    int opt_on = s1_optics_any_active(opt);
+    if (s_enabled && opt_on && ensure_heap_mem()) {
+        if (s1_optics_grain_active(opt))
+            s1_optics_prepare_grain(&s_mem->optics, opt);
+        if (s_api && s_api->photo_bump_cfg_gen)
+            s_api->photo_bump_cfg_gen();
+        sync_photo_active(1);
+    } else {
+        sync_photo_active(s_enabled && s_comp_ready);
+    }
 }
 
 static void lut_apply_all(int allow_style_switch) {
@@ -694,7 +875,11 @@ static void lut_apply_all(int allow_style_switch) {
     sync_edit_and_float_mirrors();
     sync_ui_visibility();
 
-    if (!s_enabled || !has_active_lut_recipe()) {
+    const S1OpticsParams *opt = get_active_optics_mut();
+    int want_lut = has_active_lut_recipe();
+    int want_opt = s1_optics_any_active(opt);
+
+    if (!s_enabled || (!want_lut && !want_opt)) {
         s_comp_ready = 0u;
         s_beef_ready = 0u;
         sync_photo_active(0);
@@ -711,49 +896,104 @@ static void lut_apply_all(int allow_style_switch) {
         goto out_unlock;
     }
 
-    /* Drain any in-flight CDU bake BEFORE mutating s_mem->lut1_raw / comp_ycbcr! */
+    /* Drain any in-flight CDU bake BEFORE mutating s_mem->lut1_raw / comp_ycbcr / grain_tile! */
     s_comp_ready = 0u;
     sync_photo_active(0);
 
-    const char *l1, *l2;
-    int32_t s1, s2;
-    uint8_t st;
-    get_active_recipe(&l1, &s1, &l2, &s2, &st);
+    if (s1_optics_grain_active(opt))
+        s1_optics_prepare_grain(&s_mem->optics, opt);
 
-    int rc1 = 0, rc2 = 0;
-    if (l1[0] != '\0' && s1 > 0)
-        rc1 = lut_ensure_slot_loaded(l1, s_loaded_l1, s_mem->lut1_raw, &s_lut1_grid);
-    else { s_loaded_l1[0] = '\0'; s_lut1_grid = 0u; }
-
-    if (rc1 != LUT_ERR_NO_CACHE && l2[0] != '\0' && s2 > 0)
-        rc2 = lut_ensure_slot_loaded(l2, s_loaded_l2, s_mem->lut2_raw, &s_lut2_grid);
-    else if (l2[0] == '\0' || s2 <= 0) { s_loaded_l2[0] = '\0'; s_lut2_grid = 0u; }
-
-    /* Refuse live preview & SOOC whenever any active LUT lacks a prebuilt high-speed cache! */
-    if (rc1 == LUT_ERR_NO_CACHE || rc2 == LUT_ERR_NO_CACHE) {
-        s_last_apply_rc = LUT_ERR_NO_CACHE;
-        s_comp_ready = 0u;
+    if (!want_lut) {
+        /* Standalone Glow / Grain mode (LUT = OFF): skip AVIO, activate photo pipeline! */
         s_beef_ready = 0u;
-        sync_photo_active(0);
         lut_avio_sync(0);
+        if (s_api && s_api->photo_bump_cfg_gen)
+            s_api->photo_bump_cfg_gen();
+        sync_photo_active(1);
+        if (allow_style_switch) lut_apply_style_linkage();
         goto out_unlock;
     }
-    if (rc1 != 0 || rc2 != 0)
-        s_last_apply_rc = (rc1 != 0) ? rc1 : rc2;
 
-    const uint32_t *p1 = (s_lut1_grid != 0u && s1 > 0) ? s_mem->lut1_raw : 0;
-    const uint32_t *p2 = (s_lut2_grid != 0u && s2 > 0) ? s_mem->lut2_raw : 0;
+    uint8_t next_idx = (uint8_t)(s_beef_idx ^ 1u);
+    uint16_t *next_beef = lut_beef_ptr(next_idx);
+    const uint32_t *p1 = 0, *p2 = 0;
+    int32_t s1 = 0, s2 = 0;
+
+    if (s_work_mode == LUT_WORK_FILM) {
+        if (s_film_idx <= 0 || (uint32_t)s_film_idx > s_film_cnt) {
+            s_beef_ready = 0u;
+            lut_avio_sync(0);
+            if (want_opt) sync_photo_active(1);
+            if (allow_style_switch) lut_apply_style_linkage();
+            goto out_unlock;
+        }
+        const S1FilmEntry *fe = &s_mem->films[s_film_idx - 1];
+        if (s_loaded_film_id != (uint32_t)s_film_idx || s_lut1_grid == 0u) {
+            uint32_t io_cap = 0u;
+            uint8_t *io_ptr = get_dfs_io_buf(&io_cap);
+            int rc = s1_film_load_lut(s_api, fe, io_ptr, io_cap, next_beef, s_mem->lut1_raw, &s_lut1_grid);
+            if (rc != 0) {
+                s_last_apply_rc = rc;
+                s_loaded_film_id = 0u;
+                s_lut1_grid = 0u;
+                s_loaded_l1[0] = '\0';
+                s_beef_ready = 0u;
+                lut_avio_sync(0);
+                if (s_api && s_api->ui_show_toast)
+                    s_api->ui_show_toast(rc == -6 ? "胶片包校验失败|Film Pack CRC Error"
+                                                  : "胶片包读取失败|Film Pack Read Error",
+                                         S1_UI_TOAST_WARN);
+                if (want_opt) sync_photo_active(1);
+                goto out_unlock;
+            }
+            s_loaded_film_id = (uint32_t)s_film_idx;
+            s_loaded_l1[0] = '\0'; /* Invalidate catalog cache tag since lut1_raw holds film LUT */
+        }
+        s_loaded_l2[0] = '\0';
+        s_lut2_grid = 0u;
+        p1 = (s_lut1_grid != 0u && s_film_str > 0) ? s_mem->lut1_raw : 0;
+        s1 = s_film_str;
+    } else {
+        s_loaded_film_id = 0u;
+        const char *l1, *l2;
+        uint8_t st;
+        get_active_recipe(&l1, &s1, &l2, &s2, &st);
+
+        int rc1 = 0, rc2 = 0;
+        if (l1[0] != '\0' && s1 > 0)
+            rc1 = lut_ensure_slot_loaded(l1, s_loaded_l1, s_mem->lut1_raw, &s_lut1_grid);
+        else { s_loaded_l1[0] = '\0'; s_lut1_grid = 0u; }
+
+        if (rc1 != LUT_ERR_NO_CACHE && l2[0] != '\0' && s2 > 0)
+            rc2 = lut_ensure_slot_loaded(l2, s_loaded_l2, s_mem->lut2_raw, &s_lut2_grid);
+        else if (l2[0] == '\0' || s2 <= 0) { s_loaded_l2[0] = '\0'; s_lut2_grid = 0u; }
+
+        /* Refuse live preview & SOOC whenever any active LUT lacks a prebuilt high-speed cache! */
+        if (rc1 == LUT_ERR_NO_CACHE || rc2 == LUT_ERR_NO_CACHE) {
+            s_last_apply_rc = LUT_ERR_NO_CACHE;
+            s_comp_ready = 0u;
+            s_beef_ready = 0u;
+            sync_photo_active(want_opt ? 1 : 0);
+            lut_avio_sync(0);
+            goto out_unlock;
+        }
+        if (rc1 != 0 || rc2 != 0)
+            s_last_apply_rc = (rc1 != 0) ? rc1 : rc2;
+
+        p1 = (s_lut1_grid != 0u && s1 > 0) ? s_mem->lut1_raw : 0;
+        p2 = (s_lut2_grid != 0u && s2 > 0) ? s_mem->lut2_raw : 0;
+    }
+
     if (!p1 && !p2) {
         s_comp_ready = 0u;
         s_beef_ready = 0u;
         lut_avio_sync(0);
+        if (want_opt) sync_photo_active(1);
         if (allow_style_switch) lut_apply_style_linkage();
         goto out_unlock;
     }
 
     /* Compose into INACTIVE ping-pong 0xBEEF buffer so live AVIO DMA never sees torn data */
-    uint8_t next_idx = (uint8_t)(s_beef_idx ^ 1u);
-    uint16_t *next_beef = s_beef_buf[next_idx];
     s_comp_grid = s1_lut_compose_dual_ex(
         p1, s_lut1_grid, s1,
         p2, s_lut2_grid, s2,
@@ -883,6 +1123,13 @@ static void make_preset_key(uint32_t idx, char out[8]) {
     out[4] = '\0';
 }
 
+static void make_preset_opt_key(uint32_t idx, char out[8]) {
+    out[0] = 'p'; out[1] = 'o';
+    out[2] = (char)('0' + (idx / 10u) % 10u);
+    out[3] = (char)('0' + (idx % 10u));
+    out[4] = '\0';
+}
+
 static void lut_save_kv(int do_flush) {
     if (!s_api || s_kv == S1_KV_INVALID_HANDLE) return;
     (void)s_api->kv_set_i32(s_kv, "en",    s_enabled ? 1 : 0);
@@ -896,23 +1143,43 @@ static void lut_save_kv(int do_flush) {
     (void)s_api->kv_set_str(s_kv, "f_l2",  s_free_l2_name);
     (void)s_api->kv_set_i32(s_kv, "f_s2",  s_free_str2);
     (void)s_api->kv_set_i32(s_kv, "f_st",  s_free_style);
+    (void)s_api->kv_set_blob(s_kv, "f_op", &s_free_optics, (uint32_t)sizeof(S1OpticsParams));
+
+    (void)s_api->kv_set_str(s_kv, "fm_nm", s_film_title);
+    (void)s_api->kv_set_i32(s_kv, "fm_st", s_film_str);
+    (void)s_api->kv_set_blob(s_kv, "fm_op", &s_film_optics, (uint32_t)sizeof(S1OpticsParams));
+    (void)s_api->kv_set_i32(s_kv, "op_fl", s_opt_float_en ? 1 : 0);
 
     (void)s_api->kv_set_i32(s_kv, "p_cnt", s_preset_cnt);
     (void)s_api->kv_set_i32(s_kv, "p_idx", s_preset_idx);
     for (int32_t i = 0; i < s_preset_cnt && i < (int32_t)LUT_MAX_PRESETS; ++i) {
-        char k[8];
+        char k[8], ko[8];
         make_preset_key((uint32_t)i, k);
+        make_preset_opt_key((uint32_t)i, ko);
         (void)s_api->kv_set_blob(s_kv, k, &s_presets[i], (uint32_t)sizeof(S1LutPreset));
+        (void)s_api->kv_set_blob(s_kv, ko, &s_preset_optics[i], (uint32_t)sizeof(S1OpticsParams));
     }
     if (do_flush && s_api->kv_flush)
         (void)s_api->kv_flush();
 }
 
 static void lut_load_kv(void) {
+    s1_optics_set_defaults(&s_free_optics);
+    s1_optics_set_defaults(&s_film_optics);
+    for (uint32_t i = 0u; i < LUT_MAX_PRESETS; ++i)
+        s1_optics_set_defaults(&s_preset_optics[i]);
+    s_film_title[0] = '\0';
+    s_film_str = 100;
+    s_opt_float_en = 1;
+
     if (!s_api || s_kv == S1_KV_INVALID_HANDLE) return;
     int32_t v = 0;
     if (s_api->kv_get_i32(s_kv, "en", &v) == S1_KV_OK)    s_enabled    = v ? 1 : 0;
-    if (s_api->kv_get_i32(s_kv, "mode", &v) == S1_KV_OK)  s_work_mode  = (v == LUT_WORK_PRESET) ? LUT_WORK_PRESET : LUT_WORK_FREE;
+    if (s_api->kv_get_i32(s_kv, "mode", &v) == S1_KV_OK) {
+        s_work_mode = (v == LUT_WORK_PRESET) ? LUT_WORK_PRESET
+                    : (v == LUT_WORK_FILM)   ? LUT_WORK_FILM
+                                             : LUT_WORK_FREE;
+    }
     if (s_api->kv_get_i32(s_kv, "slink", &v) == S1_KV_OK) s_style_link = v ? 1 : 0;
     if (s_api->kv_get_i32(s_kv, "dith", &v) == S1_KV_OK)  s_dither     = v ? 1 : 0;
     if (s_api->kv_get_i32(s_kv, "prec", &v) == S1_KV_OK)  s_bake_prec  = v ? 1 : 0;
@@ -926,16 +1193,37 @@ static void lut_load_kv(void) {
     if (s_api->kv_get_i32(s_kv, "f_st", &v) == S1_KV_OK && v >= 0 && v < (int32_t)S1_STYLE_COUNT)
         s_free_style = v;
 
+    uint32_t blen = 0u;
+    if (s_api->kv_get_blob(s_kv, "f_op", &s_free_optics, (uint32_t)sizeof(S1OpticsParams), &blen) == S1_KV_OK &&
+        blen == (uint32_t)sizeof(S1OpticsParams)) {
+        s1_optics_clamp(&s_free_optics);
+    } else {
+        s1_optics_set_defaults(&s_free_optics);
+    }
+
+    if (s_api->kv_get_str(s_kv, "fm_nm", s_film_title, sizeof(s_film_title), 0) != S1_KV_OK)
+        s_film_title[0] = '\0';
+    if (s_api->kv_get_i32(s_kv, "fm_st", &v) == S1_KV_OK && v >= 0 && v <= 100) s_film_str = v;
+    blen = 0u;
+    if (s_api->kv_get_blob(s_kv, "fm_op", &s_film_optics, (uint32_t)sizeof(S1OpticsParams), &blen) == S1_KV_OK &&
+        blen == (uint32_t)sizeof(S1OpticsParams)) {
+        s1_optics_clamp(&s_film_optics);
+    } else {
+        s1_optics_set_defaults(&s_film_optics);
+    }
+    if (s_api->kv_get_i32(s_kv, "op_fl", &v) == S1_KV_OK) s_opt_float_en = v ? 1 : 0;
+
     /* Presets default to 0 (EMPTY!) when no KV entries exist */
     s_preset_cnt = 0;
     s_preset_idx = 0;
     if (s_api->kv_get_i32(s_kv, "p_cnt", &v) == S1_KV_OK && v > 0 && v <= (int32_t)LUT_MAX_PRESETS) {
         int32_t valid = 0;
         for (int32_t i = 0; i < v; ++i) {
-            char k[8];
+            char k[8], ko[8];
             make_preset_key((uint32_t)i, k);
+            make_preset_opt_key((uint32_t)i, ko);
             S1LutPreset tmp;
-            uint32_t blen = 0u;
+            blen = 0u;
             if (s_api->kv_get_blob(s_kv, k, &tmp, (uint32_t)sizeof(tmp), &blen) == S1_KV_OK &&
                 blen == (uint32_t)sizeof(tmp) && tmp.magic == LUT_PRESET_MAGIC) {
                 tmp.name[sizeof(tmp.name) - 1u] = '\0';
@@ -944,7 +1232,16 @@ static void lut_load_kv(void) {
                 if (tmp.str1 > 100u) tmp.str1 = 100u;
                 if (tmp.str2 > 100u) tmp.str2 = 100u;
                 if (tmp.style >= S1_STYLE_COUNT) tmp.style = S1_STYLE_UNSET;
-                s_presets[valid++] = tmp;
+                s_presets[valid] = tmp;
+                blen = 0u;
+                if (s_api->kv_get_blob(s_kv, ko, &s_preset_optics[valid],
+                                       (uint32_t)sizeof(S1OpticsParams), &blen) == S1_KV_OK &&
+                    blen == (uint32_t)sizeof(S1OpticsParams)) {
+                    s1_optics_clamp(&s_preset_optics[valid]);
+                } else {
+                    s1_optics_set_defaults(&s_preset_optics[valid]);
+                }
+                valid++;
             }
         }
         s_preset_cnt = valid;
@@ -1012,6 +1309,31 @@ static void pick_preset_label(uint16_t idx, char *buf, uint32_t cap, void *ctx) 
     }
 }
 
+static uint16_t pick_film_count(void *ctx) {
+    (void)ctx;
+    lut_ensure_catalog();
+    return (uint16_t)(s_film_cnt + 1u);
+}
+
+static void pick_film_label(uint16_t idx, char *buf, uint32_t cap, void *ctx) {
+    (void)ctx;
+    if (s_film_cnt == 0u) {
+        lut_str_copy(buf, cap, "(无扩展包 - LUTISTA\\FILM)|(No Film Packs)");
+        return;
+    }
+    if (idx == 0u || !s_mem || idx > s_film_cnt) {
+        lut_str_copy(buf, cap, "OFF 关闭|OFF");
+        return;
+    }
+    const S1FilmEntry *fe = &s_mem->films[idx - 1u];
+    uint32_t p = append_str(buf, 0u, cap, fe->title[0] ? fe->title : "Film");
+    if (fe->style_id != S1_STYLE_UNSET && s_api && s_api->style_short_tag) {
+        p = append_str(buf, p, cap, " [");
+        p = append_str(buf, p, cap, s_api->style_short_tag(fe->style_id));
+        (void)append_str(buf, p, cap, "]");
+    }
+}
+
 /* --- UI Change Callbacks --- */
 static void on_enabled_chg(int32_t v) {
     s_enabled = v ? 1 : 0;
@@ -1023,7 +1345,9 @@ static void on_enabled_chg(int32_t v) {
 }
 
 static void on_work_mode_chg(int32_t v) {
-    s_work_mode = (v == LUT_WORK_PRESET) ? LUT_WORK_PRESET : LUT_WORK_FREE;
+    s_work_mode = (v == LUT_WORK_PRESET) ? LUT_WORK_PRESET
+                : (v == LUT_WORK_FILM)   ? LUT_WORK_FILM
+                                         : LUT_WORK_FREE;
     lut_schedule_apply(1);
     lut_save_kv(0);
 }
@@ -1113,11 +1437,111 @@ static void on_preset_sel_chg(int32_t idx) {
     lut_save_kv(0);
 }
 
-/* Float-bar shared strength callbacks (routes to Free OR active Preset!) */
+static void on_film_sel_chg(int32_t idx) {
+    if (s_film_cnt == 0u || !s_mem) { s_film_idx = 0; s_film_title[0] = '\0'; return; }
+    if (idx < 0 || (uint32_t)idx > s_film_cnt) idx = 0;
+    s_film_idx = idx;
+    if (idx > 0) {
+        const S1FilmEntry *fe = &s_mem->films[idx - 1];
+        lut_str_copy(s_film_title, sizeof(s_film_title), fe->title);
+        s_film_str = (int32_t)fe->strength;
+        s_film_optics = fe->optics;
+        s1_optics_clamp(&s_film_optics);
+    } else {
+        s_film_title[0] = '\0';
+    }
+    lut_schedule_apply(1);
+    lut_save_kv(0);
+}
+
+static void on_film_str_chg(int32_t v) {
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    s_film_str = v;
+    lut_schedule_apply(0);
+    lut_save_kv(0);
+}
+
+/* Optics Subpage & Quick Float Callbacks (instant 0-SD-I/O!) */
+static void on_opt_glow_mode_chg(int32_t v) {
+    if (v < 0 || v >= OPT_GLOW_COUNT) v = 0;
+    S1OpticsParams *op = get_active_optics_mut();
+    uint8_t prev = op->glow_mode;
+    op->glow_mode = (uint8_t)v;
+    if (prev == OPT_GLOW_OFF && v != OPT_GLOW_OFF && op->glow_str == 0u)
+        op->glow_str = 35u;
+    lut_apply_optics_only();
+    lut_save_kv(0);
+}
+
+static void on_opt_glow_str_chg(int32_t v) {
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    get_active_optics_mut()->glow_str = (uint8_t)v;
+    lut_apply_optics_only();
+    lut_save_kv(0);
+}
+
+static void on_opt_glow_rad_chg(int32_t v) {
+    if (v < 0 || v >= OPT_RAD_COUNT) v = OPT_RAD_MED;
+    get_active_optics_mut()->glow_rad = (uint8_t)v;
+    lut_apply_optics_only();
+    lut_save_kv(0);
+}
+
+static void on_opt_glow_thr_chg(int32_t v) {
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    get_active_optics_mut()->glow_thr = (uint8_t)v;
+    lut_apply_optics_only();
+    lut_save_kv(0);
+}
+
+static void on_opt_grain_mode_chg(int32_t v) {
+    if (v < 0 || v >= OPT_GRAIN_COUNT) v = 0;
+    S1OpticsParams *op = get_active_optics_mut();
+    uint8_t prev = op->grain_mode;
+    op->grain_mode = (uint8_t)v;
+    if (prev == OPT_GRAIN_OFF && v != OPT_GRAIN_OFF && op->grain_str == 0u)
+        op->grain_str = 30u;
+    lut_apply_optics_only();
+    lut_save_kv(0);
+}
+
+static void on_opt_grain_str_chg(int32_t v) {
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    get_active_optics_mut()->grain_str = (uint8_t)v;
+    lut_apply_optics_only();
+    lut_save_kv(0);
+}
+
+static void on_opt_grain_prof_chg(int32_t v) {
+    if (v < 0 || v >= OPT_GPROF_COUNT) v = OPT_GPROF_NEG;
+    get_active_optics_mut()->grain_profile = (uint8_t)v;
+    lut_apply_optics_only();
+    lut_save_kv(0);
+}
+
+static void on_opt_grain_chroma_chg(int32_t v) {
+    get_active_optics_mut()->grain_chroma = v ? 1u : 0u;
+    lut_apply_optics_only();
+    lut_save_kv(0);
+}
+
+static void on_opt_float_en_chg(int32_t v) {
+    s_opt_float_en = v ? 1 : 0;
+    sync_ui_visibility();
+    lut_save_kv(0);
+}
+
+/* Float-bar shared strength callbacks (routes to Free, Preset, OR Film Sim!) */
 static void on_float_str1_chg(int32_t v) {
     s_flt_str1 = v;
     if (s_work_mode == LUT_WORK_FREE) {
         s_free_str1 = v;
+    } else if (s_work_mode == LUT_WORK_FILM) {
+        s_film_str = v;
     } else if (s_preset_idx > 0 && s_preset_idx <= s_preset_cnt) {
         s_presets[s_preset_idx - 1].str1 = (uint8_t)v;
         s_ed_str1 = v;
@@ -1202,16 +1626,18 @@ static void on_new_preset_named(int confirmed, const char *text, void *ctx) {
         (void)append_u32(nm, p, sizeof(nm), (uint32_t)(s_preset_cnt + 1));
     }
 
-    S1LutPreset *pr = &s_presets[s_preset_cnt++];
+    int32_t new_i = s_preset_cnt++;
+    S1LutPreset *pr = &s_presets[new_i];
     pr->magic = LUT_PRESET_MAGIC;
     lut_str_copy(pr->name, sizeof(pr->name), nm);
-    /* Seed new preset from current Free LUT recipe so creating is effortless! */
+    /* Seed new preset from current Free LUT + Optics recipe so creating is effortless! */
     lut_str_copy(pr->lut1, sizeof(pr->lut1), s_free_l1_name);
     lut_str_copy(pr->lut2, sizeof(pr->lut2), s_free_l2_name);
     pr->str1  = (uint8_t)s_free_str1;
     pr->str2  = (uint8_t)s_free_str2;
     pr->style = (uint8_t)s_free_style;
     pr->flags = 0u;
+    s_preset_optics[new_i] = s_free_optics;
 
     s_preset_idx = s_preset_cnt;
     lut_apply_all(1);
@@ -1256,12 +1682,18 @@ static int act_delete_preset(void *ctx) {
     (void)ctx;
     if (s_preset_idx <= 0 || s_preset_idx > s_preset_cnt) return -1;
     int32_t del_i = s_preset_idx - 1;
-    for (int32_t i = del_i; i + 1 < s_preset_cnt; ++i)
+    for (int32_t i = del_i; i + 1 < s_preset_cnt; ++i) {
         s_presets[i] = s_presets[i + 1];
+        s_preset_optics[i] = s_preset_optics[i + 1];
+    }
     s_preset_cnt--;
-    char k[8];
+    char k[8], ko[8];
     make_preset_key((uint32_t)s_preset_cnt, k);
-    if (s_api && s_api->kv_del) (void)s_api->kv_del(s_kv, k);
+    make_preset_opt_key((uint32_t)s_preset_cnt, ko);
+    if (s_api && s_api->kv_del) {
+        (void)s_api->kv_del(s_kv, k);
+        (void)s_api->kv_del(s_kv, ko);
+    }
 
     if (s_preset_idx > s_preset_cnt) s_preset_idx = s_preset_cnt;
     lut_apply_all(1);
@@ -1300,6 +1732,10 @@ static void lut_prepare_active_from_worker(void) {
     sync_ui_visibility();
     if (!s_enabled || !has_active_lut_recipe() || !s_mem)
         return;
+    if (s_work_mode == LUT_WORK_FILM) {
+        s_deferred_uitsk_sync = 1u;
+        return;
+    }
 
     const char *l1, *l2;
     int32_t s1, s2;
@@ -1308,7 +1744,7 @@ static void lut_prepare_active_from_worker(void) {
 
     uint32_t io_cap = 0u;
     uint8_t *io_ptr = get_dfs_io_buf(&io_cap);
-    uint16_t *scratch_beef = s_beef_buf[s_beef_idx ^ 1u];
+    uint16_t *scratch_beef = lut_beef_ptr((uint8_t)(s_beef_idx ^ 1u));
 
     if (l1[0] != '\0' && s1 > 0) {
         int idx = find_catalog_by_fname(l1);
@@ -1337,7 +1773,7 @@ static void lut_prepare_active_from_worker(void) {
     if (!p1 && !p2) return;
 
     uint8_t next_idx = (uint8_t)(s_beef_idx ^ 1u);
-    uint16_t *next_beef = s_beef_buf[next_idx];
+    uint16_t *next_beef = lut_beef_ptr(next_idx);
     s_comp_grid = s1_lut_compose_dual_ex(
         p1, s_lut1_grid, s1,
         p2, s_lut2_grid, s2,
@@ -1399,7 +1835,7 @@ static int lut_batch_worker_body(int is_async) {
     uint8_t *io_ptr = get_dfs_io_buf(&io_cap);
 
     uint32_t built_cnt = 0u, already_cnt = 0u, fail_cnt = 0u;
-    uint16_t *scratch_beef = s_beef_buf[s_beef_idx ^ 1u];
+    uint16_t *scratch_beef = lut_beef_ptr((uint8_t)(s_beef_idx ^ 1u));
 
     for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
         const S1LutCatalogEntry *e = &s_mem->catalog[i];
@@ -1610,8 +2046,8 @@ static int act_rescan_luts(void *ctx) {
     lut_apply_all(0);
     /* Preserve any LUT_ERR_NO_CACHE / read-error toast emitted by lut_apply_all(0)! */
     if (s_last_apply_rc == 0 && s_api->ui_show_toast)
-        s_api->ui_show_toast(s_cat_cnt > 0u ? "已刷新 LUT 列表|LUTs Refreshed" : "LUT 目录无可用文件|No LUTs Found",
-                             s_cat_cnt > 0u ? S1_UI_TOAST_OK : S1_UI_TOAST_WARN);
+        s_api->ui_show_toast((s_cat_cnt > 0u || s_film_cnt > 0u) ? "已刷新 LUT / 胶片列表|LUT & Film Refreshed" : "目录无可用文件|No LUT/Film Found",
+                             (s_cat_cnt > 0u || s_film_cnt > 0u) ? S1_UI_TOAST_OK : S1_UI_TOAST_WARN);
     return 0;
 }
 
@@ -1622,6 +2058,28 @@ static void fmt_edit_preset_summary(char *buf, uint32_t cap) {
         lut_str_copy(buf, cap, "--");
 }
 
+static void fmt_optics_summary(char *buf, uint32_t cap) {
+    const S1OpticsParams *op = get_active_optics_mut();
+    uint32_t p = 0u;
+    int any = 0;
+    if (s1_optics_glow_active(op)) {
+        static const char *const k_gs[4] = { "", "M", "H", "MH" };
+        p = append_str(buf, p, cap, k_gs[op->glow_mode & 3u]);
+        p = append_u32(buf, p, cap, op->glow_str);
+        any = 1;
+    }
+    if (s1_optics_grain_active(op)) {
+        static const char *const k_gr[4] = { "", "F", "M", "C" };
+        if (any) p = append_str(buf, p, cap, " ");
+        p = append_str(buf, p, cap, "G");
+        p = append_str(buf, p, cap, k_gr[op->grain_mode & 3u]);
+        p = append_u32(buf, p, cap, op->grain_str);
+        any = 1;
+    }
+    if (!any)
+        lut_str_copy(buf, cap, "关闭|OFF");
+}
+
 static void fmt_lut_status(char *buf, uint32_t cap) {
     uint32_t p = 0u;
     p = append_str(buf, p, cap, "A:");
@@ -1630,27 +2088,31 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
         p = append_str(buf, p, cap, " B:");
         p = append_u32(buf, p, cap, s_cat_cnt_b);
     }
-    if (s_cat_cnt_c > 0u) {
-        p = append_str(buf, p, cap, " C:");
-        p = append_u32(buf, p, cap, s_cat_cnt_c);
+    if (s_film_cnt > 0u) {
+        p = append_str(buf, p, cap, " F:");
+        p = append_u32(buf, p, cap, s_film_cnt);
     }
     p = append_str(buf, p, cap, " PR:");
     p = append_u32(buf, p, cap, (uint32_t)s_preset_cnt);
     if (!s_mem) {
         (void)append_str(buf, p, cap, " NOHEAP");
-    } else if (s_cat_cnt == 0u) {
+    } else if (s_cat_cnt == 0u && s_film_cnt == 0u) {
         p = append_str(buf, p, cap, " R(");
         p = append_str(buf, p, cap, s_scan_rc_a < 0 ? "-" : "+");
         p = append_str(buf, p, cap, s_scan_rc_b < 0 ? "-" : "+");
         p = append_str(buf, p, cap, s_scan_rc_c < 0 ? "-" : "+");
         (void)append_str(buf, p, cap, ")");
-    } else if (s_enabled && s_comp_ready) {
+    } else if (s_enabled && (s_comp_ready || s1_optics_any_active(get_active_optics_mut()))) {
         if (s_smp.state == 0u)
             s1_smp_pool_warmup(&s_smp);
-        p = append_str(buf, p, cap, " ");
-        p = append_u32(buf, p, cap, s_comp_grid);
-        p = append_str(buf, p, cap, "^3");
-        if (s_comp_is_mono) p = append_str(buf, p, cap, "M");
+        if (s_comp_ready) {
+            p = append_str(buf, p, cap, " ");
+            p = append_u32(buf, p, cap, s_comp_grid);
+            p = append_str(buf, p, cap, "^3");
+            if (s_comp_is_mono) p = append_str(buf, p, cap, "M");
+        } else {
+            p = append_str(buf, p, cap, " OPT");
+        }
         p = append_str(buf, p, cap, " SH:");
         p = append_u32(buf, p, cap, s_baked_shots);
         if (s_pb_cdu_skips > 0u) {
@@ -1750,6 +2212,61 @@ static const S1UiPage s_edit_preset_page = {
     .count = (uint16_t)(sizeof(s_edit_preset_items) / sizeof(s_edit_preset_items[0])),
 };
 
+/* Optical Effects Subpage (Glow / Halation + spektrafilm Analog Film Grain) */
+static S1UiItem s_optics_items[] = {
+    {
+        .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,
+        .label = "辉光模式|Glow Mode",
+        .u.enm = { &s_opt_glow_mode, k_glow_mode_opts, (uint16_t)OPT_GLOW_COUNT, on_opt_glow_mode_chg }
+    },
+    {
+        .type = S1_UI_INT, .flags = 0u, .persist_id = 0u,
+        .label = "辉光强度|Glow Strength",
+        .u.num = { &s_opt_glow_str, 0, 100, 5, 4, 0, "%", on_opt_glow_str_chg }
+    },
+    {
+        .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,
+        .label = "辉光半径|Glow Radius",
+        .u.enm = { &s_opt_glow_rad, k_glow_rad_opts, (uint16_t)OPT_RAD_COUNT, on_opt_glow_rad_chg }
+    },
+    {
+        .type = S1_UI_INT, .flags = 0u, .persist_id = 0u,
+        .label = "高光阈值|Highlight Threshold",
+        .u.num = { &s_opt_glow_thr, 0, 100, 5, 4, 0, "%", on_opt_glow_thr_chg }
+    },
+    {
+        .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,
+        .label = "胶片颗粒|Film Grain",
+        .u.enm = { &s_opt_grain_mode, k_grain_mode_opts, (uint16_t)OPT_GRAIN_COUNT, on_opt_grain_mode_chg }
+    },
+    {
+        .type = S1_UI_INT, .flags = 0u, .persist_id = 0u,
+        .label = "颗粒强度|Grain Strength",
+        .u.num = { &s_opt_grain_str, 0, 100, 5, 4, 0, "%", on_opt_grain_str_chg }
+    },
+    {
+        .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,
+        .label = "颗粒特性|Grain Curve",
+        .u.enm = { &s_opt_grain_prof, k_grain_prof_opts, (uint16_t)OPT_GPROF_COUNT, on_opt_grain_prof_chg }
+    },
+    {
+        .type = S1_UI_TOGGLE, .flags = 0u, .persist_id = 0u,
+        .label = "颗粒微彩|Chroma Grain",
+        .u.toggle = { &s_opt_grain_chroma, on_opt_grain_chroma_chg }
+    },
+    {
+        .type = S1_UI_TOGGLE, .flags = 0u, .persist_id = 0u,
+        .label = "加入快捷浮窗|Show in Quick Float",
+        .u.toggle = { &s_opt_float_en, on_opt_float_en_chg }
+    },
+};
+
+static const S1UiPage s_optics_page = {
+    .title = "光学效果 (辉光/颗粒)|Glow & Grain",
+    .items = s_optics_items,
+    .count = (uint16_t)(sizeof(s_optics_items) / sizeof(s_optics_items[0])),
+};
+
 /* Main Menu Indices */
 enum {
     MI_ENABLE = 0,
@@ -1763,6 +2280,9 @@ enum {
     MI_PR_NEW,
     MI_PR_EDIT,
     MI_PR_DEL,
+    MI_FILM_ACTIVE,
+    MI_FILM_STR,
+    MI_OPTICS,
     MI_STYLE_LINK,
     MI_DITHER,
     MI_PREC,
@@ -1781,7 +2301,7 @@ static S1UiItem s_main_items[MI_COUNT] = {
     [MI_MODE] = {
         .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,
         .label = "工作模式|Work Mode",
-        .u.enm = { &s_work_mode, k_work_mode_opts, 2u, on_work_mode_chg }
+        .u.enm = { &s_work_mode, k_work_mode_opts, 3u, on_work_mode_chg }
     },
     [MI_FREE_L1] = {
         .type = S1_UI_PICKER, .flags = 0u, .persist_id = 0u,
@@ -1828,6 +2348,21 @@ static S1UiItem s_main_items[MI_COUNT] = {
         .label = "删除当前预设|Delete Preset",
         .u.action = { "删除|Delete", act_delete_preset, 0 }
     },
+    [MI_FILM_ACTIVE] = {
+        .type = S1_UI_PICKER, .flags = 0u, .persist_id = 0u,
+        .label = "当前胶片|Film Stock",
+        .u.picker = { &s_film_idx, 0, 0u, pick_film_count, pick_film_label, 0, on_film_sel_chg }
+    },
+    [MI_FILM_STR] = {
+        .type = S1_UI_INT, .flags = 0u, .persist_id = 0u,
+        .label = "胶片强度|Film Strength",
+        .u.num = { &s_film_str, 0, 100, 5, 4, 0, "%", on_film_str_chg }
+    },
+    [MI_OPTICS] = {
+        .type = S1_UI_SUBPAGE, .flags = 0u, .persist_id = 0u,
+        .label = "光学效果 (辉光/颗粒)|Glow & Grain",
+        .u.subpage = { &s_optics_page, fmt_optics_summary }
+    },
     [MI_STYLE_LINK] = {
         .type = S1_UI_TOGGLE, .flags = 0u, .persist_id = 0u,
         .label = "照片格调联动|Style Linkage",
@@ -1845,7 +2380,7 @@ static S1UiItem s_main_items[MI_COUNT] = {
     },
     [MI_RESCAN] = {
         .type = S1_UI_ACTION, .flags = 0u, .persist_id = 0u,
-        .label = "刷新卡内 LUT|Rescan LUTs",
+        .label = "刷新 LUT/胶片|Rescan LUT/Film",
         .u.action = { "扫描|Scan", act_rescan_luts, 0 }
     },
     [MI_BUILD_CACHE] = {
@@ -1865,12 +2400,17 @@ enum {
     FI_ENABLE = 0,
     FI_MODE,
     FI_PRESET,
+    FI_FILM,
     FI_LUT1,
     FI_STR1,
     FI_LUT2,
     FI_STR2,
     FI_STYLE_LINK,
     FI_FREE_STYLE,
+    FI_GLOW,
+    FI_GLOW_STR,
+    FI_GRAIN,
+    FI_GRAIN_STR,
     FI_COUNT
 };
 
@@ -1883,12 +2423,17 @@ static S1UiItem s_float_items[FI_COUNT] = {
     [FI_MODE] = {
         .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,
         .label = "模式|Mode",
-        .u.enm = { &s_work_mode, k_work_mode_opts, 2u, on_work_mode_chg }
+        .u.enm = { &s_work_mode, k_work_mode_opts, 3u, on_work_mode_chg }
     },
     [FI_PRESET] = {
         .type = S1_UI_PICKER, .flags = 0u, .persist_id = 0u,
         .label = "当前预设|Preset",
         .u.picker = { &s_preset_idx, 0, 0u, pick_preset_count, pick_preset_label, 0, on_preset_sel_chg }
+    },
+    [FI_FILM] = {
+        .type = S1_UI_PICKER, .flags = 0u, .persist_id = 0u,
+        .label = "当前胶片|Film",
+        .u.picker = { &s_film_idx, 0, 0u, pick_film_count, pick_film_label, 0, on_film_sel_chg }
     },
     [FI_LUT1] = {
         .type = S1_UI_PICKER, .flags = 0u, .persist_id = 0u,
@@ -1897,7 +2442,7 @@ static S1UiItem s_float_items[FI_COUNT] = {
     },
     [FI_STR1] = {
         .type = S1_UI_INT, .flags = 0u, .persist_id = 0u,
-        .label = "LUT1强度|Str 1",
+        .label = "主强度|Str 1",
         .u.num = { &s_flt_str1, 0, 100, 5, 4, 0, "%", on_float_str1_chg }
     },
     [FI_LUT2] = {
@@ -1920,6 +2465,26 @@ static S1UiItem s_float_items[FI_COUNT] = {
         .label = "目标格调|Style",
         .u.picker = { &s_free_style, 0, 0u, pick_style_count, pick_style_label, 0, on_free_style_chg }
     },
+    [FI_GLOW] = {
+        .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,
+        .label = "辉光|Glow",
+        .u.enm = { &s_opt_glow_mode, k_glow_mode_opts, (uint16_t)OPT_GLOW_COUNT, on_opt_glow_mode_chg }
+    },
+    [FI_GLOW_STR] = {
+        .type = S1_UI_INT, .flags = 0u, .persist_id = 0u,
+        .label = "辉光强度|Glow Str",
+        .u.num = { &s_opt_glow_str, 0, 100, 5, 4, 0, "%", on_opt_glow_str_chg }
+    },
+    [FI_GRAIN] = {
+        .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,
+        .label = "颗粒|Grain",
+        .u.enm = { &s_opt_grain_mode, k_grain_mode_opts, (uint16_t)OPT_GRAIN_COUNT, on_opt_grain_mode_chg }
+    },
+    [FI_GRAIN_STR] = {
+        .type = S1_UI_INT, .flags = 0u, .persist_id = 0u,
+        .label = "颗粒强度|Grain Str",
+        .u.num = { &s_opt_grain_str, 0, 100, 5, 4, 0, "%", on_opt_grain_str_chg }
+    },
 };
 
 static void set_hidden(S1UiItem *it, int hide) {
@@ -1928,30 +2493,45 @@ static void set_hidden(S1UiItem *it, int hide) {
 }
 
 static void sync_ui_visibility(void) {
-    int is_free = (s_work_mode == LUT_WORK_FREE);
-    int has_pr  = (!is_free && s_preset_idx > 0 && s_preset_idx <= s_preset_cnt);
+    int is_free   = (s_work_mode == LUT_WORK_FREE);
+    int is_preset = (s_work_mode == LUT_WORK_PRESET);
+    int is_film   = (s_work_mode == LUT_WORK_FILM);
+    int has_pr    = (is_preset && s_preset_idx > 0 && s_preset_idx <= s_preset_cnt);
+    int has_film  = (is_film && s_film_idx > 0 && (uint32_t)s_film_idx <= s_film_cnt);
+    int opt_flt   = (s_opt_float_en != 0);
+    const S1OpticsParams *op = get_active_optics_mut();
 
     /* Main Menu adaptive rows */
-    set_hidden(&s_main_items[MI_FREE_L1],    !is_free);
-    set_hidden(&s_main_items[MI_FREE_S1],    !is_free);
-    set_hidden(&s_main_items[MI_FREE_L2],    !is_free);
-    set_hidden(&s_main_items[MI_FREE_S2],    !is_free);
-    set_hidden(&s_main_items[MI_FREE_STYLE], !is_free);
+    set_hidden(&s_main_items[MI_FREE_L1],     !is_free);
+    set_hidden(&s_main_items[MI_FREE_S1],     !is_free);
+    set_hidden(&s_main_items[MI_FREE_L2],     !is_free);
+    set_hidden(&s_main_items[MI_FREE_S2],     !is_free);
+    set_hidden(&s_main_items[MI_FREE_STYLE],  !is_free);
 
-    set_hidden(&s_main_items[MI_PR_ACTIVE],  is_free);
-    set_hidden(&s_main_items[MI_PR_NEW],     is_free);
-    set_hidden(&s_main_items[MI_PR_EDIT],    !has_pr);
-    set_hidden(&s_main_items[MI_PR_DEL],     !has_pr);
+    set_hidden(&s_main_items[MI_PR_ACTIVE],   !is_preset);
+    set_hidden(&s_main_items[MI_PR_NEW],      !is_preset);
+    set_hidden(&s_main_items[MI_PR_EDIT],     !has_pr);
+    set_hidden(&s_main_items[MI_PR_DEL],      !has_pr);
+
+    set_hidden(&s_main_items[MI_FILM_ACTIVE], !is_film);
+    set_hidden(&s_main_items[MI_FILM_STR],    !has_film);
 
     /* 2-Row Float adaptive strip:
-     *   Free  : | LUT开关 | 模式 | LUT 1 | LUT1强度 | LUT 2 | LUT2强度 | 格调联动 | 目标格调 |
-     *   Preset: | LUT开关 | 模式 | 当前预设 | (LUT1强度 | LUT2强度 when preset active) | 格调联动 | */
-    set_hidden(&s_float_items[FI_PRESET],     is_free);
+     *   Free  : | LUT开关 | 模式 | LUT 1 | 主强度 | LUT 2 | LUT2强度 | 格调联动 | 目标格调 | [辉光/颗粒] |
+     *   Preset: | LUT开关 | 模式 | 当前预设 | (主强度 | LUT2强度 when preset active) | 格调联动 | [辉光/颗粒] |
+     *   Film  : | LUT开关 | 模式 | 当前胶片 | (主强度 when film active) | 格调联动 | [辉光/颗粒] | */
+    set_hidden(&s_float_items[FI_PRESET],     !is_preset);
+    set_hidden(&s_float_items[FI_FILM],       !is_film);
     set_hidden(&s_float_items[FI_LUT1],       !is_free);
-    set_hidden(&s_float_items[FI_STR1],       (!is_free && !has_pr));
+    set_hidden(&s_float_items[FI_STR1],       !(is_free || has_pr || has_film));
     set_hidden(&s_float_items[FI_LUT2],       !is_free);
-    set_hidden(&s_float_items[FI_STR2],       (!is_free && !has_pr));
+    set_hidden(&s_float_items[FI_STR2],       !(is_free || has_pr));
     set_hidden(&s_float_items[FI_FREE_STYLE], !is_free);
+
+    set_hidden(&s_float_items[FI_GLOW],       !opt_flt);
+    set_hidden(&s_float_items[FI_GLOW_STR],   !(opt_flt && op->glow_mode != OPT_GLOW_OFF));
+    set_hidden(&s_float_items[FI_GRAIN],      !opt_flt);
+    set_hidden(&s_float_items[FI_GRAIN_STR],  !(opt_flt && op->grain_mode != OPT_GRAIN_OFF));
 }
 
 static const S1UiPluginDesc s_lut_ui_desc = {
@@ -1975,7 +2555,10 @@ int plugin_init(const S1SdkApi *api) {
     s_kv  = api->kv_open_self ? api->kv_open_self() : S1_KV_INVALID_HANDLE;
     s_beef_idx = 0u;
     s_reconfig_busy = 0u;
-    s1_lv_avio_init(&s_lv, api, s_beef_buf[0]);
+    s_glow_busy = 0u;
+    s_loaded_film_id = 0u;
+    (void)ensure_heap_mem();
+    s1_lv_avio_init(&s_lv, api, lut_beef_ptr(0u));
 
     /* Load saved settings & presets (initially empty if none saved), then scan A:\LUT\ & B:\LUT\ */
     lut_load_kv();
@@ -2043,7 +2626,7 @@ int plugin_init(const S1SdkApi *api) {
         (void)api->key_register(&lk);
     }
 
-    /* Register SOOC JPEG Direct-YCbCr baker with Core Photo Pipeline Service */
+    /* Register SOOC JPEG Direct-YCbCr baker + Full-Frame spatial flag handle with Core Photo Pipeline Service */
     if (api->photo_register) {
         S1PhotoEffectSpec pspec;
         pspec.plugin_fourcc = 0x4C555450u; /* "LUTP" */
@@ -2053,13 +2636,24 @@ int plugin_init(const S1SdkApi *api) {
         pspec.ctx           = 0;
         pspec.process       = lut_on_photo_pass;
         s_photo_h = api->photo_register(&pspec);
+
+        /* Secondary handle active ONLY when Glow is ON: tells Core s1_photo to skip Pass-1
+         * decimated stripes and deliver Pass-2 contiguous full frame (0 overhead when Glow OFF!). */
+        S1PhotoEffectSpec fspec;
+        fspec.plugin_fourcc = 0x4C555446u; /* "LUTF" */
+        fspec.flags         = S1_PHOTO_FLAG_FULL_FRAME | S1_PHOTO_FLAG_NV12 | S1_PHOTO_FLAG_HIGHRES_JPEG;
+        fspec.min_w         = 64u;
+        fspec.min_h         = 48u;
+        fspec.ctx           = 0;
+        fspec.process       = lut_on_photo_full_noop;
+        s_photo_h_full = api->photo_register(&fspec);
     }
 
     if (api->ui_register_plugin(&s_lut_ui_desc) < 0)
         return -2;
 
-    /* Apply persisted LUT silently on boot (avoid jarring style switch mid-boot) */
-    if (s_enabled && has_active_lut_recipe())
+    /* Apply persisted LUT / Optics silently on boot (avoid jarring style switch mid-boot) */
+    if (s_enabled && has_active_any_effect())
         lut_apply_all(0);
 
     if (api->log_str) api->log_str("LUT_PLUGIN_OK");

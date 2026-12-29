@@ -1049,7 +1049,7 @@ static void photo_dispatch_lane(void *param, S1PhotoLane *lane, int tiny_lane) {
 
     uint32_t eff_min_w = 0xFFFFu;
     uint32_t eff_min_h = 0xFFFFu;
-    int any_dec16 = 0, any_nv12 = 0, any_hires = 0, any_active = 0;
+    int any_dec16 = 0, any_full_req = 0, any_nv12 = 0, any_hires = 0, any_active = 0;
 
     for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i) {
         const S1PhotoSlot *sl = &s_slots[i];
@@ -1060,6 +1060,7 @@ static void photo_dispatch_lane(void *param, S1PhotoLane *lane, int tiny_lane) {
         if (mw < eff_min_w) eff_min_w = mw;
         if (mh < eff_min_h) eff_min_h = mh;
         if ((sl->spec.flags & S1_PHOTO_FLAG_DECIMATED_NV16) != 0u) any_dec16 = 1;
+        if ((sl->spec.flags & S1_PHOTO_FLAG_FULL_FRAME) != 0u)     any_full_req = 1;
         if ((sl->spec.flags & S1_PHOTO_FLAG_NV12) != 0u)           any_nv12  = 1;
         if (!tiny_lane && (sl->spec.flags & S1_PHOTO_FLAG_HIGHRES_JPEG) != 0u) any_hires = 1;
     }
@@ -1092,7 +1093,7 @@ static void photo_dispatch_lane(void *param, S1PhotoLane *lane, int tiny_lane) {
     }
 
     uint32_t gen = s_cfg_gen;
-    cdu_plan_pass(&lane->tracker, &lane->fr, gen, any_dec16, &lane->plan);
+    cdu_plan_pass(&lane->tracker, &lane->fr, gen, (any_dec16 && !any_full_req) ? 1 : 0, &lane->plan);
     if (lane->plan.action == S1_CDU_ACT_SKIP_DUP ||
         lane->plan.action == S1_CDU_ACT_SKIP_EST ||
         lane->plan.slice_count == 0u) {

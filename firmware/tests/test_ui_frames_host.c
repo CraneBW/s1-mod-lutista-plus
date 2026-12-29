@@ -106,6 +106,10 @@ static void setup(int builtin) {
         snprintf(e->fname, sizeof(e->fname), "TEST%03u.S1L", i + 1);
         if (i < s_cat_cnt) strcpy(e->title, titles[i]);
     }
+    s_film_cnt = 1;
+    strcpy(memory.films[0].title, "Portra 400");
+    s_film_idx = 1;
+    s_film_str = 85;
     s_enabled = s_defer_mode_en = 1;
     s_host_bake_tick_step = 0;
     s_host_bake_tick_ms = 5000;
@@ -348,11 +352,11 @@ static void deferred(void) {
     }
 }
 
-static const S1UiItem *seen[80];
+static const S1UiItem *seen[100];
 static int rows, pages, persist, confirmations, types[7];
 
 static void visit(const S1UiItem *it, int id) {
-    assert(rows < 80 && !(it->flags & S1_UI_FLAG_HIDDEN));
+    assert(rows < 100 && !(it->flags & S1_UI_FLAG_HIDDEN));
     for (int i = 0; i < rows; ++i) assert(seen[i] != it);
     seen[rows++] = it;
     char name[24];
@@ -404,7 +408,7 @@ static void group(int tab, int rank, int id, const char *indices, const char *id
         visit(expected, row_pid);
         if (expected->type == S1_UI_SUBPAGE) {
             const S1UiPage *pg = expected->u.subpage.page;
-            const char *sub = tab == 0 ? "000000" : tab == 1 ? "6780"
+            const char *sub = tab == 0 ? (id == OUTPUT ? "000000000" : "000000") : tab == 1 ? "6780"
                             : id == MONITOR ? "CDHFG0" : id == GUIDES ? "789A" : "3400050";
             key(2);
             UiMenu child;
@@ -432,8 +436,8 @@ static void inventory(void) {
     key(0x400);
     group(0, 0, BASIC, "01", "00");
     group(0, 1, FREE, "23456", "00000");
-    group(0, 2, OUTPUT, "BCD", "000");
-    group(0, 3, CATALOG, "EFG", "000");
+    group(0, 2, OUTPUT, "DEFG", "0000");
+    group(0, 3, CATALOG, "HIJ", "000");
     group(0, 4, QUICK, "01", "00");
     assert(s1_ui_picker_count(&s_plugins[0].inj_float_key) == 9);
     tap(520, 179);
@@ -442,11 +446,28 @@ static void inventory(void) {
     frame("hotkeys");
     key(0x80);
     tap(180, 90);
+    /* MI_MODE has 3 options (Free / Presets / Film Sim) -> picker opens on tap, Down+SET selects Presets! */
     tap(520, 179);
+    key(8);
+    key(0x10);
     assert(s_work_mode == LUT_WORK_PRESET && *anchor() == &s_main_items[MI_MODE]);
     tick += 100;
     key(0x400);
     group(0, 1, PRESETS, "789A", "0000");
+    tap(180, 90);
+    tap(520, 179);
+    key(8);
+    key(0x10);
+    assert(s_work_mode == LUT_WORK_FILM && *anchor() == &s_main_items[MI_MODE]);
+    tick += 100;
+    key(0x400);
+    group(0, 1, FILM, "BC", "00");
+    /* Switch back to PRESETS for downstream preset-selection assertions */
+    tap(180, 90);
+    tap(520, 179);
+    key(4);
+    key(0x10);
+    assert(s_work_mode == LUT_WORK_PRESET);
     group(1, 0, VIDEO, "017", "400");
     group(1, 1, CARDS, "23456", "23000");
     group(2, 0, CURTAIN, "01", "10");
@@ -468,8 +489,9 @@ static void inventory(void) {
     key(0x400);
     group(4, 0, CONFIG, "01", "10");
     group(4, 1, SYSTEM, "234", "000");
-    static const int totals[] = {20, 8, 5, 11, 5, 13, 12};
-    assert(rows == 74 && pages == 5 && confirmations == 3 && persist == 25);
+    /* +12 new items: MI_FILM_ACTIVE (PICKER), MI_FILM_STR (INT), MI_OPTICS (SUBPAGE) + 9 optics subpage items (4 ENUM, 3 INT, 2 TOGGLE) */
+    static const int totals[] = {22, 12, 9, 11, 6, 13, 13};
+    assert(rows == 86 && pages == 6 && confirmations == 3 && persist == 25);
     assert(!memcmp(totals, types, sizeof(types)));
     key(0x40);
     frame("help");
@@ -507,6 +529,8 @@ static void inventory(void) {
     sync_ui_visibility();
     tap(180, 90);
     tap(520, 179);
+    key(4);
+    key(0x10);
     assert(s_work_mode == LUT_WORK_FREE);
     tick += 100;
     key(0x400);
@@ -544,16 +568,17 @@ static void floats(void) {
     s_plugins[2].float_hotkey = 0;
     ui_sync_long_press_bindings();
     unsigned seen_q = 0;
-    for (int mode = 0; mode < 3; ++mode) {
-        s_work_mode = mode != 0;
-        s_preset_idx = mode == 2;
+    for (int mode = 0; mode < 4; ++mode) {
+        s_work_mode = (mode == 0) ? LUT_WORK_FREE : (mode == 3) ? LUT_WORK_FILM : LUT_WORK_PRESET;
+        s_preset_idx = (mode == 2);
         sync_edit_and_float_mirrors();
         sync_ui_visibility();
         tick += 100;
         open_bar(0x80000);
         const S1UiItem *list[UI_CAP];
         int n = s1_ui_get_active_items(list, UI_CAP);
-        assert(n == (mode == 0 ? 12 : mode == 1 ? 8 : 10));
+        /* +2 default-ON optics items (FI_GLOW + FI_GRAIN): Free=14, Preset(off)=10, Preset(on)=12, Film(on)=11 */
+        assert(n == (mode == 0 ? 14 : mode == 1 ? 10 : mode == 2 ? 12 : 11));
         for (int i = 0; i < n; ++i) {
             assert(s1_ui_get_active_cursor() == i);
             int owner = s_ui.active_float_idx;
@@ -561,7 +586,7 @@ static void floats(void) {
             int j = 0;
             while (j < d->float_count && &d->float_items[j] != list[i]) ++j;
             assert(j < d->float_count && !list[i]->persist_id);
-            int q = (owner == 0 ? 0 : 9) + j;
+            int q = (owner == 0 ? 0 : FI_COUNT) + j;
             seen_q |= 1u << q;
             char name[30];
             snprintf(name, sizeof(name), "mode-%d-q%d", mode, q + 1);
@@ -572,7 +597,8 @@ static void floats(void) {
         if (mode) key(8);
         close_set(0, 1);
     }
-    assert(seen_q == 0x1fff);
+    /* All LUT float items except FI_GLOW_STR(11) & FI_GRAIN_STR(13) (hidden while OFF) + all 4 TOOLS float items */
+    assert(seen_q == ((1u << (FI_COUNT + 4)) - 1u - (1u << FI_GLOW_STR) - (1u << FI_GRAIN_STR)));
     s_plugins[2].float_hotkey = 6;
     ui_sync_long_press_bindings();
     open_bar(0x2000000);

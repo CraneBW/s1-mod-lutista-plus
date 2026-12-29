@@ -1,0 +1,710 @@
+/* Lutista+ (DC-S1 V2.40) Pure-Integer Zero-FPU Optical Glow/Halation & Analog Film Grain Engine.
+ *
+ * Designed to run directly inside LUT.S1P sharing its 3-Core ThreadX SMP worker pool
+ * and PB3 3.06 MiB heap (zero extra plugin slot, zero FPU, zero libc, stack <= 512 B):
+ *
+ *   1. Glow / Halation (runs BEFORE 3D-LUT, matching physical filter/emulsion back-reflection):
+ *      - Dynamic downscale (gw * gh <= 262,144 -> 600x400 on 24MP, proportional on thumbnails & 96MP)
+ *      - Soft-knee quadratic highlight extraction (bright speculars bloom cleanly, midtones stay crisp)
+ *      - Dual-scale separable 3-pass sliding-window Box Blur (tight core + wide tail/bounce,
+ *        reproducing spektrafilm's multi-bounce diffusion & halation PSF without hard rings)
+ *      - 3-Core SMP bilinear upsample + Screen blend (src + glow*(255-src)/255 -> zero harsh clip!)
+ *      - Modes: Black Mist (neutral bloom), Halation (warm red-orange Cr+/Cb-/Y+), Mist + Halation
+ *
+ *   2. Analog Film Grain (runs AFTER 3D-LUT, modeled after andreavolpato/spektrafilm):
+ *      - Physically-based asymmetric luminance-to-granularity curves derived from spektrafilm's
+ *        3-sublayer Poisson-Binomial emulsion model (Fast/Med/Slow layers, scale [3.0, 1.0, 0.3]):
+ *          * NEG   (Color Negative): peaks in shadows/lower-midtones (Y~64..112), fine highlights
+ *          * SLIDE (Color Reversal): denser shadow dye (Y~32..96), ultra-clean highlights (Y>190)
+ *          * PUSH  (High-ISO / B&W): broad shadow-to-upper-midtone granularity
+ *          * CUSTOM: arbitrary 9-point anchor curve (0,32,64,96,128,160,192,224,255) from .S1F/.INI!
+ *      - Seamless 128x128 (16 KiB L1-hot) Gaussian + micro-blurred + clumped organic grain tile
+ *      - Per-128x128-cell dihedral symmetry (8-way rotate/flip + shot-seed hash) -> zero visible tiling
+ *      - Optional subtle dye-cloud chroma grain weighted Cb > Cr (matching Blue/Yellow 3x particle area)
+ */
+#ifndef S1_LUT_OPTICS_H
+#define S1_LUT_OPTICS_H
+
+#include <stdint.h>
+#include "s1_photo_abi.h"
+#include "lut_smp_pool.h"
+#include "lut_bake.h"
+
+#define OPT_GLOW_MAX_PIXELS 262144u /* Fits 600x400 (24MP @ 1/10) & any aspect ratio */
+#define OPT_GRAIN_TILE_SZ   128u
+#define OPT_GRAIN_TILE_MASK 127u
+#define OPT_GRAIN_TILE_LEN  (OPT_GRAIN_TILE_SZ * OPT_GRAIN_TILE_SZ) /* 16,384 B (L1-hot!) */
+
+enum {
+    OPT_GLOW_OFF      = 0,
+    OPT_GLOW_MIST     = 1,
+    OPT_GLOW_HALATION = 2,
+    OPT_GLOW_BOTH     = 3,
+    OPT_GLOW_COUNT    = 4
+};
+
+enum {
+    OPT_RAD_SMALL = 0,
+    OPT_RAD_MED   = 1,
+    OPT_RAD_LARGE = 2,
+    OPT_RAD_COUNT = 3
+};
+
+enum {
+    OPT_GRAIN_OFF    = 0,
+    OPT_GRAIN_FINE   = 1,
+    OPT_GRAIN_MED    = 2,
+    OPT_GRAIN_COARSE = 3,
+    OPT_GRAIN_COUNT  = 4
+};
+
+enum {
+    OPT_GPROF_NEG    = 0, /* Color Negative (3-sublayer Fast/Med/Slow) */
+    OPT_GPROF_SLIDE  = 1, /* Color Reversal / Slide (clean highlights, denser shadows) */
+    OPT_GPROF_PUSH   = 2, /* High-ISO / B&W Pushed */
+    OPT_GPROF_CUSTOM = 3, /* Custom 9-point curve from .S1F / .INI */
+    OPT_GPROF_COUNT  = 4
+};
+
+/* Compact 20-byte structured optical recipe (shared by Free LUT, Presets v2, .S1F, and .INI) */
+typedef struct S1OpticsParams {
+    uint8_t glow_mode;     /* OPT_GLOW_* (0..3) */
+    uint8_t glow_str;      /* 0..100 */
+    uint8_t glow_rad;      /* OPT_RAD_* (0..2) */
+    uint8_t glow_thr;      /* 0..100 (highlight knee threshold, default 60) */
+    uint8_t grain_mode;    /* OPT_GRAIN_* (0..3) */
+    uint8_t grain_str;     /* 0..100 */
+    uint8_t grain_profile; /* OPT_GPROF_* (0..3) */
+    uint8_t grain_chroma;  /* 0=Mono silver, 1=Subtle dye-cloud chroma */
+    uint8_t grain_luma[9]; /* 9-point granularity weight (0..255) at Y={0,32,64,96,128,160,192,224,255} */
+    uint8_t reserved[3];
+} S1OpticsParams;
+
+/* Heap-resident scratch buffers inside S1LutHeapMem (~1.27 MiB in PB3 3.06 MiB heap) */
+typedef struct S1OpticsHeap {
+    uint16_t glow_a[OPT_GLOW_MAX_PIXELS];    /* 512 KiB: downsampled highlight energy & ping-pong */
+    uint16_t glow_b[OPT_GLOW_MAX_PIXELS];    /* 512 KiB: separable box-blur temp */
+    uint8_t  glow_core[OPT_GLOW_MAX_PIXELS]; /* 256 KiB: tight core pass before wide tail blend */
+    int8_t   grain_tile[OPT_GRAIN_TILE_LEN]; /*  16 KiB: L1-hot seamless organic grain tile */
+    uint8_t  grain_luma_lut[256];            /* 256 B  : interpolated Y -> granularity weight (0..255) */
+    uint8_t  tile_built_mode;                /* Cached grain_mode for grain_tile[] */
+    uint8_t  tile_valid;
+    uint16_t pad;
+} S1OpticsHeap;
+
+/* Default 9-point luminance granularity profiles modeled from andreavolpato/spektrafilm
+ * 3-sublayer Poisson-Binomial emulsion physics (Fast=3.0x, Med=1.0x, Slow=0.3x) + print S-curve. */
+static const uint8_t k_opt_grain_curves[3][9] = {
+    /* NEG (Color Negative: Portra / Gold / Vision3): fast-layer lower-midtone peak, smooth slow-layer highlight decay */
+    [OPT_GPROF_NEG]   = { 24u, 118u, 215u, 255u, 228u, 168u, 102u,  48u, 10u },
+    /* SLIDE (Color Reversal: Velvia / Provia / Ektachrome): dense shadow dye peak, ultra-clean bright highlights */
+    [OPT_GPROF_SLIDE] = { 32u, 185u, 255u, 210u, 140u,  76u,  32u,  10u,  0u },
+    /* PUSH (High-ISO / B&W Pushed: Tri-X / Portra 800+2): broad shadow+midtone silver granularity */
+    [OPT_GPROF_PUSH]  = { 42u, 160u, 240u, 255u, 248u, 205u, 142u,  76u, 22u },
+};
+
+static inline void s1_optics_set_defaults(S1OpticsParams *p) {
+    if (!p) return;
+    p->glow_mode     = OPT_GLOW_OFF;
+    p->glow_str      = 35u;
+    p->glow_rad      = OPT_RAD_MED;
+    p->glow_thr      = 60u;
+    p->grain_mode    = OPT_GRAIN_OFF;
+    p->grain_str     = 30u;
+    p->grain_profile = OPT_GPROF_NEG;
+    p->grain_chroma  = 0u;
+    for (uint32_t i = 0u; i < 9u; ++i)
+        p->grain_luma[i] = k_opt_grain_curves[OPT_GPROF_NEG][i];
+    p->reserved[0] = p->reserved[1] = p->reserved[2] = 0u;
+}
+
+static inline void s1_optics_clamp(S1OpticsParams *p) {
+    if (!p) return;
+    if (p->glow_mode >= OPT_GLOW_COUNT) p->glow_mode = OPT_GLOW_OFF;
+    if (p->glow_str > 100u)             p->glow_str  = 100u;
+    if (p->glow_rad >= OPT_RAD_COUNT)   p->glow_rad  = OPT_RAD_MED;
+    if (p->glow_thr > 100u)             p->glow_thr  = 100u;
+    if (p->grain_mode >= OPT_GRAIN_COUNT) p->grain_mode = OPT_GRAIN_OFF;
+    if (p->grain_str > 100u)            p->grain_str = 100u;
+    if (p->grain_profile >= OPT_GPROF_COUNT) p->grain_profile = OPT_GPROF_NEG;
+    p->grain_chroma = p->grain_chroma ? 1u : 0u;
+}
+
+static inline int s1_optics_glow_active(const S1OpticsParams *p) {
+    return (p && p->glow_mode != OPT_GLOW_OFF && p->glow_str > 0u) ? 1 : 0;
+}
+
+static inline int s1_optics_grain_active(const S1OpticsParams *p) {
+    return (p && p->grain_mode != OPT_GRAIN_OFF && p->grain_str > 0u) ? 1 : 0;
+}
+
+static inline int s1_optics_any_active(const S1OpticsParams *p) {
+    return (s1_optics_glow_active(p) || s1_optics_grain_active(p)) ? 1 : 0;
+}
+
+/* Interpolate active 9-point granularity curve into a 256-entry L1-hot lookup table. */
+static void s1_optics_build_grain_luma_lut(const S1OpticsParams *p, uint8_t lut[256]) {
+    const uint8_t *src = (p->grain_profile < 3u) ? k_opt_grain_curves[p->grain_profile] : p->grain_luma;
+    for (uint32_t y = 0u; y < 256u; ++y) {
+        uint32_t seg = y >> 5; /* 0..7 */
+        if (seg >= 8u) seg = 7u;
+        uint32_t frac = y & 31u;
+        uint32_t v0 = src[seg];
+        uint32_t v1 = src[seg + 1u];
+        uint32_t v  = (v0 * (32u - frac) + v1 * frac + 16u) >> 5;
+        if (y == 255u) v = src[8];
+        lut[y] = (uint8_t)(v > 255u ? 255u : v);
+    }
+}
+
+static inline uint32_t opt_lcg(uint32_t *st) {
+    *st = (*st) * 1664525u + 1013904223u;
+    return *st;
+}
+
+/* Synthesize a seamless 128x128 organic silver-halide grain tile (Gaussian + spatial blur +
+ * gentle low-frequency clumping matching spektrafilm's dye-cloud blur & micro-structure).
+ * Pure integer, zero-FPU, ~0.5 ms once when grain_mode changes. */
+static void s1_optics_prepare_grain(S1OpticsHeap *hp, const S1OpticsParams *p) {
+    if (!hp || !p) return;
+    s1_optics_build_grain_luma_lut(p, hp->grain_luma_lut);
+
+    if (hp->tile_valid && hp->tile_built_mode == p->grain_mode)
+        return;
+
+    /* Use glow_a/glow_b low slices as scratch (safe: runs before/after glow) */
+    int16_t *t0 = (int16_t *)hp->glow_a;
+    int16_t *t1 = (int16_t *)hp->glow_b;
+    uint32_t seed = 0x51A9F31Du ^ ((uint32_t)p->grain_mode * 0x9E3779B9u);
+
+    /* 1. Zero-mean CLT Gaussian base (sum of 4 uniform [-128..127] draws -> [-512..508]) */
+    for (uint32_t i = 0u; i < OPT_GRAIN_TILE_LEN; ++i) {
+        int32_t s = 0;
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t r = opt_lcg(&seed) >> 24;
+            s += (int32_t)r - 128;
+        }
+        t0[i] = (int16_t)s;
+    }
+
+    /* 2. Seamless wrap-around separable blur matching dye-cloud size:
+     *    Fine   : 1 pass [1, 6, 1] / 8  (crisp fine silver)
+     *    Medium : 1 pass [1, 2, 1] / 4  (classic 35mm ISO 400 organic clusters)
+     *    Coarse : 2 pass [1, 2, 1] / 4  (pushed / high-ISO chunky silver) */
+    uint32_t passes = (p->grain_mode == OPT_GRAIN_COARSE) ? 2u : 1u;
+    int fine = (p->grain_mode == OPT_GRAIN_FINE) ? 1 : 0;
+    for (uint32_t pass = 0u; pass < passes; ++pass) {
+        /* Horizontal */
+        for (uint32_t y = 0u; y < OPT_GRAIN_TILE_SZ; ++y) {
+            uint32_t row = y * OPT_GRAIN_TILE_SZ;
+            for (uint32_t x = 0u; x < OPT_GRAIN_TILE_SZ; ++x) {
+                int32_t l = t0[row + ((x - 1u) & OPT_GRAIN_TILE_MASK)];
+                int32_t c = t0[row + x];
+                int32_t r = t0[row + ((x + 1u) & OPT_GRAIN_TILE_MASK)];
+                t1[row + x] = (int16_t)(fine ? ((l + c * 6 + r + 4) >> 3) : ((l + c * 2 + r + 2) >> 2));
+            }
+        }
+        /* Vertical */
+        for (uint32_t y = 0u; y < OPT_GRAIN_TILE_SZ; ++y) {
+            uint32_t ru = ((y - 1u) & OPT_GRAIN_TILE_MASK) * OPT_GRAIN_TILE_SZ;
+            uint32_t rc = y * OPT_GRAIN_TILE_SZ;
+            uint32_t rd = ((y + 1u) & OPT_GRAIN_TILE_MASK) * OPT_GRAIN_TILE_SZ;
+            for (uint32_t x = 0u; x < OPT_GRAIN_TILE_SZ; ++x) {
+                int32_t u = t1[ru + x];
+                int32_t c = t1[rc + x];
+                int32_t d = t1[rd + x];
+                t0[rc + x] = (int16_t)(fine ? ((u + c * 6 + d + 4) >> 3) : ((u + c * 2 + d + 2) >> 2));
+            }
+        }
+    }
+
+    /* 3. Subtle low-frequency clumping modulation (~12% amplitude, matching spektrafilm micro-structure) */
+    for (uint32_t y = 0u; y < OPT_GRAIN_TILE_SZ; ++y) {
+        uint32_t row = y * OPT_GRAIN_TILE_SZ;
+        for (uint32_t x = 0u; x < OPT_GRAIN_TILE_SZ; ++x) {
+            /* 8x8 super-cell smooth wave via deterministic hash */
+            uint32_t h = ((x >> 3) * 73856093u) ^ ((y >> 3) * 19349663u) ^ 0x5F3759DFu;
+            int32_t mod = 256 + (int32_t)((h >> 24) & 63u) - 32; /* 0.875 .. 1.125 */
+            t0[row + x] = (int16_t)((t0[row + x] * mod) >> 8);
+        }
+    }
+
+    /* 4. Remove residual DC mean & normalize RMS to exact target sigma = 40.0 in int8 [-127..+127] */
+    int64_t sum = 0;
+    for (uint32_t i = 0u; i < OPT_GRAIN_TILE_LEN; ++i) sum += t0[i];
+    int32_t mean = (int32_t)(sum / (int64_t)OPT_GRAIN_TILE_LEN);
+
+    uint64_t sq = 0u;
+    for (uint32_t i = 0u; i < OPT_GRAIN_TILE_LEN; ++i) {
+        int32_t v = (int32_t)t0[i] - mean;
+        t0[i] = (int16_t)v;
+        sq += (uint64_t)(v * v);
+    }
+    uint32_t var = (uint32_t)(sq / OPT_GRAIN_TILE_LEN);
+    /* Integer sqrt(var) */
+    uint32_t rms = 1u;
+    if (var > 1u) {
+        uint32_t g = var >> 1;
+        for (uint32_t it = 0u; it < 16u && g > 0u; ++it) {
+            uint32_t ng = (g + var / g) >> 1;
+            if (ng >= g) break;
+            g = ng;
+        }
+        rms = g ? g : 1u;
+    }
+
+    for (uint32_t i = 0u; i < OPT_GRAIN_TILE_LEN; ++i) {
+        int32_t v = ((int32_t)t0[i] * 40) / (int32_t)rms;
+        if (v < -127) v = -127;
+        if (v >  127) v =  127;
+        hp->grain_tile[i] = (int8_t)v;
+    }
+    hp->tile_built_mode = p->grain_mode;
+    hp->tile_valid = 1u;
+}
+
+/* ============================================================================
+ * Stage 1: Dual-Scale 3-Pass Separable Box-Blur Glow / Halation Engine
+ * ============================================================================ */
+
+/* Pure-integer O(1)-per-pixel horizontal + vertical sliding-window box blur on uint16_t[gw*gh] */
+static void opt_box_blur_pass(uint16_t *src, uint16_t *tmp, uint32_t gw, uint32_t gh, uint32_t rad) {
+    if (rad == 0u || gw < 3u || gh < 3u) return;
+    if (rad >= gw) rad = gw - 1u;
+    if (rad >= gh) rad = gh - 1u;
+    uint32_t win = 2u * rad + 1u;
+    /* Reciprocal in Q16 to eliminate inner-loop division (ARMv7 Cortex-A9 has no fast IDIV!) */
+    uint32_t inv_q16 = (65536u + (win >> 1)) / win;
+
+    /* Horizontal: src -> tmp */
+    for (uint32_t y = 0u; y < gh; ++y) {
+        const uint16_t *srow = src + y * gw;
+        uint16_t       *drow = tmp + y * gw;
+        uint32_t acc = (uint32_t)srow[0] * (rad + 1u);
+        for (uint32_t k = 1u; k <= rad; ++k) acc += srow[k];
+        drow[0] = (uint16_t)((acc * inv_q16 + 32768u) >> 16);
+        for (uint32_t x = 1u; x < gw; ++x) {
+            uint32_t x_sub = (x > rad) ? (x - rad - 1u) : 0u;
+            uint32_t x_add = (x + rad < gw) ? (x + rad) : (gw - 1u);
+            acc = acc + srow[x_add] - srow[x_sub];
+            drow[x] = (uint16_t)((acc * inv_q16 + 32768u) >> 16);
+        }
+    }
+
+    /* Vertical: tmp -> src */
+    for (uint32_t x = 0u; x < gw; ++x) {
+        uint32_t acc = (uint32_t)tmp[x] * (rad + 1u);
+        for (uint32_t k = 1u; k <= rad; ++k) acc += tmp[k * gw + x];
+        src[x] = (uint16_t)((acc * inv_q16 + 32768u) >> 16);
+        for (uint32_t y = 1u; y < gh; ++y) {
+            uint32_t y_sub = (y > rad) ? (y - rad - 1u) : 0u;
+            uint32_t y_add = (y + rad < gh) ? (y + rad) : (gh - 1u);
+            acc = acc + tmp[y_add * gw + x] - tmp[y_sub * gw + x];
+            src[y * gw + x] = (uint16_t)((acc * inv_q16 + 32768u) >> 16);
+        }
+    }
+}
+
+typedef struct OptGlowDownJob {
+    const S1PhotoPass *pass;
+    uint16_t          *dst;
+    uint32_t           gw;
+    uint32_t           gh;
+    uint32_t           ds;
+    uint32_t           thr_y;    /* 0..240 */
+    uint32_t           inv_span; /* Q16 reciprocal of (255 - thr_y) */
+} OptGlowDownJob;
+
+static void opt_glow_down_chunk(void *ctx, uint32_t gy0, uint32_t gy1, uint32_t worker_idx) {
+    (void)worker_idx;
+    const OptGlowDownJob *j = (const OptGlowDownJob *)ctx;
+    const S1PhotoPass *pass = j->pass;
+    const uint32_t ds = j->ds;
+    const uint32_t w  = pass->w;
+    const uint32_t h  = pass->bake_h;
+    const uint32_t ys = pass->y_stride;
+    const uint8_t *ybase = (const uint8_t *)s1_bake_va(pass->y_va);
+
+    for (uint32_t gy = gy0; gy < gy1; ++gy) {
+        uint32_t fy0 = gy * ds;
+        uint32_t fy1 = fy0 + ds;
+        if (fy1 > h) fy1 = h;
+        uint32_t sy_step = (ds >= 4u) ? (ds >> 1) : 1u; /* 2x2 sub-block sample inside each ds x ds cell */
+        uint16_t *out = j->dst + gy * j->gw;
+
+        if (pass->y_cached) {
+            for (uint32_t fy = fy0; fy < fy1; fy += sy_step)
+                s1_bake_dcache_clean_inv_nodsb(pass->y_va + fy * ys, pass->row_span);
+            s1_bake_dsb();
+        }
+
+        for (uint32_t gx = 0u; gx < j->gw; ++gx) {
+            uint32_t fx0 = gx * ds;
+            uint32_t fx1 = fx0 + ds;
+            if (fx1 > w) fx1 = w;
+            uint32_t peak = 0u, acc = 0u, cnt = 0u;
+            for (uint32_t fy = fy0; fy < fy1; fy += sy_step) {
+                const uint8_t *row = ybase + fy * ys;
+                for (uint32_t fx = fx0; fx < fx1; fx += sy_step) {
+                    uint32_t v = row[fx];
+                    if (v > peak) peak = v;
+                    acc += v;
+                    cnt++;
+                }
+            }
+            /* Mix 65% avg + 35% peak so small specular pinpoints (streetlights) don't vanish! */
+            uint32_t avg = cnt ? (acc / cnt) : 0u;
+            uint32_t yv  = (avg * 166u + peak * 90u) >> 8;
+            if (yv <= j->thr_y) {
+                out[gx] = 0u;
+            } else {
+                /* Soft-knee quadratic response in Q12 (0..4080 -> 16x uint32_t headroom in box blur!) */
+                uint32_t norm = ((yv - j->thr_y) * j->inv_span) >> 8; /* 0..255 */
+                if (norm > 255u) norm = 255u;
+                out[gx] = (uint16_t)((norm * norm) >> 4); /* 0..4064 */
+            }
+        }
+    }
+}
+
+typedef struct OptGlowApplyJob {
+    const S1PhotoPass *pass;
+    const uint16_t    *glow; /* 0..65025 */
+    uint32_t           gw;
+    uint32_t           gh;
+    uint32_t           ds;
+    uint32_t           inv_ds_q16;
+    uint32_t           mist_q8; /* 0..256 */
+    uint32_t           hal_q8;  /* 0..256 */
+} OptGlowApplyJob;
+
+static void opt_glow_apply_chunk(void *ctx, uint32_t y0, uint32_t y1, uint32_t worker_idx) {
+    (void)worker_idx;
+    const OptGlowApplyJob *j = (const OptGlowApplyJob *)ctx;
+    const S1PhotoPass *pass  = j->pass;
+    const uint32_t w   = pass->w;
+    const uint32_t ys  = pass->y_stride;
+    const uint32_t cs  = pass->c_stride;
+    const uint32_t gw  = j->gw;
+    const uint32_t gh  = j->gh;
+    const uint32_t inv = j->inv_ds_q16;
+    const uint32_t mist_q8 = j->mist_q8;
+    const uint32_t hal_q8  = j->hal_q8;
+    const uint32_t tot_y_q8 = mist_q8 + ((hal_q8 * 140u) >> 8);
+    const int is_nv16 = pass->is_nv16 ? 1 : 0;
+
+    if (pass->y_cached) {
+        for (uint32_t y = y0; y < y1; ++y)
+            s1_bake_dcache_clean_inv_nodsb(pass->y_va + y * ys, pass->row_span);
+    }
+    if (hal_q8 > 0u && pass->c_cached) {
+        uint32_t cy0 = is_nv16 ? y0 : (y0 >> 1);
+        uint32_t cy1 = is_nv16 ? y1 : ((y1 + 1u) >> 1);
+        for (uint32_t cy = cy0; cy < cy1; ++cy)
+            s1_bake_dcache_clean_inv_nodsb(pass->c_va + cy * cs, pass->row_span);
+    }
+    if (pass->y_cached || (hal_q8 > 0u && pass->c_cached))
+        s1_bake_dsb();
+
+    for (uint32_t y = y0; y < y1; ++y) {
+        uint32_t fy_q8 = ((y * inv) >> 8); /* 0 .. (gh-1)*256 */
+        uint32_t gy0 = fy_q8 >> 8;
+        uint32_t wy1 = fy_q8 & 255u;
+        if (gy0 + 1u >= gh) { gy0 = (gh >= 2u) ? (gh - 2u) : 0u; wy1 = 256u; }
+        uint32_t wy0 = 256u - wy1;
+        const uint16_t *gr0 = j->glow + gy0 * gw;
+        const uint16_t *gr1 = j->glow + (gy0 + (gh >= 2u ? 1u : 0u)) * gw;
+
+        uint8_t *yp = (uint8_t *)s1_bake_va(pass->y_va + y * ys);
+        int do_c = (hal_q8 > 0u && (is_nv16 || ((y & 1u) == 0u))) ? 1 : 0;
+        int8_t *cp = do_c ? (int8_t *)s1_bake_va(pass->c_va + (is_nv16 ? y : (y >> 1)) * cs) : 0;
+
+        for (uint32_t x = 0u; x + 1u < w; x += 2u) {
+            uint32_t fx_q8 = ((x * inv) >> 8);
+            uint32_t gx0 = fx_q8 >> 8;
+            uint32_t wx1 = fx_q8 & 255u;
+            if (gx0 + 1u >= gw) { gx0 = (gw >= 2u) ? (gw - 2u) : 0u; wx1 = 256u; }
+            uint32_t wx0 = 256u - wx1;
+            uint32_t gx1 = gx0 + (gw >= 2u ? 1u : 0u);
+
+            uint32_t top = (gr0[gx0] * wx0 + gr0[gx1] * wx1) >> 8;
+            uint32_t bot = (gr1[gx0] * wx0 + gr1[gx1] * wx1) >> 8;
+            uint32_t g8  = ((top * wy0 + bot * wy1) >> 12); /* Q12 -> 0..255 */
+            if (g8 > 255u) g8 = 255u;
+            if (g8 == 0u) continue;
+
+            /* Screen blend for Y (prevents harsh highlight clipping!) */
+            uint32_t g_y = (g8 * tot_y_q8) >> 8;
+            if (g_y > 255u) g_y = 255u;
+            if (g_y > 0u) {
+                uint32_t s0 = yp[x], s1 = yp[x + 1u];
+                uint32_t o0 = s0 + ((g_y * (255u - s0)) >> 8);
+                uint32_t o1 = s1 + ((g_y * (255u - s1)) >> 8);
+                yp[x]      = (uint8_t)(o0 > 255u ? 255u : o0);
+                yp[x + 1u] = (uint8_t)(o1 > 255u ? 255u : o1);
+            }
+
+            /* Film Halation warm amber-red back-reflection in signed Cb/Cr (DC-S1 NV16/NV12 format) */
+            if (do_c) {
+                uint32_t gh8 = (g8 * hal_q8) >> 8;
+                if (gh8 > 0u) {
+                    /* Signed Cb/Cr: warm red-orange pushes Cr strongly +, Cb moderately - */
+                    int32_t cb = (int32_t)cp[x]     - (int32_t)((gh8 * 44u) >> 8);
+                    int32_t cr = (int32_t)cp[x + 1u] + (int32_t)((gh8 * 92u) >> 8);
+                    if (cb < -128) cb = -128;
+                    if (cb >  127) cb =  127;
+                    if (cr < -128) cr = -128;
+                    if (cr >  127) cr =  127;
+                    cp[x]      = (int8_t)cb;
+                    cp[x + 1u] = (int8_t)cr;
+                }
+            }
+        }
+    }
+
+    if (pass->y_cached) {
+        for (uint32_t y = y0; y < y1; ++y)
+            s1_bake_dcache_clean_nodsb(pass->y_va + y * ys, pass->row_span);
+    }
+    if (hal_q8 > 0u && pass->c_cached) {
+        uint32_t cy0 = is_nv16 ? y0 : (y0 >> 1);
+        uint32_t cy1 = is_nv16 ? y1 : ((y1 + 1u) >> 1);
+        for (uint32_t cy = cy0; cy < cy1; ++cy)
+            s1_bake_dcache_clean_nodsb(pass->c_va + cy * cs, pass->row_span);
+    }
+    if (pass->y_cached || (hal_q8 > 0u && pass->c_cached))
+        s1_bake_dsb();
+}
+
+static void s1_optics_apply_glow(S1SmpPool *smp, const S1SdkApi *api,
+                                 S1PhotoPass *pass, S1OpticsHeap *hp,
+                                 const S1OpticsParams *p, int single_core) {
+    if (!pass || !hp || !s1_optics_glow_active(p)) return;
+    if (pass->decimated || pass->w < 64u || pass->bake_h < 64u) return;
+
+    /* Dynamic downscale so gw * gh <= OPT_GLOW_MAX_PIXELS across 160x120 .. 12000x8000! */
+    uint32_t ds = 2u;
+    while ((((pass->w + ds - 1u) / ds) * ((pass->bake_h + ds - 1u) / ds)) > OPT_GLOW_MAX_PIXELS)
+        ds++;
+    uint32_t gw = (pass->w + ds - 1u) / ds;
+    uint32_t gh = (pass->bake_h + ds - 1u) / ds;
+    if (gw < 8u || gh < 8u) return;
+
+    /* Highlight threshold: glow_thr 0..100 -> Y threshold 80..235 */
+    uint32_t thr_y = 80u + ((uint32_t)p->glow_thr * 155u) / 100u;
+    if (thr_y > 240u) thr_y = 240u;
+    uint32_t span = 255u - thr_y;
+    uint32_t inv_span = (65536u + (span >> 1)) / span;
+
+    OptGlowDownJob dj = { pass, hp->glow_a, gw, gh, ds, thr_y, inv_span };
+    if (single_core || !smp || gh < 96u)
+        opt_glow_down_chunk(&dj, 0u, gh, 0u);
+    else
+        s1_smp_pool_run(smp, api, gh, 32u, 96u, opt_glow_down_chunk, &dj);
+
+    /* Dual-scale multi-bounce PSF (core + wide tail, matching spektrafilm diffusion/halation)
+     * Scale radius proportionally to gw so 640px thumbnails & 6000px stills look identical! */
+    static const uint32_t k_rad_permille[3] = { 7u, 14u, 24u }; /* Core radius as 1/1000 of width */
+    uint32_t r_core = (gw * k_rad_permille[p->glow_rad] + 500u) / 1000u;
+    if (r_core < 1u) r_core = 1u;
+    if (r_core > 24u) r_core = 24u;
+    uint32_t r_wide = (r_core * 25u + 5u) / 10u; /* 2.5x wider exponential-like bounce tail */
+    if (r_wide > 48u) r_wide = 48u;
+
+    /* Pass A: Tight core (2 box passes) -> stash in glow_core[] (Q12 -> 8-bit) */
+    opt_box_blur_pass(hp->glow_a, hp->glow_b, gw, gh, r_core);
+    opt_box_blur_pass(hp->glow_a, hp->glow_b, gw, gh, r_core);
+    uint32_t npix = gw * gh;
+    for (uint32_t i = 0u; i < npix; ++i) {
+        uint32_t c8 = hp->glow_a[i] >> 4;
+        hp->glow_core[i] = (uint8_t)(c8 > 255u ? 255u : c8);
+    }
+
+    /* Pass B: Wide tail (2 wider box passes on top of core -> smooth multi-bounce decay) */
+    opt_box_blur_pass(hp->glow_a, hp->glow_b, gw, gh, r_wide);
+    opt_box_blur_pass(hp->glow_a, hp->glow_b, gw, gh, r_wide);
+
+    /* Blend 55% tight core + 45% wide tail back into glow_a[] (Q12) */
+    for (uint32_t i = 0u; i < npix; ++i) {
+        uint32_t c12 = ((uint32_t)hp->glow_core[i]) << 4;
+        uint32_t w12 = hp->glow_a[i];
+        hp->glow_a[i] = (uint16_t)((c12 * 141u + w12 * 115u) >> 8);
+    }
+
+    /* Strength mapping */
+    uint32_t str_q8 = ((uint32_t)p->glow_str * 256u + 50u) / 100u;
+    uint32_t mist_q8 = (p->glow_mode == OPT_GLOW_MIST || p->glow_mode == OPT_GLOW_BOTH) ? str_q8 : 0u;
+    uint32_t hal_q8  = (p->glow_mode == OPT_GLOW_HALATION || p->glow_mode == OPT_GLOW_BOTH) ? str_q8 : 0u;
+
+    OptGlowApplyJob aj = {
+        pass, hp->glow_a, gw, gh, ds, (65536u + (ds >> 1)) / ds, mist_q8, hal_q8
+    };
+    if (single_core || !smp || pass->bake_h < 512u)
+        opt_glow_apply_chunk(&aj, 0u, pass->bake_h, 0u);
+    else
+        s1_smp_pool_run(smp, api, pass->bake_h, 64u, 512u, opt_glow_apply_chunk, &aj);
+
+    pass->modified = 1u;
+}
+
+/* ============================================================================
+ * Stage 3: Analog Film Grain (spektrafilm luminance-weighted organic tile)
+ * ============================================================================ */
+
+typedef struct OptGrainJob {
+    const S1PhotoPass *pass;
+    const S1PhotoSlice *sl;
+    const int8_t      *tile;     /* 128x128 organic grain tile */
+    const uint8_t     *luma_lut; /* 256-entry Y -> weight (0..255) */
+    uint32_t           amp_q8;   /* Peak delta amplitude in Q8 */
+    uint32_t           chroma;   /* 0=Mono, 1=Subtle dye-cloud chroma (Cb > Cr) */
+    uint32_t           seed;     /* Unique per-shot hash */
+    uint32_t           scale_sh; /* 0 for full-res, 1 for coarse zoom */
+} OptGrainJob;
+
+static inline int8_t opt_sample_tile_dihedral(const int8_t *tile, uint32_t px, uint32_t py, uint32_t seed) {
+    /* Per-128x128-cell dihedral transform (8 orientations + random offset) -> zero visible tiling! */
+    uint32_t cx = px >> 7;
+    uint32_t cy = py >> 7;
+    uint32_t h  = (cx * 374761393u) ^ (cy * 668265263u) ^ seed;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    uint32_t lx = (px + (h >> 16)) & OPT_GRAIN_TILE_MASK;
+    uint32_t ly = (py + (h >> 24)) & OPT_GRAIN_TILE_MASK;
+    uint32_t ori = (h >> 8) & 7u;
+    if (ori & 1u) lx = OPT_GRAIN_TILE_MASK - lx;
+    if (ori & 2u) ly = OPT_GRAIN_TILE_MASK - ly;
+    if (ori & 4u) { uint32_t t = lx; lx = ly; ly = t; }
+    return tile[(ly << 7) | lx];
+}
+
+static void opt_grain_chunk(void *ctx, uint32_t r0, uint32_t r1, uint32_t worker_idx) {
+    (void)worker_idx;
+    const OptGrainJob  *j    = (const OptGrainJob *)ctx;
+    const S1PhotoPass  *pass = j->pass;
+    const S1PhotoSlice *sl   = j->sl;
+    const uint32_t w  = pass->w;
+    const uint32_t ys = sl->ys;
+    const uint32_t cs = sl->cs;
+    const int is_nv16 = pass->is_nv16 ? 1 : 0;
+    const uint32_t amp = j->amp_q8;
+    const uint32_t seed = j->seed;
+    const uint32_t seed_c = seed ^ 0xA53C9E17u;
+    const int8_t  *tile = j->tile;
+    const uint8_t *wlut = j->luma_lut;
+
+    if (pass->y_cached) {
+        for (uint32_t r = r0; r < r1; ++r)
+            s1_bake_dcache_clean_inv_nodsb(sl->y_va + r * ys, pass->row_span);
+    }
+    if (j->chroma && pass->c_cached) {
+        uint32_t cr0 = is_nv16 ? r0 : (r0 >> 1);
+        uint32_t cr1 = is_nv16 ? r1 : ((r1 + 1u) >> 1);
+        for (uint32_t cr = cr0; cr < cr1; ++cr)
+            s1_bake_dcache_clean_inv_nodsb(sl->c_va + cr * cs, pass->row_span);
+    }
+    if (pass->y_cached || (j->chroma && pass->c_cached))
+        s1_bake_dsb();
+
+    for (uint32_t r = r0; r < r1; ++r) {
+        uint32_t phys_y = sl->phys_row0 + r * sl->phys_step;
+        uint8_t *yp = (uint8_t *)s1_bake_va(sl->y_va + r * ys);
+        int do_c = (j->chroma && (is_nv16 || ((r & 1u) == 0u))) ? 1 : 0;
+        int8_t *cp = do_c ? (int8_t *)s1_bake_va(sl->c_va + (is_nv16 ? r : (r >> 1)) * cs) : 0;
+
+        /* Process in 128-px horizontal tile runs so dihedral hash computes ONCE per 128 pixels! */
+        uint32_t cy = phys_y >> 7;
+        for (uint32_t x0 = 0u; x0 < w; x0 += 128u) {
+            uint32_t x1 = x0 + 128u;
+            if (x1 > w) x1 = w;
+            uint32_t cx = x0 >> 7;
+            uint32_t h  = (cx * 374761393u) ^ (cy * 668265263u) ^ seed;
+            h = (h ^ (h >> 13)) * 1274126177u;
+            uint32_t ox = (h >> 16) & OPT_GRAIN_TILE_MASK;
+            uint32_t oy = (h >> 24) & OPT_GRAIN_TILE_MASK;
+            uint32_t ori = (h >> 8) & 7u;
+
+            uint32_t ty_base = (phys_y + oy) & OPT_GRAIN_TILE_MASK;
+            if (ori & 2u) ty_base = OPT_GRAIN_TILE_MASK - ty_base;
+
+            for (uint32_t x = x0; x + 1u < x1; x += 2u) {
+                uint32_t lx0 = (x + ox) & OPT_GRAIN_TILE_MASK;
+                uint32_t lx1 = (x + 1u + ox) & OPT_GRAIN_TILE_MASK;
+                if (ori & 1u) { lx0 = OPT_GRAIN_TILE_MASK - lx0; lx1 = OPT_GRAIN_TILE_MASK - lx1; }
+                int32_t n0 = (ori & 4u) ? (int32_t)tile[(lx0 << 7) | ty_base] : (int32_t)tile[(ty_base << 7) | lx0];
+                int32_t n1 = (ori & 4u) ? (int32_t)tile[(lx1 << 7) | ty_base] : (int32_t)tile[(ty_base << 7) | lx1];
+
+                uint32_t y0 = yp[x], y1 = yp[x + 1u];
+                int32_t d0 = (n0 * (int32_t)wlut[y0] * (int32_t)amp) >> 16;
+                int32_t d1 = (n1 * (int32_t)wlut[y1] * (int32_t)amp) >> 16;
+                int32_t o0 = (int32_t)y0 + d0;
+                int32_t o1 = (int32_t)y1 + d1;
+                if (o0 < 0) o0 = 0; else if (o0 > 255) o0 = 255;
+                if (o1 < 0) o1 = 0; else if (o1 > 255) o1 = 255;
+                yp[x]      = (uint8_t)o0;
+                yp[x + 1u] = (uint8_t)o1;
+
+                if (do_c) {
+                    /* Subtle dye-cloud chroma grain (Cb 1.6x Cr matching spektrafilm B/Y 3x grain area) */
+                    int32_t nc = (int32_t)opt_sample_tile_dihedral(tile, x >> 1, phys_y, seed_c);
+                    uint32_t wc = wlut[(y0 + y1) >> 1];
+                    int32_t dcb = (nc * (int32_t)wc * (int32_t)amp) >> 18;
+                    int32_t dcr = (-nc * (int32_t)wc * (int32_t)amp) >> 19;
+                    int32_t cb = (int32_t)cp[x]      + dcb;
+                    int32_t cr = (int32_t)cp[x + 1u] + dcr;
+                    if (cb < -128) cb = -128; else if (cb > 127) cb = 127;
+                    if (cr < -128) cr = -128; else if (cr > 127) cr = 127;
+                    cp[x]      = (int8_t)cb;
+                    cp[x + 1u] = (int8_t)cr;
+                }
+            }
+        }
+    }
+
+    if (pass->y_cached) {
+        for (uint32_t r = r0; r < r1; ++r)
+            s1_bake_dcache_clean_nodsb(sl->y_va + r * ys, pass->row_span);
+    }
+    if (j->chroma && pass->c_cached) {
+        uint32_t cr0 = is_nv16 ? r0 : (r0 >> 1);
+        uint32_t cr1 = is_nv16 ? r1 : ((r1 + 1u) >> 1);
+        for (uint32_t cr = cr0; cr < cr1; ++cr)
+            s1_bake_dcache_clean_nodsb(sl->c_va + cr * cs, pass->row_span);
+    }
+    if (pass->y_cached || (j->chroma && pass->c_cached))
+        s1_bake_dsb();
+}
+
+static void s1_optics_apply_grain(S1SmpPool *smp, const S1SdkApi *api,
+                                  S1PhotoPass *pass, S1OpticsHeap *hp,
+                                  const S1OpticsParams *p, uint32_t shot_seed, int single_core) {
+    if (!pass || !hp || !s1_optics_grain_active(p)) return;
+    /* Only rebuild grain_tile / luma_lut if not already prepared by lut_apply_all(),
+     * keeping CH0 & CH1 photo lanes 100% read-only on hp->grain_tile & hp->grain_luma_lut! */
+    if (!hp->tile_valid || hp->tile_built_mode != p->grain_mode)
+        s1_optics_prepare_grain(hp, p);
+
+    /* Amplitude calibration: tile sigma=40, max luma_w=255 -> at str=100, peak sigma ~ 15..24 LSB */
+    static const uint32_t k_mode_gain[4] = { 0u, 80u, 118u, 160u };
+    uint32_t amp_q8 = (k_mode_gain[p->grain_mode] * (uint32_t)p->grain_str + 50u) / 100u;
+    if (amp_q8 == 0u) return;
+
+    /* Scale grain gently down on tiny thumbnails so 640px grid previews don't look overly crunchy */
+    if (pass->w < 1024u)
+        amp_q8 = (amp_q8 * 170u) >> 8;
+
+    for (uint32_t s = 0u; s < pass->slice_count; ++s) {
+        const S1PhotoSlice *sl = &pass->slices[s];
+        if (sl->h == 0u) continue;
+        OptGrainJob gj = {
+            pass, sl, hp->grain_tile, hp->grain_luma_lut,
+            amp_q8, p->grain_chroma, shot_seed ^ (s * 0x9E3779B9u), 0u
+        };
+        if (single_core || !smp || sl->h < 256u)
+            opt_grain_chunk(&gj, 0u, sl->h, 0u);
+        else
+            s1_smp_pool_run(smp, api, sl->h, 64u, 256u, opt_grain_chunk, &gj);
+    }
+    pass->modified = 1u;
+}
+
+#endif /* S1_LUT_OPTICS_H */

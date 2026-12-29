@@ -23,6 +23,7 @@ typedef int32_t S1PhotoHandle;
 #define S1_PHOTO_FLAG_NV12           (1u << 1) /* Can bake NV12 (4:2:0) full frames */
 #define S1_PHOTO_FLAG_NO_DAG_SERIAL  (1u << 2) /* Does not mutate Main YUV in place; skip DAG serialize */
 #define S1_PHOTO_FLAG_HIGHRES_JPEG   (1u << 3) /* Supports 96MP/48MP High-Res XL/LL JPEG layouts */
+#define S1_PHOTO_FLAG_FULL_FRAME     (1u << 4) /* Needs contiguous full frame (2D spatial glow): skip decimated Pass-1 */
 
 /* Single contiguous or strided YUV slice to process in-place */
 typedef struct S1PhotoSlice {

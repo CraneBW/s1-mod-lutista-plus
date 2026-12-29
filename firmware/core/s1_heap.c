@@ -29,7 +29,7 @@ typedef struct {
 } S1HeapAllocRec;
 
 #ifdef S1_HOST_TEST
-static uint8_t s_host_heap_mem[2u * 1024u * 1024u] __attribute__((aligned(64)));
+static uint8_t s_host_heap_mem[3u * 1024u * 1024u] __attribute__((aligned(64)));
 #endif
 
 static S1HeapSpan     s_free_spans[S1_HEAP_MAX_FREE];

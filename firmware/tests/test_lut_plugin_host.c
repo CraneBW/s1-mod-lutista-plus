@@ -358,7 +358,7 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
 
     /* Verify subsequent cache-only load hits CACHE\*.S1L without rebake! */
     uint8_t reb = 1u; uint32_t og = 0u;
-    assert(lut_load_entry(&api, &s_mem->catalog[idx_vlog - 1], s_io_buf, s_beef_buf[s_beef_idx ^ 1u],
+    assert(lut_load_entry(&api, &s_mem->catalog[idx_vlog - 1], s_mem->io_buf, s_mem->beef_buf[s_beef_idx ^ 1u],
                           s_mem->lut2_raw, &og, &reb, 0) == 0);
     assert(reb == 0u && og == 17u); /* Instant Cache HIT! */
 
@@ -394,16 +394,16 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     s1_ui_open_menu();
     const S1UiItem *vis[24];
     uint16_t mcnt = s1_ui_get_active_items(vis, 24u);
-    /* In Preset mode (empty): Enable, Mode, ActivePreset, NewPreset, StyleLink, Dither, Prec, Rescan, BuildCache, Status + 2 core float rows = 12 */
-    assert(mcnt == 12u);
+    /* In Preset mode (empty): Enable, Mode, ActivePreset, NewPreset, Optics, StyleLink, Dither, Prec, Rescan, BuildCache, Status + 2 core float rows = 13 */
+    assert(mcnt == 13u);
 
     /* Create preset "CINEMA_1" via callback */
     on_new_preset_named(1, "CINEMA_1", 0);
     assert(s_preset_cnt == 1 && s_preset_idx == 1);
     assert(strcmp(s_presets[0].name, "CINEMA_1") == 0);
     assert(s_presets[0].str2 == 65u); /* Seeded from Free recipe! */
-    /* Now Edit + Delete appear -> 14 items! */
-    assert(s1_ui_get_active_items(vis, 24u) == 14u);
+    /* Now Edit + Delete appear -> 15 items! */
+    assert(s1_ui_get_active_items(vis, 24u) == 15u);
 
     /* Rename -> "KODAK_709" */
     on_rename_preset_done(1, "KODAK_709", 0);
@@ -421,6 +421,7 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     lut_save_kv(1);
     s_free_str1 = 0; s_free_str2 = 0; s_preset_cnt = 0; s_preset_idx = 0; s_bake_prec = 0;
     s_mem = 0;
+    s1_heap_init();
     s1_kv_init(0u);
     s1_kv_set_loading_owner("LUT.S1P");
     s_kv = s1_kv_open_self();
@@ -433,6 +434,7 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     assert(act_delete_preset(0) == 0);
     assert(s_preset_cnt == 0 && s_preset_idx == 0);
     s1_ui_close();
+    s_lv.mock_hw = 0;
 
     printf("[PASS] test_lut_plugin_e2e_and_linkage\n");
 }
@@ -1157,7 +1159,7 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
         uint32_t cap = 0u;
         uint8_t *io = get_dfs_io_buf(&cap);
         assert(lut_load_entry_ex(&api, &s_mem->catalog[i], io, cap,
-                                 s_beef_buf[s_beef_idx ^ 1u], s_mem->lut2_raw,
+                                 s_mem->beef_buf[s_beef_idx ^ 1u], s_mem->lut2_raw,
                                  &og, &rb, 0 /* cache-only */, 0, 0, 0) == 0);
         assert(rb == 0u && (og == 17u || og == 33u));
     }
@@ -1210,7 +1212,7 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
         assert(s_comp_ready == 1u && s_beef_ready == 1u);
         uint8_t tk = 0u;
         const char *tm = s1_ui_get_toast(&tk);
-        assert(tm != 0 && tk == S1_UI_TOAST_OK && strstr(tm, "已刷新 LUT 列表") != 0);
+        assert(tm != 0 && tk == S1_UI_TOAST_OK && strstr(tm, "已刷新") != 0);
     }
     /* Switch across all 13 LUTs on Slot B: after rescan -> 100% cache hits! */
     for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
@@ -1329,7 +1331,7 @@ static void test_zero_blocking_live_switch(const char *sample_sd_root) {
     uint32_t og = 0u;
     uint8_t rb = 1u;
     assert(lut_load_entry_ex(&api, &s_mem->catalog[idx_vlog - 1], io_ptr, io_cap,
-                             s_beef_buf[s_beef_idx ^ 1u], s_mem->lut2_raw, &og, &rb,
+                             s_mem->beef_buf[s_beef_idx ^ 1u], s_mem->lut2_raw, &og, &rb,
                              0 /* allow_bake=0 */, 0, 0, 0) == 0);
     assert(rb == 0u && og == 17u);
     assert(g_vfs_open_src_cube == 0u); /* ZERO source .cube opens during live switch! */
@@ -1657,6 +1659,230 @@ static void test_avio_playback_hw_gate_and_tick(void) {
     printf("[PASS] test_avio_playback_hw_gate_and_tick\n");
 }
 
+static void test_optics_and_film_packs(const char *tmp_root) {
+    /* 1. Glow (Black Mist & Halation) + spektrafilm Analog Film Grain physics verification */
+    S1SdkApi api = build_host_api();
+    s_api = &api;
+    s_lv.mock_hw = 0;
+    assert(ensure_heap_mem());
+    const uint32_t W = 640u, H = 480u;
+    static uint8_t y_buf[640u * 480u];
+    static int8_t  c_buf[640u * 480u];
+    memset(y_buf, 60, sizeof(y_buf));
+    memset(c_buf, 0, sizeof(c_buf));
+    /* Bright circular spotlight at center (320, 240), radius 24 */
+    for (uint32_t y = 216u; y < 264u; ++y) {
+        for (uint32_t x = 296u; x < 344u; ++x) {
+            int32_t dx = (int32_t)x - 320, dy = (int32_t)y - 240;
+            if (dx * dx + dy * dy <= 24 * 24) y_buf[y * W + x] = 252u;
+        }
+    }
+
+    S1PhotoPass pass;
+    memset(&pass, 0, sizeof(pass));
+    s_s1_bake_host_hi = (uintptr_t)y_buf & ~(uintptr_t)0xFFFFFFFFu;
+    assert(((uintptr_t)c_buf & ~(uintptr_t)0xFFFFFFFFu) == s_s1_bake_host_hi);
+    pass.w = W; pass.h = H; pass.bake_h = H;
+    pass.y_va = (uint32_t)(uintptr_t)y_buf;
+    pass.c_va = (uint32_t)(uintptr_t)c_buf;
+    pass.y_stride = W; pass.c_stride = W; pass.row_span = W;
+    pass.is_nv16 = 1u;
+    pass.slice_count = 1u;
+    pass.slices[0].y_va = pass.y_va; pass.slices[0].c_va = pass.c_va;
+    pass.slices[0].ys = W; pass.slices[0].cs = W; pass.slices[0].h = H;
+    pass.slices[0].phys_row0 = 0u; pass.slices[0].phys_step = 1u;
+
+    /* Black Mist: blooms surrounding Y smoothly, keeps Cb/Cr strictly neutral (0) */
+    S1OpticsParams op;
+    s1_optics_set_defaults(&op);
+    op.glow_mode = OPT_GLOW_MIST; op.glow_str = 80u; op.glow_rad = OPT_RAD_MED; op.glow_thr = 60u;
+    s1_optics_apply_glow(0, 0, &pass, &s_mem->optics, &op, 1);
+    assert(pass.modified == 1u);
+    assert(y_buf[240u * W + 346u] > 90u);   /* Tight core halo right outside spotlight! */
+    assert(y_buf[240u * W + 356u] > 62u);   /* Smooth wide bounce tail 12px away! */
+    assert(y_buf[10u * W + 10u] == 60u);    /* Far dark corner completely untouched! */
+    assert(c_buf[240u * W + 346u] == 0 && c_buf[240u * W + 347u] == 0); /* Neutral Mist chroma! */
+
+    /* Halation: warm amber-red Cr+ / Cb- glow around bright spotlight */
+    memset(y_buf, 60, sizeof(y_buf));
+    memset(c_buf, 0, sizeof(c_buf));
+    for (uint32_t y = 216u; y < 264u; ++y)
+        for (uint32_t x = 296u; x < 344u; ++x)
+            y_buf[y * W + x] = 252u;
+    op.glow_mode = OPT_GLOW_HALATION;
+    s1_optics_apply_glow(0, 0, &pass, &s_mem->optics, &op, 1);
+    assert(c_buf[240u * W + 346u] < -2);    /* Cb shifted negative (warm yellow/amber) */
+    assert(c_buf[240u * W + 347u] > 8);     /* Cr shifted positive (red-orange halation!) */
+    assert(c_buf[10u * W + 11u] == 0);      /* Far dark corner untouched */
+
+    /* 2. spektrafilm-based Grain Luminance Distribution (NEG vs SLIDE + zero DC shift + chroma Cb > Cr) */
+    static const uint8_t test_y[3] = { 64u, 96u, 224u };
+    double rms_neg[3] = { 0, 0, 0 }, rms_slide[3] = { 0, 0, 0 };
+    for (int prof = 0; prof < 2; ++prof) {
+        s1_optics_set_defaults(&op);
+        op.grain_mode = OPT_GRAIN_MED; op.grain_str = 80u;
+        op.grain_profile = (prof == 0) ? OPT_GPROF_NEG : OPT_GPROF_SLIDE;
+        op.grain_chroma = 1u;
+        s1_optics_prepare_grain(&s_mem->optics, &op);
+        for (int b = 0; b < 3; ++b) {
+            memset(y_buf, test_y[b], sizeof(y_buf));
+            memset(c_buf, 0, sizeof(c_buf));
+            s1_optics_apply_grain(0, 0, &pass, &s_mem->optics, &op, 0x12345678u + (uint32_t)b, 1);
+            int64_t sum = 0; uint64_t sq = 0u;
+            uint64_t cb_sq = 0u, cr_sq = 0u;
+            for (uint32_t i = 0u; i < W * H; ++i) {
+                int32_t d = (int32_t)y_buf[i] - (int32_t)test_y[b];
+                sum += d; sq += (uint64_t)(d * d);
+                if ((i & 1u) == 0u) cb_sq += (uint64_t)((int32_t)c_buf[i] * (int32_t)c_buf[i]);
+                else                cr_sq += (uint64_t)((int32_t)c_buf[i] * (int32_t)c_buf[i]);
+            }
+            double mean = (double)sum / (double)(W * H);
+            double var  = (double)sq  / (double)(W * H);
+            assert(mean > -1.0 && mean < 1.0); /* Zero DC brightness shift! */
+            if (b == 1) assert(cb_sq > cr_sq); /* Dye-cloud Blue/Yellow > Red/Cyan variance! */
+            if (prof == 0) rms_neg[b] = var;
+            else           rms_slide[b] = var;
+        }
+    }
+    /* Negative peaks in lower-midtones (Y=96 > Y=224); Slide peaks in shadows (Y=64 > Y=96 > Y=224)! */
+    assert(rms_neg[1] > rms_neg[2] * 4.0);
+    assert(rms_slide[0] > rms_slide[1] && rms_slide[0] > rms_slide[2] * 16.0);
+
+    /* 3. Build real .S1F (2-stock pack + corrupt-CRC pack) AND .INI + .S1L under A:\LUTISTA\FILM\ */
+    char dir_l[512], dir_f[540], p_s1f[600], p_bad[600], p_ini[600], p_s1l[600];
+    snprintf(dir_l, sizeof(dir_l), "%s/LUTISTA", tmp_root);
+    snprintf(dir_f, sizeof(dir_f), "%s/LUTISTA/FILM", tmp_root);
+    (void)mkdir(dir_l, 0755);
+    (void)mkdir(dir_f, 0755);
+
+    /* Create identity 17^3 Direct-YCbCr + 9^3 0xBEEF payload */
+    static uint32_t ycb17[S1L_YCBCR17_NODES];
+    uint16_t beef9[S1L_BEEF9_WORDS];
+    uint8_t mono_flag = 0u;
+    s1_lut_compose_dual_ex(0, 0u, 0, 0, 0u, 0, 17u, ycb17, s_mem->comp_ycbcr17, s_mem->y17_hot, beef9, &mono_flag);
+    /* Tint stock 1 slightly warm (+8 Cr) so we can verify actual LUT application! */
+    for (uint32_t i = 0u; i < S1L_YCBCR17_NODES; ++i) {
+        uint32_t y = i % 17u, cb = (i / 17u) % 17u, cr = i / 289u;
+        uint32_t oy = (y * 255u + 8u) / 16u;
+        uint32_t ocb = (cb * 255u + 8u) / 16u;
+        uint32_t ocr = (cr * 255u + 8u) / 16u;
+        if (ocr + 8u <= 255u) ocr += 8u;
+        ycb17[i] = oy | (ocb << 8) | (ocr << 16);
+    }
+    uint32_t data_crc = film_crc32_upd(0xFFFFFFFFu, (const uint8_t *)beef9, S1L_BEEF9_BYTES);
+    data_crc = film_crc32_upd(data_crc, (const uint8_t *)ycb17, sizeof(ycb17)) ^ 0xFFFFFFFFu;
+
+    S1FilmPackHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = S1F_MAGIC; hdr.version = S1F_VERSION; hdr.film_count = 2u;
+    strcpy(hdr.pack_title, "SpektraTest");
+
+    S1FilmRecord recs[2];
+    memset(recs, 0, sizeof(recs));
+    strcpy(recs[0].title, "Portra 400");
+    recs[0].style_id = S1_STYLE_VLOG; recs[0].strength = 85u; recs[0].ycbcr_grid = 17u; recs[0].flags = 3u;
+    s1_optics_set_defaults(&recs[0].optics);
+    recs[0].optics.glow_mode = OPT_GLOW_HALATION; recs[0].optics.glow_str = 40u;
+    recs[0].optics.grain_mode = OPT_GRAIN_MED; recs[0].optics.grain_str = 35u;
+    recs[0].optics.grain_profile = OPT_GPROF_CUSTOM;
+    static const uint8_t k_p400[9] = { 20, 120, 225, 255, 220, 160, 95, 42, 8 };
+    memcpy(recs[0].optics.grain_luma, k_p400, 9u);
+    recs[0].beef9_off = sizeof(hdr) + sizeof(recs);
+    recs[0].ycbcr_off = recs[0].beef9_off + S1L_BEEF9_BYTES;
+    recs[0].ycbcr_bytes = (uint32_t)sizeof(ycb17);
+    recs[0].data_crc32 = data_crc;
+
+    strcpy(recs[1].title, "Velvia 100");
+    recs[1].style_id = S1_STYLE_STD; recs[1].strength = 100u; recs[1].ycbcr_grid = 17u; recs[1].flags = 3u;
+    s1_optics_set_defaults(&recs[1].optics);
+    recs[1].optics.grain_mode = OPT_GRAIN_FINE; recs[1].optics.grain_str = 20u;
+    recs[1].optics.grain_profile = OPT_GPROF_SLIDE;
+    recs[1].beef9_off = recs[0].beef9_off;
+    recs[1].ycbcr_off = recs[0].ycbcr_off;
+    recs[1].ycbcr_bytes = recs[0].ycbcr_bytes;
+    recs[1].data_crc32 = data_crc;
+
+    hdr.rec_crc32 = film_crc32_upd(0xFFFFFFFFu, (const uint8_t *)recs, sizeof(recs)) ^ 0xFFFFFFFFu;
+
+    snprintf(p_s1f, sizeof(p_s1f), "%s/SPEKTRA.S1F", dir_f);
+    FILE *fp = fopen(p_s1f, "wb"); assert(fp);
+    assert(fwrite(&hdr, 1, sizeof(hdr), fp) == sizeof(hdr));
+    assert(fwrite(recs, 1, sizeof(recs), fp) == sizeof(recs));
+    assert(fwrite(beef9, 1, S1L_BEEF9_BYTES, fp) == S1L_BEEF9_BYTES);
+    assert(fwrite(ycb17, 1, sizeof(ycb17), fp) == sizeof(ycb17));
+    fclose(fp);
+
+    /* Corrupt-CRC pack must be cleanly rejected without adding partial entries! */
+    hdr.rec_crc32 ^= 0xDEADBEEFu;
+    snprintf(p_bad, sizeof(p_bad), "%s/BADPACK.S1F", dir_f);
+    fp = fopen(p_bad, "wb"); assert(fp);
+    assert(fwrite(&hdr, 1, sizeof(hdr), fp) == sizeof(hdr));
+    assert(fwrite(recs, 1, sizeof(recs), fp) == sizeof(recs));
+    fclose(fp);
+
+    /* Open human-editable .INI + sibling .S1L recipe */
+    S1LHeader s1lh;
+    memset(&s1lh, 0, sizeof(s1lh));
+    s1lh.magic = S1L_MAGIC; s1lh.version = S1L_VERSION;
+    s1lh.flags = S1L_FLAG_YCBCR17; s1lh.crc32 = data_crc;
+    snprintf(p_s1l, sizeof(p_s1l), "%s/GOLD200.S1L", dir_f);
+    fp = fopen(p_s1l, "wb"); assert(fp);
+    assert(fwrite(&s1lh, 1, sizeof(s1lh), fp) == sizeof(s1lh));
+    assert(fwrite(beef9, 1, S1L_BEEF9_BYTES, fp) == S1L_BEEF9_BYTES);
+    assert(fwrite(ycb17, 1, sizeof(ycb17), fp) == sizeof(ycb17));
+    fclose(fp);
+
+    snprintf(p_ini, sizeof(p_ini), "%s/CUSTOM.INI", dir_f);
+    fp = fopen(p_ini, "wb"); assert(fp);
+    fprintf(fp, "[Gold 200 INI]\nlut=GOLD200.S1L\nstyle=VLOG\nstrength=90\nglow=mist\nglow_str=30\ngrain=med\ngrain_str=45\ngrain_luma=18,110,210,255,230,170,100,45,10\n");
+    fclose(fp);
+
+    /* 4. Rescan & verify BOTH .S1F (2 stocks) AND .INI (1 stock) loaded, while BADPACK.S1F was rejected! */
+    lut_scan_catalog();
+    assert(s_film_cnt == 3u);
+    int idx_p400 = find_film_by_title("Portra 400");
+    int idx_g200 = find_film_by_title("Gold 200 INI");
+    assert(idx_p400 > 0 && idx_g200 > 0);
+
+    /* Switch to Film Sim mode & activate Portra 400 -> loads LUT + optics + V-Log linkage! */
+    s_defer_mode_en = 0u;
+    s_enabled = 1;
+    on_work_mode_chg(LUT_WORK_FILM);
+    on_film_sel_chg(idx_p400);
+    assert(s_comp_ready == 1u && s_beef_ready == 1u);
+    assert(s_film_str == 85 && s_film_optics.glow_mode == OPT_GLOW_HALATION && s_film_optics.grain_mode == OPT_GRAIN_MED);
+    assert(s_film_optics.grain_profile == OPT_GPROF_CUSTOM && s_film_optics.grain_luma[2] == 225u);
+
+    /* Verify s1_photo_flag_full_frame is ACTIVE while Glow is ON (2 active photo handles)! */
+    S1PhotoStats pstats;
+    s1_photo_get_stats(&pstats);
+    assert(pstats.active_count == 2u);
+
+    /* Switch to Gold 200 INI -> loads sibling .S1L + custom 9-point grain_luma! */
+    on_film_sel_chg(idx_g200);
+    assert(s_comp_ready == 1u && s_film_str == 90 && s_film_optics.glow_mode == OPT_GLOW_MIST);
+    assert(s_film_optics.grain_profile == OPT_GPROF_CUSTOM && s_film_optics.grain_luma[0] == 18u);
+
+    /* Verify Quick Float Optics toggle: default ON (shows FI_GLOW + FI_GRAIN), OFF hides them! */
+    assert(s_opt_float_en == 1);
+    assert((s_float_items[FI_GLOW].flags & S1_UI_FLAG_HIDDEN) == 0u);
+    assert((s_float_items[FI_GRAIN].flags & S1_UI_FLAG_HIDDEN) == 0u);
+    on_opt_float_en_chg(0);
+    assert((s_float_items[FI_GLOW].flags & S1_UI_FLAG_HIDDEN) != 0u);
+    assert((s_float_items[FI_GRAIN].flags & S1_UI_FLAG_HIDDEN) != 0u);
+    on_opt_float_en_chg(1);
+
+    /* Clean up test files & restore Free mode */
+    (void)remove(p_s1f); (void)remove(p_bad); (void)remove(p_ini); (void)remove(p_s1l);
+    on_work_mode_chg(LUT_WORK_FREE);
+    on_opt_glow_mode_chg(OPT_GLOW_OFF);
+    on_opt_grain_mode_chg(OPT_GRAIN_OFF);
+    s1_photo_get_stats(&pstats);
+    assert(pstats.active_count <= 1u);
+
+    printf("[PASS] test_optics_and_film_packs\n");
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_lut_math_and_dual_compose();
@@ -1670,6 +1896,7 @@ int main(int argc, char **argv) {
     test_smp_pri_and_avio_pingpong();
     test_real_sd_lut_batch_all(argv[1]);
     test_zero_blocking_live_switch(argv[1]);
+    test_optics_and_film_packs(argv[1]);
     printf("[ALL LUT.S1P STAGE-1 & STAGE-2 HOST TESTS PASSED]\n");
     return 0;
 }

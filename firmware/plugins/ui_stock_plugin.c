@@ -48,7 +48,8 @@ static void activate(const S1UiItem *it) {
 
 static const char *ui_group_title(uint8_t id) {
     static const char *const names[] = {"通用|General", "基本|Basic",      "自由|Free LUT",
-                                        "预设|Presets", "输出|Output",     "目录与状态|Catalog & Status",
+                                        "预设|Presets", "胶片|Film Sim",   "输出|Output",
+                                        "目录与状态|Catalog & Status",
                                         "视频|Video",   "卡槽|Card Slots", "帘幕|Curtain",
                                         "对焦|Focus",   "构图|Guides",     "曝光|EI",
                                         "伪色|False Color", "导出|Export", "配置|Configuration",
@@ -72,8 +73,9 @@ static uint8_t ui_module(uint8_t tab) {
 
 /* Group by source index, never by localized labels or filtered positions. */
 static uint8_t source_group(uint8_t mod, unsigned i, unsigned count) {
-    static const uint8_t lut[] = {BASIC,   BASIC,   FREE,   FREE,   FREE,   FREE,    FREE,    PRESETS, PRESETS,
-                                  PRESETS, PRESETS, OUTPUT, OUTPUT, OUTPUT, CATALOG, CATALOG, CATALOG};
+    static const uint8_t lut[] = {BASIC,   BASIC,   FREE,    FREE,   FREE,   FREE,   FREE,
+                                  PRESETS, PRESETS, PRESETS, PRESETS, FILM,   FILM,   OUTPUT,
+                                  OUTPUT,  OUTPUT,  OUTPUT,  CATALOG, CATALOG, CATALOG};
     if (mod == UI_LUT && count == sizeof(lut)) return lut[i];
     if (mod == UI_UNLOCK && count == 8) return i < 2 || i == 7 ? VIDEO : CARDS;
     if (mod == UI_TOOLS && count == 10)
@@ -179,9 +181,9 @@ static void menu_back(void) {
     sync_menu();
 }
 
-/* Session-only marks: one catalog shared by both slots and a separate preset list. */
-enum { Q_PRESET = 2, Q_LUT1 = 3, Q_STR1 = 4, Q_LUT2 = 5, Q_STR2 = 6, Q_TOTAL = 9 };
-static uint8_t s_stars[18];
+/* Session-only marks: one catalog shared by both slots, plus preset and film lists. */
+enum { Q_PRESET = 2, Q_FILM = 3, Q_LUT1 = 4, Q_STR1 = 5, Q_LUT2 = 6, Q_STR2 = 7, Q_TOTAL = 14 };
+static uint8_t s_stars[26];
 static uint16_t s_catalog_count;
 
 static const S1UiPluginDesc *quick_lut(void) {
@@ -197,6 +199,7 @@ static int star_index(const S1UiItem *name) {
     const S1UiPluginDesc *d = quick_lut();
     if (!d || idx <= 0) return -1;
     if (name == &d->float_items[Q_PRESET]) return idx <= 16 ? 128 + idx - 1 : -1;
+    if (name == &d->float_items[Q_FILM]) return idx <= 64 ? 144 + idx - 1 : -1;
     return idx <= 128 ? idx - 1 : -1;
 }
 
@@ -214,9 +217,10 @@ static void ui_quick_info(UiQuick *q, const S1UiItem *focused) {
     int second = focused == &f[Q_LUT2] || focused == &f[Q_STR2];
     q->mode = visible_type(f + 1, S1_UI_ENUM);
     q->name = visible_type(f + Q_PRESET, S1_UI_PICKER);
+    if (!q->name) q->name = visible_type(f + Q_FILM, S1_UI_PICKER);
     if (!q->name) q->name = visible_type(f + (second ? Q_LUT2 : Q_LUT1), S1_UI_PICKER);
     q->strength = visible_type(f + (second ? Q_STR2 : Q_STR1), S1_UI_INT);
-    if (d->main_count == 17) q->dither = visible_type(d->main_items + 12, S1_UI_TOGGLE);
+    if (d->main_count == 20) q->dither = visible_type(d->main_items + 15, S1_UI_TOGGLE);
     int bit = q->name ? star_index(q->name) : -1;
     if (bit >= 0) q->favorite = (s_stars[bit / 8] >> (bit % 8)) & 1;
 }
@@ -754,6 +758,14 @@ static void group_icon(int id, int y, uint32_t c, uint32_t bg) {
     case PRESETS:
         for (int i = 0; i < 4; ++i)
             paint->rect(x - 25 + (i % 2) * 28, y - 25 + (i / 2) * 28, 22, 22, c);
+        break;
+    case FILM:
+        paint->rect(x - 28, y - 22, 56, 44, c);
+        paint->rect(x - 16, y - 14, 32, 28, bg);
+        for (int i = -1; i <= 1; ++i) {
+            paint->rect(x - 24, y + i * 13 - 3, 5, 6, bg);
+            paint->rect(x + 19, y + i * 13 - 3, 5, 6, bg);
+        }
         break;
     case OUTPUT:
         paint->rect(x - 29, y - 24, 34, 48, c);
