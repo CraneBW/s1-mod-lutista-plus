@@ -928,12 +928,13 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
 
     int r2_foc = s1_ui_is_float_row2_focused();
 
-    /* Micro Header (unified TAB / VAL focus badge + touch [X] close button) */
+    /* Micro Header (VAL focus badge when Row 2 active + touch [X] close button) */
     draw_brand_mark(surf_h, mx + 14, fy + (hdr_h - (int32_t)f_sub) / 2, f_sub);
     draw_text(surf_h, mx + (hi ? 265 : 190), fy + (hdr_h - (int32_t)f_sub) / 2,
               f_sub, COL_ORANGE, s1_ui_get_tab_file(st->active_float_idx));
-    draw_text(surf_h, mx + (hi ? 440 : 320), fy + (hdr_h - (int32_t)f_sub) / 2,
-              f_sub, r2_foc ? COL_CYAN : COL_ORANGE, r2_foc ? "VAL" : "TAB");
+    if (r2_foc)
+        draw_text(surf_h, mx + (hi ? 440 : 320), fy + (hdr_h - (int32_t)f_sub) / 2,
+                  f_sub, COL_CYAN, "VAL");
     int32_t close_w = hi ? 78 : 56;
     int r2_is_toggle = (act->type == S1_UI_TOGGLE ||
                         (act->type == S1_UI_ENUM && act->u.enm.count <= 2u) ||
