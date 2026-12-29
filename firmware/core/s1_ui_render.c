@@ -771,8 +771,8 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
     }
 
     /* Middle 7-Row Hairline-Separated List (no individual item boxes!) */
-    const S1UiItem *items[32];
-    uint16_t cnt = s1_ui_get_active_items(items, 32u);
+    const S1UiItem *items[S1_UI_MAX_MERGED_ITEMS];
+    uint16_t cnt = s1_ui_get_active_items(items, S1_UI_MAX_MERGED_ITEMS);
     uint16_t cur = s1_ui_get_active_cursor();
     uint16_t win_start = 0u;
     if (cnt > S1_UI_ROWS_PER_PAGE) {
@@ -901,8 +901,8 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
 __attribute__((noinline))
 static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiRuntimeState *st) {
     if (st->disp_peek) return; /* DISP temporary peek: 100% pure live view! */
-    const S1UiItem *items[16];
-    uint16_t cnt = s1_ui_get_active_items(items, 16u);
+    const S1UiItem *items[S1_UI_MAX_MERGED_ITEMS];
+    uint16_t cnt = s1_ui_get_active_items(items, S1_UI_MAX_MERGED_ITEMS);
     if (cnt == 0u) return;
     uint16_t cur = s1_ui_get_active_cursor();
     if (cur >= cnt) cur = 0u;

@@ -355,6 +355,64 @@ static void test_merged_float_hotkey(void) {
     s1_key_process_packet(pkt, 720u, S1_KEY_SCOPE_LIVEVIEW);
     assert(s1_ui_get_active_cursor() == 1u);
     assert(st->active_float_idx == 1u);
+    s1_ui_close();
+
+    /* Regression: LUT (8 items) + TOOLS (11 items) + REMOTE (2 items) = 21 merged items (> 16!) */
+    static int32_t dummy_v = 1;
+    static const S1UiItem lut8[8] = {
+        { .label = "L0", .type = S1_UI_TOGGLE, .u.toggle = { &dummy_v, 0 } },
+        { .label = "L1", .type = S1_UI_TOGGLE, .u.toggle = { &dummy_v, 0 } },
+        { .label = "L2", .type = S1_UI_TOGGLE, .u.toggle = { &dummy_v, 0 } },
+        { .label = "L3", .type = S1_UI_TOGGLE, .u.toggle = { &dummy_v, 0 } },
+        { .label = "L4", .type = S1_UI_TOGGLE, .u.toggle = { &dummy_v, 0 } },
+        { .label = "L5", .type = S1_UI_TOGGLE, .u.toggle = { &dummy_v, 0 } },
+        { .label = "L6", .type = S1_UI_TOGGLE, .u.toggle = { &dummy_v, 0 } },
+        { .label = "L7", .type = S1_UI_TOGGLE, .u.toggle = { &dummy_v, 0 } },
+    };
+    static const S1UiItem rem2[2] = {
+        { .label = "R0", .type = S1_UI_TOGGLE, .u.toggle = { &dummy_v, 0 } },
+        { .label = "R1", .type = S1_UI_TOGGLE, .u.toggle = { &dummy_v, 0 } },
+    };
+    static const S1UiPluginDesc lut8_desc = {
+        .tab_title = "LUT", .main_items = lut8, .main_count = 1u,
+        .float_items = lut8, .float_count = 8u,
+        .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
+    };
+    static const S1UiPluginDesc tools11_desc = {
+        .tab_title = "TOOLS", .main_items = s_tools_menu_items, .main_count = 8u,
+        .float_items = s_tools_float_items, .float_count = TOOLS_FI_COUNT,
+        .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
+    };
+    static const S1UiPluginDesc rem2_desc = {
+        .tab_title = "REMOTE", .main_items = rem2, .main_count = 2u,
+        .float_items = rem2, .float_count = 2u,
+        .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
+    };
+    (void)s1_key_init();
+    (void)s1_ui_init();
+    s_gd_float_en = 1; s_gd_enabled = 1;
+    s_mon_float_en = 1; s_mon_enabled = 1; s_mon_ei_base = 1;
+    tools_sync_guides_float_visibility();
+    tools_sync_mon_float_visibility();
+    s1_ui_set_loading_owner(0, "LUT.S1P");    assert(s1_ui_register_plugin(&lut8_desc) == 0);
+    s1_ui_set_loading_owner(2, "TOOLS.S1P");  assert(s1_ui_register_plugin(&tools11_desc) == 1);
+    s1_ui_set_loading_owner(3, "REMOTE.S1P"); assert(s1_ui_register_plugin(&rem2_desc) == 2);
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = pkt[1] = 0x02000000u;
+    s1_key_process_packet(pkt, 100u, S1_KEY_SCOPE_LIVEVIEW);
+    s1_key_process_packet(pkt, 700u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_FLOAT);
+    const S1UiItem *m21[S1_UI_MAX_MERGED_ITEMS];
+    assert(s1_ui_get_active_items(m21, S1_UI_MAX_MERGED_ITEMS) == 21u);
+    assert(m21[19] == &rem2[0] && m21[20] == &rem2[1]);
+    /* Press LEFT once from item 0 -> wraps cleanly to item 20 (REMOTE[1])! */
+    pkt[0] = 0u; pkt[1] = 0u;
+    s1_key_process_packet(pkt, 710u, S1_KEY_SCOPE_LIVEVIEW);
+    pkt[0] = pkt[1] = 0x00000001u; /* LEFT */
+    s1_key_process_packet(pkt, 720u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_get_active_cursor() == 20u && s1_ui_get_state()->active_float_idx == 2u);
+    s1_ui_close();
 
     printf("[PASS] test_merged_float_hotkey\n");
 }

@@ -25,8 +25,6 @@
 #include "s1_hook.h"
 #include "s1_ui_skin.h"
 
-#define S1_UI_MAX_MERGED_ITEMS 32u
-
 typedef struct {
     uint8_t               in_use;
     int8_t                owner_slot;
