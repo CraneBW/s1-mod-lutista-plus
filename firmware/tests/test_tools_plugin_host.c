@@ -379,7 +379,7 @@ static void test_merged_float_hotkey(void) {
         .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
     };
     static const S1UiPluginDesc tools11_desc = {
-        .tab_title = "TOOLS", .main_items = s_tools_menu_items, .main_count = 8u,
+        .tab_title = "TOOLS", .main_items = s_tools_menu_items, .main_count = 10u,
         .float_items = s_tools_float_items, .float_count = TOOLS_FI_COUNT,
         .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
     };
@@ -391,7 +391,7 @@ static void test_merged_float_hotkey(void) {
     (void)s1_key_init();
     (void)s1_ui_init();
     s_gd_float_en = 1; s_gd_enabled = 1;
-    s_mon_float_en = 1; s_mon_enabled = 1; s_mon_ei_base = 1;
+    s_mon_float_en = 1; s_mon_fc_float_en = 1; s_mon_enabled = 1; s_mon_ei_base = 0;
     tools_sync_guides_float_visibility();
     tools_sync_mon_float_visibility();
     s1_ui_set_loading_owner(0, "LUT.S1P");    assert(s1_ui_register_plugin(&lut8_desc) == 0);
@@ -968,7 +968,7 @@ static void test_guides_layout_kv_and_float_toggle(void) {
     s1_ui_open_menu();
     const S1UiItem *m_items[16];
     uint16_t m_cnt = s1_ui_get_active_items(m_items, 16u);
-    assert(m_cnt == 10u); /* 8 TOOLS main items + 2 injected float items */
+    assert(m_cnt == 12u); /* 10 TOOLS main items + 2 injected float items */
     *m_items[m_cnt - 2u]->u.toggle.val = 1; /* Enable TOOLS float */
     s1_ui_close();
 
@@ -1104,8 +1104,9 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     uint32_t lv_pkt[22] = { 0 };
     s1_key_process_packet(lv_pkt, 10u, S1_KEY_SCOPE_LIVEVIEW);
 
-    /* Default state: master OFF, lock_iso=1, bottom bar=1, float_en=0, camera still ISO AUTO */
-    assert(s_mon_enabled == 0 && s_mon_lock_iso == 1 && s_mon_bar_en == 1 && s_mon_float_en == 0);
+    /* Default state: master OFF, lock_iso=1, bottom bar=1, EI/FC float both OFF, camera still ISO AUTO */
+    assert(s_mon_enabled == 0 && s_mon_lock_iso == 1 && s_mon_bar_en == 1 &&
+           s_mon_float_en == 0 && s_mon_fc_float_en == 0);
     assert(s_mon_avio_h != S1_AVIO_INVALID_HANDLE);
     assert(mon_hw.iso_code == MON_ISO_CODE_AUTO && mon_hw.set_iso_calls == 0u);
     assert(s1_avio_host_get_active_handle() == S1_AVIO_INVALID_HANDLE);
@@ -1121,11 +1122,13 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     assert(s1_avio_set_layer(lut_h, 1, lut_warm) == 0);
     assert(s1_avio_host_get_active_handle() == lut_h);
 
-    /* 2. Enable Exposure Monitor (Low Native, 0 EV) in Standard:
+    /* 2. Enable Exposure Monitor (default Low Native = 0, 0 EV) in Standard:
      *    - Auto-locks camera ISO from AUTO (0) -> ISO 100 (5)!
+     *    - Float mirror s_mon_flt_mode automatically reflects 1 (Low Native)!
      *    - 0 EV neutral keeps LUT untouched while bottom bar shows EI 100 (0EV)! */
-    s_mon_ei_base = 1; s_mon_ei_ev = 0; s_mon_fc_mode = 0;
+    s_mon_ei_base = 0; s_mon_ei_ev = 0; s_mon_fc_mode = 0;
     on_mon_enabled_chg(1);
+    assert(s_mon_flt_mode == 1);
     assert(mon_hw.iso_code == MON_ISO_CODE_100 && s_mon_iso_locked == 1u && s_mon_saved_iso == MON_ISO_CODE_AUTO);
     assert(s1_avio_host_get_active_handle() == lut_h);
     assert(s1_ui_query_lv_monitor_bar(&bar) == 1);
@@ -1175,9 +1178,10 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     mon_decode_slot(hw, 4u, 4u, 4u, &r, &g, &b);
     assert(g >= 140u && g <= 152u);
 
-    /* Switch to High Native in V-Log -> locks ISO 4000 (code 21), EI +1 EV = 8000! */
-    s_mon_ei_base = 2;
-    on_mon_param_chg(2);
+    /* Switch to High Native (1) in V-Log -> locks ISO 4000 (code 21), float mirror=2, EI +1 EV = 8000! */
+    s_mon_ei_base = 1;
+    on_mon_param_chg(1);
+    assert(s_mon_flt_mode == 2);
     assert(mon_hw.iso_code == MON_ISO_CODE_4000);
     assert(s1_ui_query_lv_monitor_bar(&bar) == 1 && bar.ei_iso == 8000u);
 
@@ -1227,18 +1231,25 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
         }
     }
 
-    /* 7. Fallback to LUT + automatic restore of original ISO AUTO when Monitor turns OFF! */
+    /* 7. False Color is completely independent of EI!
+     *    - Turning EI OFF restores ISO AUTO while keeping False Color active (bar shows FC only, ei_iso=0)!
+     *    - Turning False Color OFF too falls back cleanly to LUT.S1P and hides bottom bar! */
     mon_hw.fw_style = 0x00u;
     lut_h = s1_avio_register(&lut_spec);
     assert(s1_avio_set_layer(lut_h, 1, lut_warm) == 0);
     s_mon_ei_ev = 1;
+    s_mon_fc_mode = 1;
     on_mon_param_chg(1);
     assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
     assert(mon_hw.iso_code == MON_ISO_CODE_800);
-    on_mon_enabled_chg(0);
+    on_mon_enabled_chg(0); /* EI OFF, False Color STILL ON! */
+    assert(mon_hw.iso_code == MON_ISO_CODE_AUTO && s_mon_iso_locked == 0u);
+    assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1 && bar.ei_iso == 0u && bar.fc_mode == 1u);
+    s_mon_fc_mode = 0;
+    on_mon_param_chg(0);   /* Now both OFF -> falls back to LUT.S1P and hides bar! */
     assert(s1_avio_host_get_active_handle() == lut_h);
     assert(s1_ui_query_lv_monitor_bar(&bar) == 0);
-    assert(mon_hw.iso_code == MON_ISO_CODE_AUTO && s_mon_iso_locked == 0u);
 
     /* Safety guards: REC / dB Gain / bad FP NEVER mutate camera ISO, pending retries on exit! */
     mon_hw.rec_busy = 1u;
@@ -1284,7 +1295,7 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     s1_ui_open_menu();
     const S1UiItem *m_items[16];
     uint16_t m_cnt = s1_ui_get_active_items(m_items, 16u);
-    assert(m_cnt == 10u);
+    assert(m_cnt == 12u);
     uint32_t nav_pkt[22] = { 0 };
     uint32_t tk = 20u;
     for (uint32_t step = 0u; step < (uint32_t)m_cnt - 1u; ++step) {
@@ -1305,25 +1316,36 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     assert(s1_ui_get_state()->mode == S1_UI_MODE_FLOAT);
     const S1UiItem *flt[16];
     assert(s1_ui_get_active_items(flt, 16u) == 4u);
+    /* Independent Quick Float toggles: EI only (4 -> 6 when ON), then +FC (6 -> 7), then FC only (5)! */
     on_mon_float_en_chg(1);
+    assert(s1_ui_get_active_items(flt, 16u) == 6u && s_mon_flt_mode == 2);
+    on_mon_fc_float_en_chg(1);
     assert(s1_ui_get_active_items(flt, 16u) == 7u);
-    s_mon_ei_base = 0; on_mon_param_chg(0);
+    /* Unified Quick Float EI Monitor (0=OFF / 1=Low / 2=High) syncs EI only; False Color stays independent! */
+    on_mon_flt_mode_chg(1); /* Low Native -> EI ON, base=0, Standard ISO 100 */
+    assert(s_mon_enabled == 1 && s_mon_ei_base == 0 && s_mon_flt_mode == 1);
+    assert(mon_hw.iso_code == MON_ISO_CODE_100 && s1_ui_get_active_items(flt, 16u) == 7u);
+    on_mon_flt_mode_chg(2); /* High Native -> EI ON, base=1, Standard ISO 800 */
+    assert(s_mon_enabled == 1 && s_mon_ei_base == 1 && s_mon_flt_mode == 2);
+    assert(mon_hw.iso_code == MON_ISO_CODE_800 && s1_ui_get_active_items(flt, 16u) == 7u);
+    on_mon_flt_mode_chg(0); /* EI OFF -> ISO AUTO restored, EI EV hidden, False Color STAYS visible (6 items)! */
+    assert(s_mon_enabled == 0 && s_mon_flt_mode == 0 && mon_hw.iso_code == MON_ISO_CODE_AUTO);
     assert(s1_ui_get_active_items(flt, 16u) == 6u);
-    on_mon_enabled_chg(0);
+    on_mon_float_en_chg(0); /* EI removed from float -> ONLY False Color remains (5 items)! */
     assert(s1_ui_get_active_items(flt, 16u) == 5u);
-    on_mon_float_en_chg(0);
+    on_mon_fc_float_en_chg(0); /* Both removed -> back to 4 base TOOLS items! */
     assert(s1_ui_get_active_items(flt, 16u) == 4u);
     s1_ui_close();
 
-    /* 10. KV persistence across cold reboot for persist_id 11..17 */
-    s_mon_enabled = 1; s_mon_ei_base = 2; s_mon_ei_ev = -2; s_mon_lock_iso = 0;
-    s_mon_fc_mode = 1; s_mon_bar_en = 0; s_mon_float_en = 1;
+    /* 10. KV persistence across cold reboot for persist_id 11..18 */
+    s_mon_enabled = 1; s_mon_ei_base = 1; s_mon_ei_ev = -2; s_mon_lock_iso = 0;
+    s_mon_fc_mode = 1; s_mon_bar_en = 0; s_mon_float_en = 1; s_mon_fc_float_en = 1;
     s1_ui_open_menu();
     s1_ui_close();
 
     boot_tools(&api);
-    assert(s_mon_enabled == 1 && s_mon_ei_base == 2 && s_mon_ei_ev == -2 && s_mon_lock_iso == 0);
-    assert(s_mon_fc_mode == 1 && s_mon_bar_en == 0 && s_mon_float_en == 1);
+    assert(s_mon_enabled == 1 && s_mon_ei_base == 1 && s_mon_flt_mode == 2 && s_mon_ei_ev == -2 && s_mon_lock_iso == 0);
+    assert(s_mon_fc_mode == 1 && s_mon_bar_en == 0 && s_mon_float_en == 1 && s_mon_fc_float_en == 1);
     assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
 
     /* 11. Clean deinit restores locked ISO, releases AVIO layer & clears bottom bar */

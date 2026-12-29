@@ -405,7 +405,7 @@ static void group(int tab, int rank, int id, const char *indices, const char *id
         if (expected->type == S1_UI_SUBPAGE) {
             const S1UiPage *pg = expected->u.subpage.page;
             const char *sub = tab == 0 ? "000000" : tab == 1 ? "6780"
-                            : id == MONITOR ? "CDHEFG0" : id == GUIDES ? "789A" : "3400050";
+                            : id == MONITOR ? "CDHFG0" : id == GUIDES ? "789A" : "3400050";
             key(2);
             UiMenu child;
             ui_project(&child);
@@ -452,7 +452,7 @@ static void inventory(void) {
     group(2, 0, CURTAIN, "01", "10");
     group(2, 1, FOCUS, "23", "20");
     group(2, 2, GUIDES, "45", "60");
-    group(2, 3, MONITOR, "67", "B0");
+    group(2, 3, MONITOR, "6789", "B0EI");
     group(2, 4, QUICK, "01", "00");
     group(3, 0, EXPORT, "012", "000");
     key(0x10);
@@ -467,8 +467,8 @@ static void inventory(void) {
     key(0x400);
     group(4, 0, CONFIG, "01", "10");
     group(4, 1, SYSTEM, "234", "000");
-    static const int totals[] = {19, 8, 5, 11, 5, 13, 12};
-    assert(rows == 73 && pages == 5 && confirmations == 3 && persist == 24);
+    static const int totals[] = {20, 8, 5, 11, 5, 13, 12};
+    assert(rows == 74 && pages == 5 && confirmations == 3 && persist == 25);
     assert(!memcmp(totals, types, sizeof(types)));
     key(0x40);
     frame("help");

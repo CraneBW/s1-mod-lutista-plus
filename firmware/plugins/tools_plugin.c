@@ -181,13 +181,6 @@ static const S1UiItem s_mon_subpage_items[] = {
         .u.toggle   = { &s_mon_lock_iso, on_mon_param_chg },
     },
     {
-        .label      = "伪色模式|False Color",
-        .type       = S1_UI_ENUM,
-        .flags      = S1_UI_FLAG_PERSIST,
-        .persist_id = 14u,
-        .u.enm      = { &s_mon_fc_mode, k_mon_fc_opts, MON_FC_MODE_COUNT, on_mon_param_chg },
-    },
-    {
         .label      = "底部状态条|Bottom Legend Bar",
         .type       = S1_UI_TOGGLE,
         .flags      = S1_UI_FLAG_PERSIST,
@@ -195,7 +188,7 @@ static const S1UiItem s_mon_subpage_items[] = {
         .u.toggle   = { &s_mon_bar_en, on_mon_param_chg },
     },
     {
-        .label      = "加入快捷浮窗|Show in Quick Float",
+        .label      = "EI 加入快捷浮窗|EI in Quick Float",
         .type       = S1_UI_TOGGLE,
         .flags      = S1_UI_FLAG_PERSIST,
         .persist_id = 16u,
@@ -260,7 +253,7 @@ static const S1UiItem s_tools_menu_items[] = {
         .u.subpage  = { .page = &s_gd_settings_page, .fmt_summary = gd_fmt_settings_summary },
     },
     {
-        .label      = "曝光监看|Exposure Monitor",
+        .label      = "EI 曝光监看|EI Monitor",
         .type       = S1_UI_TOGGLE,
         .flags      = S1_UI_FLAG_PERSIST,
         .persist_id = 11u,
@@ -272,6 +265,20 @@ static const S1UiItem s_tools_menu_items[] = {
         .flags      = 0u,
         .persist_id = 0u,
         .u.subpage  = { .page = &s_mon_settings_page, .fmt_summary = mon_fmt_settings_summary },
+    },
+    {
+        .label      = "伪色监看|False Color",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 14u,
+        .u.enm      = { &s_mon_fc_mode, k_mon_fc_opts, MON_FC_MODE_COUNT, on_mon_param_chg },
+    },
+    {
+        .label      = "伪色加入快捷浮窗|FC in Quick Float",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 18u,
+        .u.toggle   = { &s_mon_fc_float_en, on_mon_fc_float_en_chg },
     },
 };
 
@@ -349,11 +356,11 @@ static S1UiItem s_tools_float_items[TOOLS_FI_COUNT] = {
         .u.enm      = { &s_gd_safe, k_gd_safe_opts, GD_SAFE_COUNT, on_gd_param_chg },
     },
     [TOOLS_FI_MON_EN] = {
-        .label      = "曝光监看|Exp Mon",
-        .type       = S1_UI_TOGGLE,
+        .label      = "EI曝光监看|EI Monitor",
+        .type       = S1_UI_ENUM,
         .flags      = S1_UI_FLAG_HIDDEN,
         .persist_id = 0u,
-        .u.toggle   = { &s_mon_enabled, on_mon_enabled_chg },
+        .u.enm      = { &s_mon_flt_mode, k_mon_flt_mode_opts, MON_FLT_MODE_COUNT, on_mon_flt_mode_chg },
     },
     [TOOLS_FI_MON_EI] = {
         .label      = "EI 档位|EI EV",
@@ -387,17 +394,18 @@ static void tools_sync_guides_float_visibility(void) {
 }
 
 static void tools_sync_mon_float_visibility(void) {
+    /* EI Monitor and False Color each have their own opt-in Quick Float switch (both default OFF). */
     if (s_mon_float_en)
         s_tools_float_items[TOOLS_FI_MON_EN].flags &= (uint8_t)~S1_UI_FLAG_HIDDEN;
     else
         s_tools_float_items[TOOLS_FI_MON_EN].flags |= S1_UI_FLAG_HIDDEN;
 
-    if (s_mon_float_en && s_mon_enabled && s_mon_ei_base)
+    if (s_mon_float_en && s_mon_enabled)
         s_tools_float_items[TOOLS_FI_MON_EI].flags &= (uint8_t)~S1_UI_FLAG_HIDDEN;
     else
         s_tools_float_items[TOOLS_FI_MON_EI].flags |= S1_UI_FLAG_HIDDEN;
 
-    if (s_mon_float_en && s_mon_enabled)
+    if (s_mon_fc_float_en)
         s_tools_float_items[TOOLS_FI_MON_FC].flags &= (uint8_t)~S1_UI_FLAG_HIDDEN;
     else
         s_tools_float_items[TOOLS_FI_MON_FC].flags |= S1_UI_FLAG_HIDDEN;

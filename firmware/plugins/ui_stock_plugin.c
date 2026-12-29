@@ -76,7 +76,7 @@ static uint8_t source_group(uint8_t mod, unsigned i, unsigned count) {
                                   PRESETS, PRESETS, OUTPUT, OUTPUT, OUTPUT, CATALOG, CATALOG, CATALOG};
     if (mod == UI_LUT && count == sizeof(lut)) return lut[i];
     if (mod == UI_UNLOCK && count == 8) return i < 2 || i == 7 ? VIDEO : CARDS;
-    if (mod == UI_TOOLS && count == 8) return i < 2 ? CURTAIN : i < 4 ? FOCUS : i < 6 ? GUIDES : MONITOR;
+    if (mod == UI_TOOLS && (count == 8 || count == 9 || count == 10)) return i < 2 ? CURTAIN : i < 4 ? FOCUS : i < 6 ? GUIDES : MONITOR;
     if (mod == UI_TOOLS && count == 6) return i < 2 ? CURTAIN : i < 4 ? FOCUS : GUIDES;
     if (mod == UI_TOOLS && count == 4) return i < 2 ? CURTAIN : FOCUS;
     if (mod == UI_BACKUP && count == 3) return EXPORT;

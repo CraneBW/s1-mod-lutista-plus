@@ -26,10 +26,11 @@
 #include "s1_ui_skin_abi.h"
 #include "s1_fw_syms.h"
 
-#define MON_EI_BASE_COUNT 3u
-#define MON_FC_MODE_COUNT 3u
-#define MON_EI_MIN        (-2)
-#define MON_EI_MAX        (2)
+#define MON_EI_BASE_COUNT  2u /* 0=Low Native, 1=High Native */
+#define MON_FLT_MODE_COUNT 3u /* Quick Float: 0=OFF, 1=Low Native, 2=High Native */
+#define MON_FC_MODE_COUNT  3u
+#define MON_EI_MIN         (-2)
+#define MON_EI_MAX         (2)
 
 enum {
     MON_CURVE_G22  = 0u,
@@ -49,9 +50,14 @@ enum {
 #define MON_ISO_CODE_4000  21u
 
 static const char *const k_mon_ei_base_opts[MON_EI_BASE_COUNT] = {
-    "关闭|OFF",
     "低原生 (自动匹配)|Low Native (Auto)",
     "高原生 (自动匹配)|High Native (Auto)",
+};
+
+static const char *const k_mon_flt_mode_opts[MON_FLT_MODE_COUNT] = {
+    "关闭|OFF",
+    "低原生|Low",
+    "高原生|High",
 };
 
 static const char *const k_mon_fc_opts[MON_FC_MODE_COUNT] = {
@@ -110,12 +116,14 @@ static MonMockHw *s_mon_mock = 0;
 #endif
 
 static int32_t      s_mon_enabled    = 0;
-static int32_t      s_mon_ei_base    = 0; /* 0=OFF, 1=Low Native, 2=High Native */
+static int32_t      s_mon_ei_base    = 0; /* 0=Low Native, 1=High Native */
+static int32_t      s_mon_flt_mode   = 0; /* Quick Float mirror: 0=OFF, 1=Low, 2=High */
 static int32_t      s_mon_ei_ev      = 0; /* -2..+2 exact 1-EV stops */
 static int32_t      s_mon_lock_iso   = 1; /* Default ON: auto-lock camera ISO to native base */
 static int32_t      s_mon_fc_mode    = 0; /* 0=OFF, 1=Video 16-235, 2=Full 0-255 */
-static int32_t      s_mon_bar_en     = 1; /* Default ON */
-static int32_t      s_mon_float_en   = 0; /* Default OFF: opt-in to TOOLS Quick Float */
+static int32_t      s_mon_bar_en      = 1; /* Default ON */
+static int32_t      s_mon_float_en    = 0; /* Default OFF: opt-in EI to TOOLS Quick Float */
+static int32_t      s_mon_fc_float_en = 0; /* Default OFF: opt-in False Color to TOOLS Quick Float */
 static S1AvioHandle s_mon_avio_h     = S1_AVIO_INVALID_HANDLE;
 static S1SchedId    s_mon_sched_id   = S1_SCHED_INVALID_ID;
 static uint8_t      s_mon_in_sync    = 0u;
@@ -206,14 +214,13 @@ static void mon_resolve_style(uint8_t fw_style, uint16_t *out_base_iso,
         curve  = MON_CURVE_G22;
     }
 
-    int high = (s_mon_ei_base == 2) ? 1 : 0;
+    int high = (s_mon_ei_base != 0) ? 1 : 0;
     if (out_base_iso) *out_base_iso = high ? hi_iso : lo_iso;
     if (out_iso_code) *out_iso_code = high ? hi_cd  : lo_cd;
     if (out_curve)    *out_curve    = curve;
 }
 
 static uint16_t mon_effective_ei_iso(uint8_t fw_style) {
-    if (!s_mon_ei_base) return 0u;
     uint16_t base = 100u;
     mon_resolve_style(fw_style, &base, 0, 0);
     if (s_mon_ei_ev >= 0) return (uint16_t)(base << s_mon_ei_ev);
@@ -223,12 +230,15 @@ static uint16_t mon_effective_ei_iso(uint8_t fw_style) {
 static void mon_clamp_state(void) {
     s_mon_enabled  = s_mon_enabled  ? 1 : 0;
     s_mon_lock_iso = s_mon_lock_iso ? 1 : 0;
-    s_mon_bar_en   = s_mon_bar_en   ? 1 : 0;
-    s_mon_float_en = s_mon_float_en ? 1 : 0;
-    if (s_mon_ei_base < 0 || s_mon_ei_base >= (int32_t)MON_EI_BASE_COUNT) s_mon_ei_base = 0;
+    s_mon_bar_en      = s_mon_bar_en      ? 1 : 0;
+    s_mon_float_en    = s_mon_float_en    ? 1 : 0;
+    s_mon_fc_float_en = s_mon_fc_float_en ? 1 : 0;
+    if (s_mon_ei_base < 0) s_mon_ei_base = 0;
+    if (s_mon_ei_base >= (int32_t)MON_EI_BASE_COUNT) s_mon_ei_base = (int32_t)MON_EI_BASE_COUNT - 1;
     if (s_mon_ei_ev < MON_EI_MIN) s_mon_ei_ev = MON_EI_MIN;
     if (s_mon_ei_ev > MON_EI_MAX) s_mon_ei_ev = MON_EI_MAX;
     if (s_mon_fc_mode < 0 || s_mon_fc_mode >= (int32_t)MON_FC_MODE_COUNT) s_mon_fc_mode = 0;
+    s_mon_flt_mode = s_mon_enabled ? (s_mon_ei_base ? 2 : 1) : 0;
 }
 
 static void mon_decode_beef_node(const uint16_t *tbl, uint32_t ri, uint32_t gi, uint32_t bi,
@@ -350,7 +360,7 @@ static void mon_build_beef9(uint16_t *dst, const uint16_t *lower,
 }
 
 static void mon_sync_native_iso(uint8_t fw_style) {
-    int want_lock = (s_mon_enabled && s_mon_ei_base != 0 && s_mon_lock_iso) ? 1 : 0;
+    int want_lock = (s_mon_enabled && s_mon_lock_iso) ? 1 : 0;
     if (want_lock) {
         uint8_t target_code = MON_ISO_CODE_100;
         mon_resolve_style(fw_style, 0, &target_code, 0);
@@ -392,20 +402,20 @@ static void mon_push_core(void) {
     /* 1. Auto-lock or restore camera native ISO */
     mon_sync_native_iso(fw_style);
 
-    /* 2. Bottom status / legend bar (default ON; displays style-aware effective EI ISO) */
-    uint16_t eff_iso = mon_effective_ei_iso(fw_style);
+    /* 2. Bottom status / legend bar (default ON; EI and False Color are completely independent) */
+    uint16_t eff_iso = s_mon_enabled ? mon_effective_ei_iso(fw_style) : 0u;
     S1UiLvMonitorBar bar;
-    bar.visible    = (uint8_t)((s_mon_enabled && s_mon_bar_en && (eff_iso || s_mon_fc_mode)) ? 1u : 0u);
+    bar.visible    = (uint8_t)((s_mon_bar_en && (s_mon_enabled || s_mon_fc_mode != 0)) ? 1u : 0u);
     bar.fc_mode    = (uint8_t)s_mon_fc_mode;
-    bar.ei_ev      = (int8_t)s_mon_ei_ev;
+    bar.ei_ev      = s_mon_enabled ? (int8_t)s_mon_ei_ev : 0;
     bar.iso_locked = s_mon_iso_locked;
     bar.ei_iso     = eff_iso;
     bar.reserved   = 0u;
     (void)s1_sdk_set_lv_monitor_bar(s_tools_api, &bar);
 
-    /* 3. Core AVIO 9^3 layer (only active when pixel transform is needed!) */
-    int apply_ei  = (s_mon_ei_base != 0 && s_mon_ei_ev != 0) ? 1 : 0;
-    int need_avio = (s_mon_enabled && (apply_ei || s_mon_fc_mode != 0)) ? 1 : 0;
+    /* 3. Core AVIO 9^3 layer (EI and False Color work independently OR simultaneously in 1 pass!) */
+    int apply_ei  = (s_mon_enabled && s_mon_ei_ev != 0) ? 1 : 0;
+    int need_avio = (apply_ei || s_mon_fc_mode != 0) ? 1 : 0;
     if (s_mon_avio_h != S1_AVIO_INVALID_HANDLE) {
         if (need_avio) {
             const uint16_t *lower = s1_sdk_avio_get_lower_table(s_tools_api, s_mon_avio_h);
@@ -420,8 +430,8 @@ static void mon_push_core(void) {
 
 static void mon_on_lower_change(void *ctx) {
     (void)ctx;
-    int apply_ei = (s_mon_ei_base != 0 && s_mon_ei_ev != 0) ? 1 : 0;
-    if (s_mon_enabled && (apply_ei || s_mon_fc_mode != 0))
+    int apply_ei = (s_mon_enabled && s_mon_ei_ev != 0) ? 1 : 0;
+    if (apply_ei || s_mon_fc_mode != 0)
         mon_push_core();
 }
 
@@ -436,7 +446,7 @@ static void mon_sched_tick(void *ctx) {
         mon_push_core();
         return;
     }
-    if (s_mon_enabled && s_mon_ei_base != 0 && s_mon_lock_iso && s_mon_iso_locked) {
+    if (s_mon_enabled && s_mon_lock_iso && s_mon_iso_locked) {
         uint8_t target_code = MON_ISO_CODE_100;
         mon_resolve_style(fw_style, 0, &target_code, 0);
         if (mon_hw_get_iso() != target_code && mon_hw_iso_can_touch())
@@ -476,44 +486,23 @@ static uint32_t mon_fmt_ei_short(char *dst, uint32_t pos, uint32_t cap, uint8_t 
 static void mon_fmt_settings_summary(char *buf, uint32_t cap) {
     if (!buf || cap == 0u) return;
     mon_clamp_state();
-    if (!s_mon_ei_base && !s_mon_fc_mode) {
-        (void)mon_app(buf, 0u, cap, "未选|None");
-        return;
-    }
     uint8_t fw_style = mon_hw_get_style();
     uint32_t p = 0u;
-    if (s_mon_ei_base && s_mon_fc_mode) {
-        uint16_t iso = mon_effective_ei_iso(fw_style);
-        p = mon_app(buf, p, cap, "EI");
-        p = mon_app_u32(buf, p, cap, iso);
-        p = mon_app(buf, p, cap, " / 伪色|EI");
-        p = mon_app_u32(buf, p, cap, iso);
-        (void)mon_app(buf, p, cap, " / FC");
-        return;
-    }
-    if (s_mon_ei_base) {
-        p = mon_fmt_ei_short(buf, p, cap, fw_style);
-        p = mon_app(buf, p, cap, "|");
-        (void)mon_fmt_ei_short(buf, p, cap, fw_style);
-        return;
-    }
-    (void)mon_app(buf, 0u, cap, (s_mon_fc_mode == 1) ? "伪色(视频)|FC(Video)" : "伪色(完整)|FC(Full)");
+    p = mon_fmt_ei_short(buf, p, cap, fw_style);
+    p = mon_app(buf, p, cap, "|");
+    (void)mon_fmt_ei_short(buf, p, cap, fw_style);
 }
 
 static void mon_fmt_live_ref(char *buf, uint32_t cap) {
     if (!buf || cap == 0u) return;
     mon_clamp_state();
-    if (!s_mon_enabled) {
-        (void)mon_app(buf, 0u, cap, "未启用 (需开启总开关)|Inactive (Master OFF)");
-        return;
-    }
-    if (!s_mon_ei_base && !s_mon_fc_mode) {
-        (void)mon_app(buf, 0u, cap, "请选择 EI 或伪色|Select EI or False Color");
+    if (!s_mon_enabled && !s_mon_fc_mode) {
+        (void)mon_app(buf, 0u, cap, "未启用|Inactive");
         return;
     }
     uint8_t fw_style = mon_hw_get_style();
     uint32_t p = 0u;
-    if (s_mon_ei_base) {
+    if (s_mon_enabled) {
         uint16_t base_iso = 100u;
         mon_resolve_style(fw_style, &base_iso, 0, 0);
         uint16_t eff_iso = mon_effective_ei_iso(fw_style);
@@ -526,24 +515,34 @@ static void mon_fmt_live_ref(char *buf, uint32_t cap) {
         p = mon_app(buf, p, cap, "EV)");
     }
     if (s_mon_fc_mode) {
-        if (s_mon_ei_base) p = mon_app(buf, p, cap, " + ");
-        p = mon_app(buf, p, cap, (s_mon_fc_mode == 1) ? "FC 16-235" : "FC 0-255");
+        if (s_mon_enabled) p = mon_app(buf, p, cap, " + ");
+        (void)mon_app(buf, p, cap, (s_mon_fc_mode == 1) ? "FC 16-235" : "FC 0-255");
     }
 }
 
 static void on_mon_enabled_chg(int32_t nv) {
     s_mon_enabled = nv ? 1 : 0;
+    mon_clamp_state();
     tools_sync_mon_float_visibility();
     mon_push_core();
-    if (s_mon_enabled && !s_mon_ei_base && !s_mon_fc_mode && s_tools_api && s_tools_api->ui_show_toast) {
-        s_tools_api->ui_show_toast(
-            "曝光监看已开启\n请在设置中选择 EI 基准或伪色|Exposure Monitor ON\nSelect EI or False Color in Settings",
-            S1_UI_TOAST_INFO);
-    }
 }
 
 static void on_mon_param_chg(int32_t nv) {
     (void)nv;
+    mon_clamp_state();
+    tools_sync_mon_float_visibility();
+    mon_push_core();
+}
+
+static void on_mon_flt_mode_chg(int32_t nv) {
+    if (nv <= 0) {
+        s_mon_flt_mode = 0;
+        s_mon_enabled  = 0;
+    } else {
+        s_mon_flt_mode = (nv >= 2) ? 2 : 1;
+        s_mon_enabled  = 1;
+        s_mon_ei_base  = (s_mon_flt_mode == 2) ? 1 : 0;
+    }
     tools_sync_mon_float_visibility();
     mon_push_core();
 }
@@ -553,20 +552,33 @@ static void on_mon_float_en_chg(int32_t nv) {
     tools_sync_mon_float_visibility();
     if (s_tools_api && s_tools_api->ui_show_toast) {
         s_tools_api->ui_show_toast(
-            s_mon_float_en ? "曝光监看已加入 TOOLS 快捷浮窗|Monitor Added to TOOLS Float"
-                           : "曝光监看已移出 TOOLS 快捷浮窗|Monitor Removed from TOOLS Float",
+            s_mon_float_en ? "EI 已加入 TOOLS 快捷浮窗|EI Added to TOOLS Float"
+                           : "EI 已移出 TOOLS 快捷浮窗|EI Removed from TOOLS Float",
+            S1_UI_TOAST_INFO);
+    }
+}
+
+static void on_mon_fc_float_en_chg(int32_t nv) {
+    s_mon_fc_float_en = nv ? 1 : 0;
+    tools_sync_mon_float_visibility();
+    if (s_tools_api && s_tools_api->ui_show_toast) {
+        s_tools_api->ui_show_toast(
+            s_mon_fc_float_en ? "伪色已加入 TOOLS 快捷浮窗|False Color Added to Float"
+                              : "伪色已移出 TOOLS 快捷浮窗|False Color Removed from Float",
             S1_UI_TOAST_INFO);
     }
 }
 
 static void mon_reset_defaults(void) {
     s_mon_enabled     = 0;
-    s_mon_ei_base     = 0;
+    s_mon_ei_base     = 0; /* Default Low Native */
+    s_mon_flt_mode    = 0; /* OFF */
     s_mon_ei_ev       = 0;
     s_mon_lock_iso    = 1; /* Default ON: lock camera ISO to active style's native ISO */
     s_mon_fc_mode     = 0;
     s_mon_bar_en      = 1; /* Default ON */
     s_mon_float_en    = 0; /* Default OFF */
+    s_mon_fc_float_en = 0; /* Default OFF */
     s_mon_avio_h      = S1_AVIO_INVALID_HANDLE;
     s_mon_sched_id    = S1_SCHED_INVALID_ID;
     s_mon_in_sync     = 0u;
