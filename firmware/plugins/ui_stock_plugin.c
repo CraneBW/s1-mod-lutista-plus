@@ -50,8 +50,8 @@ static const char *ui_group_title(uint8_t id) {
     static const char *const names[] = {"通用|General", "基本|Basic",      "自由|Free LUT",
                                         "预设|Presets", "输出|Output",     "目录与状态|Catalog & Status",
                                         "视频|Video",   "卡槽|Card Slots", "帘幕|Curtain",
-                                        "对焦|Focus",   "导出|Export",     "配置|Configuration",
-                                        "系统|System",  "快捷|Quick Bar"};
+                                        "对焦|Focus",   "构图|Guides",     "导出|Export",
+                                        "配置|Configuration", "系统|System", "快捷|Quick Bar"};
     return names[id];
 }
 
@@ -75,6 +75,7 @@ static uint8_t source_group(uint8_t mod, unsigned i, unsigned count) {
                                   PRESETS, PRESETS, OUTPUT, OUTPUT, OUTPUT, CATALOG, CATALOG, CATALOG};
     if (mod == UI_LUT && count == sizeof(lut)) return lut[i];
     if (mod == UI_UNLOCK && count == 8) return i < 2 || i == 7 ? VIDEO : CARDS;
+    if (mod == UI_TOOLS && count == 6) return i < 2 ? CURTAIN : i < 4 ? FOCUS : GUIDES;
     if (mod == UI_TOOLS && count == 4) return i < 2 ? CURTAIN : FOCUS;
     if (mod == UI_BACKUP && count == 3) return EXPORT;
     if (mod == UI_CORE) return i < 2 ? CONFIG : SYSTEM;
@@ -781,6 +782,14 @@ static void group_icon(int id, int y, uint32_t c, uint32_t bg) {
         paint->rect(x - 28, y - 6, 56, 12, bg);
         paint->rect(x - 8, y - 8, 16, 16, c);
         break;
+    case GUIDES:
+        paint->rect(x - 28, y - 22, 56, 44, c);
+        paint->rect(x - 23, y - 17, 46, 34, bg);
+        paint->rect(x - 8, y - 17, 4, 34, c);
+        paint->rect(x + 4, y - 17, 4, 34, c);
+        paint->rect(x - 23, y - 7, 46, 4, c);
+        paint->rect(x - 23, y + 3, 46, 4, c);
+        break;
     case EXPORT:
         paint->path(x, y, down, 7, c, 1);
         paint->rect(x - 26, y + 9, 52, 16, c);
@@ -1234,7 +1243,9 @@ static const S1UiSkinOps stock_ops = {
 
 __attribute__((section(".text.plugin_init")))
 int plugin_init(const S1SdkApi *api) {
-    if (!api || api->abi_major != 2 || api->abi_minor < 5 || api->struct_size < sizeof(S1UiSkinSdk))
+    if (!api || api->abi_major != 2 || api->abi_minor < 5 ||
+        api->struct_size < offsetof(S1UiSkinSdk, ui_register_skin) +
+                           sizeof(((const S1UiSkinSdk *)0)->ui_register_skin))
         return -1;
     const S1UiSkinSdk *sdk = (const S1UiSkinSdk *)api;
     if (!sdk->ui_skin_host || !sdk->ui_register_skin) return -1;

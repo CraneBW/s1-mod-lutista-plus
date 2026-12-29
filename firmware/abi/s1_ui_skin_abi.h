@@ -1,6 +1,7 @@
 #ifndef S1_UI_SKIN_ABI_H
 #define S1_UI_SKIN_ABI_H
 
+#include <stddef.h>
 #include "s1_sdk_abi.h"
 
 #define S1_UI_SKIN_ABI 1u
@@ -81,6 +82,17 @@ typedef struct {
     S1SdkApi base;
     const S1UiSkinHost *(*ui_skin_host)(void);
     int (*ui_register_skin)(int32_t owner_slot, const S1UiSkinOps *ops);
+    int (*ui_set_lv_guides)(const S1UiLvGuides *g);
 } S1UiSkinSdk;
+
+static inline int s1_sdk_set_lv_guides(const S1SdkApi *api, const S1UiLvGuides *g) {
+    if (!api || api->abi_major != 2u || api->abi_minor < 5u) return -1;
+    if (api->struct_size < offsetof(S1UiSkinSdk, ui_set_lv_guides) +
+                           sizeof(((const S1UiSkinSdk *)0)->ui_set_lv_guides))
+        return -1;
+    const S1UiSkinSdk *sdk = (const S1UiSkinSdk *)api;
+    if (!sdk->ui_set_lv_guides) return -1;
+    return sdk->ui_set_lv_guides(g);
+}
 
 #endif
