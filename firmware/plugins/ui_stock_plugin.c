@@ -455,6 +455,9 @@ static void stock_mode(uint8_t mode) {
         s_picker_count = host->count(host->picker(0));
         sync_menu();
     }
+    if (mode == S1_UI_MODE_FLOAT) {
+        float_focus(host->cursor());
+    }
     if (mode == S1_UI_MODE_CLOSED) {
         if (!has_menu_path()) s_focus = UI_MODULE;
         s_help = 0;

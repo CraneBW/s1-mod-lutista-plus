@@ -54,6 +54,13 @@ typedef struct {
 } S1UiMenuPosition;
 
 typedef struct {
+    const S1UiItem *item;
+    uint16_t cursor;
+    uint8_t  valid;
+    uint8_t  row2_focus;
+} S1UiFloatPosition;
+
+typedef struct {
     uint8_t  active;
     uint8_t  kind;
     uint32_t until_tick;
@@ -76,6 +83,7 @@ static S1UiRuntimeState s_ui;
 static S1UiPluginRec    s_plugins[S1_UI_MAX_PLUGINS];
 static S1UiNavFrame     s_nav[S1_UI_NAV_DEPTH];
 static S1UiMenuPosition s_menu_position;
+static S1UiFloatPosition s_float_pos[S1_UI_HOTKEY_OPT_COUNT];
 static S1UiToast        s_toast;
 static S1UiProgressState s_prog;
 static s1_ui_lv_hud_cb_fn s_lv_hud_cb = 0;
@@ -706,6 +714,48 @@ static void ui_notify_float_change(uint8_t changed_idx) {
         s1_ui_show_toast(msg, S1_UI_TOAST_INFO);
 }
 
+static uint16_t menu_find(const S1UiItem *const *rows, uint16_t n, const S1UiItem *item);
+
+static void remember_float(void) {
+    if (s_active_float_hk < 0 || s_active_float_hk >= (int32_t)S1_UI_HOTKEY_OPT_COUNT) return;
+    const S1UiItem *items[S1_UI_MAX_MERGED_ITEMS];
+    uint16_t cnt = ui_collect_merged_float(s_active_float_hk, items, 0, S1_UI_MAX_MERGED_ITEMS);
+    uint16_t cur = s_float_hk_cursor[s_active_float_hk];
+    S1UiFloatPosition *fp = &s_float_pos[s_active_float_hk];
+    fp->valid      = 1u;
+    fp->cursor     = cur;
+    fp->item       = (cur < cnt) ? items[cur] : 0;
+    fp->row2_focus = s_float_row2_focus ? 1u : 0u;
+}
+
+static void restore_float(int32_t hk_idx, const S1UiItem *const *items, uint16_t cnt) {
+    uint16_t cur = 0u;
+    uint8_t  r2  = 0u;
+    if (hk_idx >= 0 && hk_idx < (int32_t)S1_UI_HOTKEY_OPT_COUNT && cnt > 0u) {
+        const S1UiFloatPosition *fp = &s_float_pos[hk_idx];
+        if (fp->valid) {
+            uint16_t found = menu_find(items, cnt, fp->item);
+            if (found < cnt && !(items[found]->flags & S1_UI_FLAG_DISABLED)) {
+                cur = found;
+                r2  = fp->row2_focus ? 1u : 0u;
+            } else {
+                uint16_t base = (fp->cursor < cnt) ? fp->cursor : (uint16_t)(cnt - 1u);
+                unsigned best = S1_UI_MAX_MERGED_ITEMS;
+                for (uint16_t i = 0u; i < cnt; ++i) {
+                    unsigned dist = (i > base) ? (unsigned)(i - base) : (unsigned)(base - i);
+                    if (!(items[i]->flags & S1_UI_FLAG_DISABLED) && dist <= best) {
+                        best = dist;
+                        cur  = i;
+                    }
+                }
+                r2 = 0u;
+            }
+        }
+    }
+    s_float_hk_cursor[hk_idx] = cur;
+    s_float_row2_focus = r2;
+}
+
 static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
     int32_t hk_idx = (int32_t)(intptr_t)ctx;
     if (ev->key_id == s_set_tail) return S1_KEY_CONSUME;
@@ -713,18 +763,18 @@ static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
     if (!s_global_float_en) return S1_KEY_PASS;
     if (hk_idx < 0 || hk_idx >= (int32_t)S1_UI_HOTKEY_OPT_COUNT) return S1_KEY_PASS;
 
-    uint16_t cnt = ui_collect_merged_float(hk_idx, 0, 0, S1_UI_MAX_MERGED_ITEMS);
+    const S1UiItem *items[S1_UI_MAX_MERGED_ITEMS];
+    uint16_t cnt = ui_collect_merged_float(hk_idx, items, 0, S1_UI_MAX_MERGED_ITEMS);
     if (cnt == 0u) return S1_KEY_PASS;
 
     s_active_float_hk = hk_idx;
-    if (s_float_hk_cursor[hk_idx] >= cnt) s_float_hk_cursor[hk_idx] = 0u;
+    restore_float(hk_idx, items, cnt);
     ui_resolve_float_owner(s_float_hk_cursor[hk_idx]);
 
     s_ui.mode = S1_UI_MODE_FLOAT;
     s_ui.disp_peek = 0u;
     s_ui.open_float_cnt++;
     s_confirm_item = 0;
-    s_float_row2_focus = 0u;
     ui_reset_touch_state();
     s1_key_set_ui_intercept(0u);
     skin_mode_changed();
@@ -1719,7 +1769,13 @@ int s1_ui_init(void) {
     s_tab_focus = 0u;
     s_float_row2_focus = 0u;
     s_active_float_hk = -1;
-    for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) s_float_hk_cursor[k] = 0u;
+    for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) {
+        s_float_hk_cursor[k] = 0u;
+        s_float_pos[k].valid = 0u;
+        s_float_pos[k].item = 0;
+        s_float_pos[k].cursor = 0u;
+        s_float_pos[k].row2_focus = 0u;
+    }
     ui_reset_touch_state();
     s1_key_set_ui_intercept(0u);
     s_toast.active = 0u;
@@ -2095,6 +2151,9 @@ void s1_ui_close(void) {
     if (s_ui.mode == S1_UI_MODE_CLOSED) return;
     if (s_ui.mode == S1_UI_MODE_MENU) {
         remember_menu();
+        if (s_confirm_item) s_toast.active = 0u;
+    } else if (s_ui.mode == S1_UI_MODE_FLOAT) {
+        remember_float();
         if (s_confirm_item) s_toast.active = 0u;
     }
     s_ui.mode = S1_UI_MODE_CLOSED;

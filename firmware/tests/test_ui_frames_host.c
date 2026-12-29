@@ -316,7 +316,11 @@ static void preview(void) {
 static void deferred(void) {
     for (int pass = 0; pass < 2; ++pass) {
         open_bar(0x80000);
-        tap(508, 570); /* third visible control */
+        if (!pass) {
+            /* Resumes FI_STR1 (index 3) from previous Quick Bar visit, then steps to LUT 1 (index 2). */
+            assert(s1_ui_get_active_cursor() == 3);
+            dial(1);
+        }
         assert(s1_ui_get_active_cursor() == 2);
         unsigned io = opens;
         for (int i = 0; i < 6; ++i) dial(i % 2 ? 4 : 8);
@@ -579,6 +583,9 @@ static void floats(void) {
         int n = s1_ui_get_active_items(list, UI_CAP);
         /* +2 default-ON optics items (FI_GLOW + FI_GRAIN): Free=14, Preset(off)=10, Preset(on)=12, Film(on)=11 */
         assert(n == (mode == 0 ? 14 : mode == 1 ? 10 : mode == 2 ? 12 : 11));
+        /* Float position memory resumes the last TOOLS item across mode changes! */
+        if (mode > 0) assert(s1_ui_get_active_cursor() == n - 1);
+        while (s1_ui_get_active_cursor() != 0) dial(2);
         for (int i = 0; i < n; ++i) {
             assert(s1_ui_get_active_cursor() == i);
             int owner = s_ui.active_float_idx;
@@ -611,8 +618,7 @@ static void floats(void) {
     s_work_mode = LUT_WORK_FREE;
     sync_ui_visibility();
     open_bar(0x80000);
-    key(2);
-    key(2);
+    while (s1_ui_get_active_cursor() != 2) dial(2);
     tap(156, 235);
     int picked = s_free_l1_idx;
     touch(170, 360, 1, 1);
@@ -627,8 +633,7 @@ static void floats(void) {
     s_free_l1_name[0] = 0;
     tick += 100;
     open_bar(0x80000);
-    dial(2);
-    dial(2);
+    assert(s1_ui_get_active_cursor() == 2);
     tap(378, 96);
     for (int i = 0; i < 6; ++i) dial(8);
     assert(!s_free_l1_idx && !s_stars[0]);

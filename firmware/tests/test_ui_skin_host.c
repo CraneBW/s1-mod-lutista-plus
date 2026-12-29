@@ -309,6 +309,71 @@ static void test_float_settings_entry(const S1UiSkinSdk *api, int stock) {
                  "[PASS] test_float_settings_entry_builtin");
 }
 
+static void test_float_position(const S1UiSkinSdk *api, int stock) {
+    static int32_t f_en = 1, f_mode = 0, f_str = 50, f_grain = 20;
+    static const char *const k_modes[2] = { "Free", "Film" };
+    static S1UiItem f_items[4];
+    f_items[0] = (S1UiItem){ .type = S1_UI_TOGGLE, .label = "LUT", .u.toggle = { &f_en, 0 } };
+    f_items[1] = (S1UiItem){ .type = S1_UI_ENUM,   .label = "Mode", .u.enm = { &f_mode, k_modes, 2u, 0 } };
+    f_items[2] = (S1UiItem){ .type = S1_UI_INT,    .label = "Str",  .u.num = { &f_str, 0, 100, 5, 4, 0, "%", 0 } };
+    f_items[3] = (S1UiItem){ .type = S1_UI_INT,    .label = "Grain",.u.num = { &f_grain, 0, 100, 5, 4, 0, "%", 0 } };
+    static const S1UiPluginDesc f_desc = {
+        .tab_title = "LUT", .main_items = f_items, .main_count = 4,
+        .float_items = f_items, .float_count = 4,
+        .default_float_en = 1, .default_hotkey = S1_UI_HOTKEY_FN1
+    };
+
+    const S1UiSkinHost *ui = ui_skin_host();
+    s1_kv_host_set_io(0, 0);
+    s1_kv_init(0);
+    assert(!s1_key_init() && !s1_ui_init());
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(!s1_ui_register_plugin(&f_desc));
+    if (stock) {
+        s1_ui_set_loading_owner(6, "UI_STOCK.S1P");
+        assert(!plugin_init(&api->base));
+    }
+
+    const S1UiItem *rows[UI_CAP];
+    /* 1. Open Float -> move to Str (index 2) -> enter Row 2 -> close via BACK -> reopen */
+    nav_tick = 500u;
+    open_bar(nav_tick); nav_tick += 60u;
+    assert(ui->cursor() == 0u && !ui->row2());
+    menu_key_packet(K_RIGHT, 0);
+    menu_key_packet(K_RIGHT, 0);
+    menu_key_packet(K_DOWN, 0);
+    assert(ui->cursor() == 2u && ui->row2());
+    menu_key_packet(K_BACK, 0);
+    assert(ui->state->mode == S1_UI_MODE_CLOSED);
+
+    open_bar(nav_tick); nav_tick += 60u;
+    assert(ui->items(rows, UI_CAP) == 4u && ui->cursor() == 2u && rows[2] == &f_items[2] && ui->row2());
+
+    /* 2. Close via half-shutter, visit Main Menu, then reopen Float -> still on Str in Row 2! */
+    menu_key_packet(K_HALF, K_HALF);
+    assert(ui->state->mode == S1_UI_MODE_CLOSED);
+    s1_ui_open_menu();
+    s1_ui_close();
+    open_bar(nav_tick); nav_tick += 60u;
+    assert(ui->cursor() == 2u && ui->row2());
+    menu_key_packet(K_BACK, 0);
+
+    /* 3. Hide an earlier item (Mode) -> Str shifts from index 2 to 1, pointer memory tracks Str + Row 2! */
+    f_items[1].flags |= S1_UI_FLAG_HIDDEN;
+    open_bar(nav_tick); nav_tick += 60u;
+    assert(ui->items(rows, UI_CAP) == 3u && ui->cursor() == 1u && rows[1] == &f_items[2] && ui->row2());
+    menu_key_packet(K_BACK, 0);
+
+    /* 4. Hide the remembered item itself (Str) -> fallback to nearest enabled item & reset Row 2 to 0! */
+    f_items[2].flags |= S1_UI_FLAG_HIDDEN;
+    open_bar(nav_tick); nav_tick += 60u;
+    assert(ui->items(rows, UI_CAP) == 2u && ui->cursor() == 1u && rows[1] == &f_items[3] && !ui->row2());
+    menu_key_packet(K_BACK, 0);
+
+    puts(stock ? "[PASS] test_float_position_stock" :
+                 "[PASS] test_float_position_builtin");
+}
+
 int main(void) {
     s1_hook_init(0);
     s1_kv_init(0);
@@ -396,5 +461,7 @@ int main(void) {
     test_menu_position(&api, 1);
     test_float_settings_entry(&api, 0);
     test_float_settings_entry(&api, 1);
+    test_float_position(&api, 0);
+    test_float_position(&api, 1);
     return 0;
 }
