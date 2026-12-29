@@ -42,6 +42,66 @@ SAFE_NAND = S1_DEVKIT_ROOT / "_scratch/s1-updater-proto/candidate_stage1_safe.bi
 SEED_NVME = S1_DEVKIT_ROOT / "_scratch/boot-baseline-20261212-g3-task294-command05-v20/case-actual43-next01/nvme.raw"
 
 
+def extract_fat32_file(disk_path: Path, subdir: str | None, name: str) -> bytes | None:
+    """Extract an 8.3 file from FAT32 subdir (if given) or root directory."""
+    if not subdir:
+        return extract_fat32_root_file(disk_path, name)
+    want_dir = subdir.upper().ljust(11).encode("ascii")
+    stem, _, ext = name.upper().partition(".")
+    want_file = (stem[:8].ljust(8) + ext[:3].ljust(3)).encode("ascii")
+    with disk_path.open("rb") as f:
+        bpb = f.read(512)
+        bps = struct.unpack_from("<H", bpb, 11)[0]
+        spc = bpb[13]
+        rsvd = struct.unpack_from("<H", bpb, 14)[0]
+        nfats = bpb[16]
+        fatsz = struct.unpack_from("<I", bpb, 36)[0]
+        root_clus = struct.unpack_from("<I", bpb, 44)[0]
+        clus_bytes = bps * spc
+        fat0_off = rsvd * bps
+        data_off = (rsvd + nfats * fatsz) * bps
+
+        def read_chain(start_clus: int) -> bytes:
+            out = bytearray()
+            c = start_clus
+            while 2 <= c < 0x0FFFFFF8:
+                f.seek(data_off + (c - 2) * clus_bytes)
+                out.extend(f.read(clus_bytes))
+                f.seek(fat0_off + c * 4)
+                c = struct.unpack("<I", f.read(4))[0] & 0x0FFFFFFF
+            return bytes(out)
+
+        root_data = read_chain(root_clus)
+        sub_clus = 0
+        for off in range(0, len(root_data), 32):
+            ent = root_data[off:off + 32]
+            if ent[0] == 0:
+                break
+            if ent[0] == 0xE5 or not (ent[11] & 0x10):
+                continue
+            if ent[:11] == want_dir:
+                hi = struct.unpack_from("<H", ent, 20)[0]
+                lo = struct.unpack_from("<H", ent, 26)[0]
+                sub_clus = (hi << 16) | lo
+                break
+        if sub_clus < 2:
+            return None
+        sub_data = read_chain(sub_clus)
+        for off in range(0, len(sub_data), 32):
+            ent = sub_data[off:off + 32]
+            if ent[0] == 0:
+                break
+            if ent[0] == 0xE5 or (ent[11] & 0x18):
+                continue
+            if ent[:11] == want_file:
+                hi = struct.unpack_from("<H", ent, 20)[0]
+                lo = struct.unpack_from("<H", ent, 26)[0]
+                sz = struct.unpack_from("<I", ent, 28)[0]
+                fc = (hi << 16) | lo
+                return read_chain(fc)[:sz] if fc >= 2 else b""
+    return None
+
+
 def load_elf_syms(elf_path: Path) -> dict[str, int]:
     res = subprocess.run(["arm-none-eabi-nm", "-S", str(elf_path)], capture_output=True, text=True, check=True)
     syms: dict[str, int] = {}
@@ -368,7 +428,7 @@ def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     assert SAFE_NAND.is_file(), f"Missing {SAFE_NAND}"
     assert SEED_NVME.is_file(), f"Missing {SEED_NVME}"
-    for req in ("S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "BACKUP.S1P"):
+    for req in ("S1_DK.BIN", "LUTISTA/S1_PLUG.LST", "LUTISTA/LUT.S1P", "LUTISTA/BACKUP.S1P"):
         assert (SD_DIR / req).is_file(), f"Missing {SD_DIR / req} (run build_lutista.py first)"
 
     syms = load_elf_syms(BUILD_DIR / "S1_DK.elf")
@@ -401,8 +461,12 @@ def main() -> None:
     lut_files.append(("LIST.TXT", b"# Lutista+ exFAT manifest test\r\nKODAK23.S1L|Kodak 2383 Warm\r\nMISSING.CUBE\r\n"))
     inject_fat32_files(
         test_disk,
-        [(n, (SD_DIR / n).read_bytes()) for n in ("S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "BACKUP.S1P")],
-        subdirs={"LUT": lut_files},
+        [("S1_DK.BIN", (SD_DIR / "S1_DK.BIN").read_bytes())],
+        subdirs={
+            "LUTISTA": [(n, (SD_DIR / "LUTISTA" / n).read_bytes())
+                        for n in ("S1_PLUG.LST", "LUT.S1P", "BACKUP.S1P")],
+            "LUT": lut_files,
+        },
     )
 
     work_disk: Path | None = None
@@ -762,9 +826,9 @@ def main() -> None:
         sess.close()
         test_disk.unlink(missing_ok=True)
 
-    # --- Verify Disk Outputs: S1_BAK.BIN & S1_UD_A.BIN ---
+    # --- Verify Disk Outputs: LUTISTA/S1_BAK.BIN & LUTISTA/S1_UD_A.BIN ---
     assert work_disk is not None and work_disk.is_file()
-    bak = extract_fat32_root_file(work_disk, "S1_BAK.BIN")
+    bak = extract_fat32_file(work_disk, "LUTISTA", "S1_BAK.BIN") or extract_fat32_root_file(work_disk, "S1_BAK.BIN")
     assert bak is not None and len(bak) == 524352, f"S1_BAK.BIN missing or wrong size: {None if bak is None else len(bak)}"
     pay = bak[:524288]
     magic, ver, _, _, _, g0, g1, cal_va, cal_sz, pay_crc, _, pay_sha = struct.unpack_from("<IHHHHHHIIII32s", bak, 524288)
@@ -772,8 +836,8 @@ def main() -> None:
     assert pay_crc == (zlib.crc32(pay) & 0xFFFFFFFF) and pay_sha == hashlib.sha256(pay).digest()
     print(f"[DISK] S1_BAK.BIN OK: 524352 B, sha256={pay_sha.hex()[:16]}...", flush=True)
 
-    kv_a = extract_fat32_root_file(work_disk, "S1_UD_A.BIN")
-    kv_b = extract_fat32_root_file(work_disk, "S1_UD_B.BIN")
+    kv_a = extract_fat32_file(work_disk, "LUTISTA", "S1_UD_A.BIN") or extract_fat32_root_file(work_disk, "S1_UD_A.BIN")
+    kv_b = extract_fat32_file(work_disk, "LUTISTA", "S1_UD_B.BIN") or extract_fat32_root_file(work_disk, "S1_UD_B.BIN")
     kv_info = {}
     if kv_a is not None:
         kv_info["S1_UD_A.BIN"] = decode_s1kv(kv_a)

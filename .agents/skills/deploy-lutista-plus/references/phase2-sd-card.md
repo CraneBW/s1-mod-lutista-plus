@@ -43,19 +43,21 @@ This runs host unit tests, ARMv7 Zero-FPU / Zero-ARM-BLX / stack-frame (`<= 1024
 - Copy files **directly to the card root** — never wrap them in an `sd_card\` subfolder:
 
 ```text
-F:\                   # Replace F: with your card's actual Windows drive letter
-├── S1_DK.BIN
-├── S1_PLUG.LST
-├── LUT.S1P
-├── UNLOCK.S1P
-├── TOOLS.S1P
-├── REMOTE.S1P
-├── BACKUP.S1P
-├── UI_STOCK.S1P
-├── S1_WEB.ELF
-├── SHA256SUMS.txt
-└── LUT\              # Optional user LUT folder (can be empty initially)
+F:\                       # Replace F: with your card's actual Windows drive letter
+├── S1_DK.BIN             # Stage-2 core (sole required root file; delete to revert to stock)
+├── LUTISTA\              # All plugins, manifest, companion server, KV config, backup & checksums
+│   ├── S1_PLUG.LST
+│   ├── LUT.S1P
+│   ├── UNLOCK.S1P
+│   ├── TOOLS.S1P
+│   ├── REMOTE.S1P
+│   ├── BACKUP.S1P
+│   ├── UI_STOCK.S1P
+│   ├── S1_WEB.ELF
+│   └── SHA256SUMS.txt
+└── LUT\                  # Optional user LUT folder (can be empty initially)
 ```
+*(Legacy root layout remains backward-compatible; when both exist, `LUTISTA\` strictly takes priority and existing root `S1_UD_A/B.BIN` configs migrate seamlessly into `LUTISTA\` on next save.)*
 
 ---
 

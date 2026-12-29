@@ -17,6 +17,7 @@
  */
 #include <stdint.h>
 #include "s1_kv_abi.h"
+#include "s1_fs_abi.h"
 #include "s1_fw_syms.h"
 #include "s1_stage1_abi.h"
 
@@ -25,10 +26,15 @@ typedef int (*s1_kv_host_read_fn)(const char *path, uint8_t *buf, uint32_t max_l
 typedef int (*s1_kv_host_write_fn)(const char *path, const uint8_t *buf, uint32_t len);
 static s1_kv_host_read_fn  s_host_read = 0;
 static s1_kv_host_write_fn s_host_write = 0;
+static int                 s_host_lutista_dir = 0;
 
 void s1_kv_host_set_io(s1_kv_host_read_fn rd, s1_kv_host_write_fn wr) {
     s_host_read = rd;
     s_host_write = wr;
+}
+
+void s1_kv_host_set_lutista_dir(int exists) {
+    s_host_lutista_dir = exists ? 1 : 0;
 }
 #else
 typedef int32_t (*fw_vfs_open64_fn)(void *handle_28b, const char *path, uint32_t disp, uint32_t mode);
@@ -65,6 +71,7 @@ static S1KvEntry        s_entries[S1_KV_MAX_ENTRIES];
 static uint8_t          s_pool[S1_KV_POOL_BYTES];
 static uint32_t         s_pool_used = 0u;
 static char             s_loading_owner[S1_KV_NAME_MAX];
+static uint8_t          s_kv_use_subdir = 0u;
 static uint8_t          s_wire_buf[S1_KV_WIRE_BUF_BYTES] __attribute__((aligned(64)));
 #ifndef S1_HOST_TEST
 static uint8_t         *s_kv_uc_io  = 0;
@@ -189,14 +196,34 @@ void s1_kv_normalize_mod_name(const char *raw, char *out, uint32_t cap) {
     out[w] = '\0';
 }
 
-static void kv_build_slot_path(uint8_t drive_idx, uint8_t slot_b, char out[16]) {
+static void kv_build_slot_path(uint8_t drive_idx, uint8_t use_subdir, uint8_t slot_b, char out[32]) {
     out[0] = (drive_idx == 1u) ? 'B' : ((drive_idx == 2u) ? 'C' : 'A');
     out[1] = ':';
     out[2] = '\\';
-    const char *fn = slot_b ? "S1_UD_B.BIN" : "S1_UD_A.BIN";
     uint32_t p = 3u;
+    if (use_subdir) {
+        const char *dir = "LUTISTA\\";
+        while (*dir) out[p++] = *dir++;
+    }
+    const char *fn = slot_b ? "S1_UD_B.BIN" : "S1_UD_A.BIN";
     while (*fn) out[p++] = *fn++;
     out[p] = '\0';
+}
+
+static int kv_lutista_dir_exists(uint8_t drive_idx) {
+#ifdef S1_HOST_TEST
+    (void)drive_idx;
+    return s_host_lutista_dir;
+#else
+    char dir_path[16];
+    dir_path[0] = (drive_idx == 1u) ? 'B' : ((drive_idx == 2u) ? 'C' : 'A');
+    dir_path[1] = ':'; dir_path[2] = '\\';
+    const char *d = "LUTISTA";
+    uint32_t p = 3u;
+    while (*d) dir_path[p++] = *d++;
+    dir_path[p] = '\0';
+    return s1_fs_dir_exists(dir_path) ? 1 : 0;
+#endif
 }
 
 static int kv_io_read_file(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len) {
@@ -441,17 +468,10 @@ static int kv_decode_wire(const uint8_t *buf, uint32_t len) {
     return 0;
 }
 
-void s1_kv_init(uint8_t drive_idx) {
-    kv_zero((uint8_t *)&s_state, (uint32_t)sizeof(s_state));
-    s_state.magic = S1_KV_STATE_MAGIC;
-    s_state.initialized = 1u;
-    s_state.drive_idx = drive_idx;
-    s_loading_owner[0] = '\0';
-    kv_clear_ram();
-
-    char path_a[16], path_b[16];
-    kv_build_slot_path(drive_idx, 0u, path_a);
-    kv_build_slot_path(drive_idx, 1u, path_b);
+static uint8_t kv_try_load_pair(uint8_t drive_idx, uint8_t use_subdir) {
+    char path_a[32], path_b[32];
+    kv_build_slot_path(drive_idx, use_subdir, 0u, path_a);
+    kv_build_slot_path(drive_idx, use_subdir, 1u, path_b);
 
     uint32_t len_a = 0u, gen_a = 0u;
     uint32_t len_b = 0u, gen_b = 0u;
@@ -469,13 +489,41 @@ void s1_kv_init(uint8_t drive_idx) {
     else if (ok_b) winner = 2u;
 
     if (winner == 2u) {
-        /* Slot B is already in s_wire_buf! */
-        if (kv_decode_wire(s_wire_buf, len_b) == 0)
+        if (kv_decode_wire(s_wire_buf, len_b) == 0) {
             s_state.active_slot = 2u;
+            return 2u;
+        }
     } else if (winner == 1u) {
         if (kv_io_read_file(path_a, s_wire_buf, S1_KV_WIRE_BUF_BYTES, &len_a) == 0 &&
-            kv_decode_wire(s_wire_buf, len_a) == 0)
+            kv_decode_wire(s_wire_buf, len_a) == 0) {
             s_state.active_slot = 1u;
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+void s1_kv_init(uint8_t drive_idx) {
+    kv_zero((uint8_t *)&s_state, (uint32_t)sizeof(s_state));
+    s_state.magic = S1_KV_STATE_MAGIC;
+    s_state.initialized = 1u;
+    s_state.drive_idx = drive_idx;
+    s_loading_owner[0] = '\0';
+    s_kv_use_subdir = 0u;
+    kv_clear_ram();
+
+    /* Strictly prefer new LUTISTA\S1_UD_A/B.BIN whenever present; only fall back to
+     * legacy root S1_UD_A/B.BIN if LUTISTA\ has no valid KV yet (with seamless migration
+     * into LUTISTA\ on next flush when the LUTISTA\ directory exists). */
+    if (kv_try_load_pair(drive_idx, 1u) != 0u) {
+        s_kv_use_subdir = 1u;
+    } else {
+        int has_dir = kv_lutista_dir_exists(drive_idx);
+        s_state.load_ok_slots = 0u;
+        uint8_t leg = kv_try_load_pair(drive_idx, 0u);
+        s_kv_use_subdir = has_dir ? 1u : 0u;
+        if (has_dir && leg != 0u)
+            s_state.active_slot = 0u; /* Next flush writes to LUTISTA\S1_UD_A.BIN */
     }
 
     (void)s1_kv_open_internal(S1_KV_SYS_MOD_NAME, 1u);
@@ -699,8 +747,8 @@ int s1_kv_flush(void) {
 
     /* Ping-pong: write into the INACTIVE slot (1->B, 2->A, 0->A) */
     uint8_t target_is_b = (s_state.active_slot == 1u) ? 1u : 0u;
-    char path[16];
-    kv_build_slot_path(s_state.drive_idx, target_is_b, path);
+    char path[32];
+    kv_build_slot_path(s_state.drive_idx, s_kv_use_subdir, target_is_b, path);
 
     if (kv_io_write_file(path, s_wire_buf, 24u + pay_len) != 0) {
         s_state.last_io_err++;

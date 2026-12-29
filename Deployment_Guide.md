@@ -102,17 +102,18 @@ python3 -B s1-tools/service-unlock/s1_menu_unlock.py
 
 ```text
 F:\
-├── S1_DK.BIN       核心
-├── S1_PLUG.LST     插件清单
-├── LUT.S1P         LUT 监看与照片处理
-├── UNLOCK.S1P      扩展功能（视频解锁与 SD 修复）
-├── TOOLS.S1P       实用小工具（关机快门帘保护、MF 陷阱对焦）
-├── REMOTE.S1P      Wi-Fi 无线伴侣、网页控制与高速相册传输
-├── BACKUP.S1P      本机 EEPROM 与校准数据备份
-├── UI_STOCK.S1P    可选仿松下原厂风格 UI 皮肤与快捷条（默认在 S1_PLUG.LST 中注释关闭）
-├── S1_WEB.ELF      REMOTE.S1P 按需加载的纯内存 Linux Web 服务
-├── SHA256SUMS.txt  供电脑核对上述九个文件
-└── LUT\            用户调色文件，可暂时留空
+├── S1_DK.BIN              核心（唯一必须放根目录的文件；删它即秒退纯原厂）
+├── LUTISTA\               插件、清单、配置与校验统一收纳目录（兼容旧根目录布局，共存时优先读此目录）
+│   ├── S1_PLUG.LST        插件清单
+│   ├── LUT.S1P            LUT 监看与照片处理
+│   ├── UNLOCK.S1P         扩展功能（视频解锁与 SD 修复）
+│   ├── TOOLS.S1P          实用小工具（关机快门帘、陷阱对焦、构图辅助、EI 与伪色监看）
+│   ├── REMOTE.S1P         Wi-Fi 无线伴侣、网页控制与高速相册传输
+│   ├── BACKUP.S1P         本机 EEPROM 与校准数据备份（导出至 LUTISTA\S1_BAK.BIN）
+│   ├── UI_STOCK.S1P       可选仿松下原厂风格 UI 皮肤与快捷条（默认注释关闭）
+│   ├── S1_WEB.ELF         REMOTE.S1P 按需加载的纯内存 Linux Web 服务
+│   └── SHA256SUMS.txt     供电脑核对上述九个文件
+└── LUT\                   用户调色文件，可暂时留空
 ```
 
 4. 首装保留默认清单和全部插件。用随包的校验清单核对**卡上副本**。以下两种方法任选一种。

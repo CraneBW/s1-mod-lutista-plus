@@ -868,17 +868,26 @@ static int ensure_web_and_wifi(const S1SdkApi *api, uint32_t wifi_cmd) {
         return -2;
     }
 
-    char elf_path[24];
-    elf_path[0] = get_drive_char(api); elf_path[1] = ':'; elf_path[2] = '\\';
-    const char *fn = "S1_WEB.ELF";
+    /* Prefer LUTISTA\S1_WEB.ELF first; fall back to legacy card root S1_WEB.ELF */
+    char elf_path[32];
+    uint32_t h[8];
+    char drv_ch = get_drive_char(api);
+    elf_path[0] = drv_ch; elf_path[1] = ':'; elf_path[2] = '\\';
+    const char *sub_fn = "LUTISTA\\S1_WEB.ELF";
     uint32_t p = 3u;
-    while (*fn) elf_path[p++] = *fn++;
+    while (*sub_fn) elf_path[p++] = *sub_fn++;
     elf_path[p] = '\0';
 
-    uint32_t h[8];
     if (api->vfs_open64(h, elf_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0) {
-        g_launch_err = -3;
-        return -3;
+        elf_path[0] = drv_ch; elf_path[1] = ':'; elf_path[2] = '\\';
+        const char *fn = "S1_WEB.ELF";
+        p = 3u;
+        while (*fn) elf_path[p++] = *fn++;
+        elf_path[p] = '\0';
+        if (api->vfs_open64(h, elf_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0) {
+            g_launch_err = -3;
+            return -3;
+        }
     }
 
     int64_t fsz = api->vfs_size64 ? api->vfs_size64(h) : -1;

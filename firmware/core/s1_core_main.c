@@ -112,21 +112,57 @@ static int32_t core_read_dma(void *handle_28b, uint8_t *io, uint32_t len) {
     return n;
 }
 
+static void core_build_path(char *dst, uint32_t cap, char drive_letter,
+                            const char *subdir, const char *rel_name) {
+    uint32_t pos = 0u;
+    if (cap < 4u) {
+        if (cap) dst[0] = '\0';
+        return;
+    }
+    dst[pos++] = drive_letter;
+    dst[pos++] = ':';
+    dst[pos++] = '\\';
+    if (subdir) {
+        for (uint32_t i = 0u; subdir[i] && pos + 2u < cap; ++i)
+            dst[pos++] = subdir[i];
+        if (pos + 1u < cap) dst[pos++] = '\\';
+    }
+    if (rel_name) {
+        for (uint32_t i = 0u; rel_name[i] && pos + 1u < cap; ++i)
+            dst[pos++] = rel_name[i];
+    }
+    dst[pos] = '\0';
+}
+
+static const char *core_basename(const char *path) {
+    const char *base = path;
+    for (const char *p = path; p && *p; ++p) {
+        if (*p == '\\' || *p == '/' || *p == ':')
+            base = p + 1;
+    }
+    return base;
+}
+
 static int core_load_one_plugin(char drive_letter, const char *rel_name) {
     volatile S1CoreState *cs = CORE_STATE;
-    char full_path[48];
-    uint32_t pos = 0u;
-    full_path[pos++] = drive_letter;
-    full_path[pos++] = ':';
-    full_path[pos++] = '\\';
-    uint32_t nlen = 0u;
-    while (rel_name[nlen] && pos < sizeof(full_path) - 1u) full_path[pos++] = rel_name[nlen++];
-    full_path[pos] = '\0';
+    const char *owner_name = core_basename(rel_name);
+    int has_sep = (owner_name != rel_name) ? 1 : 0;
 
+    char full_path[48];
     uint32_t handle[8];
-    if (FW_VFS_OPEN64(handle, full_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0) {
-        core_log_str("PLUG_OPEN_FAIL");
-        return -1;
+    int opened = 0;
+    if (!has_sep) {
+        /* Prefer new LUTISTA\ path first; fall back to legacy card root */
+        core_build_path(full_path, sizeof(full_path), drive_letter, "LUTISTA", rel_name);
+        if (FW_VFS_OPEN64(handle, full_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) == 0)
+            opened = 1;
+    }
+    if (!opened) {
+        core_build_path(full_path, sizeof(full_path), drive_letter, 0, rel_name);
+        if (FW_VFS_OPEN64(handle, full_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0) {
+            core_log_str("PLUG_OPEN_FAIL");
+            return -1;
+        }
     }
 
     uint8_t *io = (uint8_t *)g_boot_env->dma_bounce_buf;
@@ -168,7 +204,7 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
     }
 
     for (uint32_t i = 0u; i < sizeof(info->name); ++i) info->name[i] = '\0';
-    for (uint32_t i = 0u; i < sizeof(info->name) - 1u && rel_name[i]; ++i) info->name[i] = rel_name[i];
+    for (uint32_t i = 0u; i < sizeof(info->name) - 1u && owner_name[i]; ++i) info->name[i] = owner_name[i];
     info->slot = slot;
 
 #ifdef S1_HOST_TEST
@@ -207,9 +243,9 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
 
     uint32_t before_hooks = s1_hook_active_count();
     s1_hook_set_loading_owner((int32_t)slot);
-    s1_kv_set_loading_owner(rel_name);
+    s1_kv_set_loading_owner(owner_name);
     s1_key_set_loading_owner((int32_t)slot);
-    s1_ui_set_loading_owner((int32_t)slot, rel_name);
+    s1_ui_set_loading_owner((int32_t)slot, owner_name);
     s1_photo_set_loading_owner((int32_t)slot);
     s1_sched_set_loading_owner((int32_t)slot);
     s1_deinit_set_loading_owner((int32_t)slot);
@@ -252,23 +288,23 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
     info->payload_size    = hdr.payload_size;
     info->crc32           = crc;
     info->hooks_installed = (after_hooks >= before_hooks) ? (after_hooks - before_hooks) : 0u;
-    core_log_str(rel_name);
+    core_log_str(owner_name);
     return 0;
 }
 
 static void core_load_plugins_from_list(char drive_letter) {
     volatile S1CoreState *cs = CORE_STATE;
-    char list_path[16];
-    list_path[0] = drive_letter; list_path[1] = ':'; list_path[2] = '\\';
-    const char *lname = "S1_PLUG.LST";
-    uint32_t p = 3u;
-    while (*lname) list_path[p++] = *lname++;
-    list_path[p] = '\0';
-
+    char list_path[32];
     uint32_t handle[8];
+
+    /* Prefer new LUTISTA\S1_PLUG.LST first; fall back to legacy root S1_PLUG.LST */
+    core_build_path(list_path, sizeof(list_path), drive_letter, "LUTISTA", "S1_PLUG.LST");
     if (FW_VFS_OPEN64(handle, list_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0) {
-        core_log_str("NO_PLUG_LST");
-        return;
+        core_build_path(list_path, sizeof(list_path), drive_letter, 0, "S1_PLUG.LST");
+        if (FW_VFS_OPEN64(handle, list_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0) {
+            core_log_str("NO_PLUG_LST");
+            return;
+        }
     }
 
     uint8_t *io = (uint8_t *)g_boot_env->dma_bounce_buf;

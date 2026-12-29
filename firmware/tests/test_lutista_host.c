@@ -23,6 +23,7 @@ extern uint32_t s1_style_host_set_calls(void);
 typedef int (*s1_kv_host_read_fn)(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len);
 typedef int (*s1_kv_host_write_fn)(const char *path, const uint8_t *buf, uint32_t len);
 extern void s1_kv_host_set_io(s1_kv_host_read_fn rd, s1_kv_host_write_fn wr);
+extern void s1_kv_host_set_lutista_dir(int exists);
 extern int  s1_ui_init(void);
 extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
 extern const S1UiRuntimeState *s1_ui_get_state(void);
@@ -84,8 +85,43 @@ static void test_hook_engine(void) {
     printf("[PASS] test_hook_engine\n");
 }
 
+static uint8_t  g_sub_a[S1_KV_WIRE_BUF_BYTES];
+static uint32_t g_sub_len_a = 0u;
+static uint8_t  g_sub_b[S1_KV_WIRE_BUF_BYTES];
+static uint32_t g_sub_len_b = 0u;
+
+static void mock_dual_reset(void) {
+    g_len_a = g_len_b = g_sub_len_a = g_sub_len_b = 0u;
+}
+
+static int mock_dual_read(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len) {
+    int is_sub = (strstr(path, "\\LUTISTA\\") != 0);
+    int is_b   = (strstr(path, "S1_UD_B.BIN") != 0);
+    const uint8_t *src = is_sub ? (is_b ? g_sub_b : g_sub_a) : (is_b ? g_file_b : g_file_a);
+    uint32_t slen      = is_sub ? (is_b ? g_sub_len_b : g_sub_len_a) : (is_b ? g_len_b : g_len_a);
+    if (slen == 0u) return -1;
+    uint32_t n = slen < max_len ? slen : max_len;
+    memcpy(buf, src, n);
+    *out_len = n;
+    return 0;
+}
+
+static int mock_dual_write(const char *path, const uint8_t *buf, uint32_t len) {
+    int is_sub = (strstr(path, "\\LUTISTA\\") != 0);
+    int is_b   = (strstr(path, "S1_UD_B.BIN") != 0);
+    if (is_sub) {
+        if (is_b) { memcpy(g_sub_b, buf, len); g_sub_len_b = len; }
+        else      { memcpy(g_sub_a, buf, len); g_sub_len_a = len; }
+    } else {
+        if (is_b) { memcpy(g_file_b, buf, len); g_len_b = len; }
+        else      { memcpy(g_file_a, buf, len); g_len_a = len; }
+    }
+    return 0;
+}
+
 static void test_kv_ab_pingpong(void) {
     mock_fs_reset();
+    s1_kv_host_set_lutista_dir(0);
     s1_kv_host_set_io(mock_fs_read, mock_fs_write);
     s1_kv_init(0u);
 
@@ -137,6 +173,35 @@ static void test_kv_ab_pingpong(void) {
     assert(s1_kv_set_blob(h_lut, "b2", big, 1024u) == S1_KV_OK);
     assert(s1_kv_set_blob(h_lut, "b3", big, 1024u) == S1_KV_OK);
     assert(s1_kv_set_blob(h_lut, "b4", big, 1024u) == S1_KV_ERR_FULL);
+
+    /* LUTISTA\ directory priority & seamless migration from legacy root */
+    mock_dual_reset();
+    s1_kv_host_set_io(mock_dual_read, mock_dual_write);
+    /* 1. Pure legacy card (no LUTISTA\ dir): writes to root */
+    s1_kv_host_set_lutista_dir(0);
+    s1_kv_init(0u);
+    h_lut = s1_kv_open_internal("lut", 0u);
+    assert(s1_kv_set_i32(h_lut, "ver", 100) == S1_KV_OK);
+    assert(s1_kv_flush() == S1_KV_OK);
+    assert(g_len_a > 24u && g_sub_len_a == 0u);
+
+    /* 2. Upgrade card adds LUTISTA\ dir (no LUTISTA\ KV yet): inherits legacy root value (100),
+     *    and next flush migrates into LUTISTA\S1_UD_A.BIN! */
+    s1_kv_host_set_lutista_dir(1);
+    s1_kv_init(0u);
+    h_lut = s1_kv_open_internal("lut", 0u);
+    assert(s1_kv_get_i32(h_lut, "ver", &v) == S1_KV_OK && v == 100);
+    assert(s1_kv_set_i32(h_lut, "ver", 200) == S1_KV_OK);
+    assert(s1_kv_flush() == S1_KV_OK);
+    assert(g_sub_len_a > 24u);
+
+    /* 3. Both legacy root (ver=100) AND LUTISTA\ (ver=200) exist -> LUTISTA\ MUST strictly win! */
+    s1_kv_init(0u);
+    h_lut = s1_kv_open_internal("lut", 0u);
+    assert(s1_kv_get_i32(h_lut, "ver", &v) == S1_KV_OK && v == 200);
+
+    s1_kv_host_set_lutista_dir(0);
+    s1_kv_host_set_io(mock_fs_read, mock_fs_write);
     printf("[PASS] test_kv_ab_pingpong\n");
 }
 

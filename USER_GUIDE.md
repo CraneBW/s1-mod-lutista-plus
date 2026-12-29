@@ -15,23 +15,25 @@
 将 `out/sd_card/` 内的核心文件置于存储卡根目录（CFexpress Slot 1 `A:` 或 SD Slot 2 `B:` 均可，双卡同时存在程序时优先使用 `A:`）：
 
 ```text
-<CARD_ROOT>/          # 例如 Windows 下的 F:\
-├── S1_DK.BIN          # Stage-2 核心运行时（必填）
-├── S1_PLUG.LST        # 插件加载清单（必填）
-├── LUT.S1P            # 实时 3D-LUT 监看与直出烘焙插件
-├── UNLOCK.S1P         # 视频录制不限时、视频规格解锁与 Slot 2 (B:) SD 总线修复插件（可选）
-├── TOOLS.S1P          # 实用小工具合集插件：关机机械快门帘保护、MF 陷阱对焦（可选）
-├── REMOTE.S1P         # Wi-Fi 无线伴侣、网页控制与高速相册传输插件（可选，需配合 S1_WEB.ELF）
-├── BACKUP.S1P         # 只读备份工具插件（可选）
-├── UI_STOCK.S1P       # 仿松下原厂风格 UI 皮肤插件（可选，默认在 S1_PLUG.LST 中注释关闭）
-├── S1_WEB.ELF         # REMOTE.S1P 按需加载的纯内存 Linux HTTP 伴侣服务（可选）
-├── S1_UD_A.BIN        # 运行时自动生成的 A/B 掉电容灾配置（勿手工编辑）
-├── S1_UD_B.BIN
-└── LUT\               # 用户的 .cube / .cub / .vlt / .S1L 调色文件目录（A:/B: 合并最多 128 个）
-    ├── LIST.TXT       # 放置 .cube / 长文件名 / 含中文或空格文件时必需（详见 1.1）
-    ├── Kodak2383.cube # 原生 .cube/.cub（配合下方 CACHE\ 使用）
-    ├── CineWarm.S1L   # 或 PC 端 tools/bake_s1l.py 离线预烘焙的 .S1L（即插即用）
-    └── CACHE\         # 机内「生成高速缓存」自动生成的 *.S1L 高速二进制缓存
+<CARD_ROOT>/               # 例如 Windows 下的 F:\
+├── S1_DK.BIN              # Stage-2 核心运行时（唯一必须放根目录的文件；删它即秒退纯原厂）
+├── LUTISTA\               # 全部插件、清单、伴生程序、配置、备份与校验统一收纳目录（兼容旧根目录，共存时优先读此目录）
+│   ├── S1_PLUG.LST        # 插件加载清单（必填）
+│   ├── LUT.S1P            # 实时 3D-LUT 监看与直出烘焙插件
+│   ├── UNLOCK.S1P         # 视频录制不限时、视频规格解锁与 Slot 2 (B:) SD 总线修复插件（可选）
+│   ├── TOOLS.S1P          # 实用小工具合集插件：关机快门帘、陷阱对焦、构图辅助、EI 与伪色监看（可选）
+│   ├── REMOTE.S1P         # Wi-Fi 无线伴侣、网页控制与高速相册传输插件（可选，需配合 S1_WEB.ELF）
+│   ├── BACKUP.S1P         # 只读备份工具插件（导出至 LUTISTA\S1_BAK.BIN，可选）
+│   ├── UI_STOCK.S1P       # 仿松下原厂风格 UI 皮肤插件（可选，默认在 S1_PLUG.LST 中注释关闭）
+│   ├── S1_WEB.ELF         # REMOTE.S1P 按需加载的纯内存 Linux HTTP 伴侣服务（可选）
+│   ├── S1_UD_A.BIN        # 运行时自动生成的 A/B 掉电容灾配置（勿手工编辑）
+│   ├── S1_UD_B.BIN
+│   └── SHA256SUMS.txt     # 校验清单
+└── LUT\                   # 用户的 .cube / .cub / .vlt / .S1L 调色文件目录（A:/B: 合并最多 128 个）
+    ├── LIST.TXT           # 放置 .cube / 长文件名 / 含中文或空格文件时必需（详见 1.1）
+    ├── Kodak2383.cube     # 原生 .cube/.cub（配合下方 CACHE\ 使用）
+    ├── CineWarm.S1L       # 或 PC 端 tools/bake_s1l.py 离线预烘焙的 .S1L（即插即用）
+    └── CACHE\             # 机内「生成高速缓存」自动生成的 *.S1L 高速二进制缓存
 ```
 
 ### 1.1 LUT 文件格式与 `LIST.TXT` 清单说明（重要）

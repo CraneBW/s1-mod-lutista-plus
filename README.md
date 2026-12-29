@@ -142,8 +142,9 @@ python .agents\skills\deploy-lutista-plus\scripts\verify_backup.py F:\S1_BAK.BIN
 python3 -B tools/build_lutista.py
 ```
 
-构建通过后，`out/sd_card/` 会生成可直接拷入存储卡根目录的部署包及 `SHA256SUMS.txt`：
-- `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P`、`BACKUP.S1P`、`S1_WEB.ELF`、`SHA256SUMS.txt`
+构建通过后，`out/sd_card/` 会生成可直接拷入存储卡根目录的规整部署包（根目录仅留 `S1_DK.BIN`，其余插件、伴生程序、配置与校验统一收纳在 `LUTISTA\`；旧版根目录布局自动向后兼容，两处共存时优先读取 `LUTISTA\`）：
+- 根目录：`S1_DK.BIN`
+- `LUTISTA\`：`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P`、`BACKUP.S1P`、`UI_STOCK.S1P`、`S1_WEB.ELF`、`SHA256SUMS.txt`（机内生成的 `S1_UD_A/B.BIN` 配置与 `S1_BAK.BIN` 备份亦自动存入 `LUTISTA\`）
 
 ### 2. PC 端离线 `.S1L` 生成脚本 (`tools/bake_s1l.py`)
 

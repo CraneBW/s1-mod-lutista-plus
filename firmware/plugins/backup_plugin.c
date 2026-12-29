@@ -104,23 +104,34 @@ static uint8_t *alloc_backup_uc_buf(uint32_t *out_hnd) {
 }
 
 static int run_backup(const S1SdkApi *api) {
-    char path[16];
+    char sub_path[32], root_path[24];
     uint8_t d = api->boot_env->drive_idx;
-    path[0] = (d == 1u) ? 'B' : ((d == 2u) ? 'C' : 'A');
-    path[1] = ':'; path[2] = '\\';
-    const char *fn = "S1_BAK.BIN";
-    uint32_t p = 3u;
-    while (*fn) path[p++] = *fn++;
-    path[p] = '\0';
+    char drv_ch = (d == 1u) ? 'B' : ((d == 2u) ? 'C' : 'A');
 
+    sub_path[0] = drv_ch; sub_path[1] = ':'; sub_path[2] = '\\';
+    const char *sfn = "LUTISTA\\S1_BAK.BIN";
+    uint32_t p = 3u;
+    while (*sfn) sub_path[p++] = *sfn++;
+    sub_path[p] = '\0';
+
+    root_path[0] = drv_ch; root_path[1] = ':'; root_path[2] = '\\';
+    const char *rfn = "S1_BAK.BIN";
+    p = 3u;
+    while (*rfn) root_path[p++] = *rfn++;
+    root_path[p] = '\0';
+
+    /* Prefer LUTISTA\S1_BAK.BIN first; respect any existing legacy root backup too */
     uint32_t handle[8];
-    if (api->vfs_open64(handle, path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) == 0) {
+    if (api->vfs_open64(handle, sub_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) == 0 ||
+        api->vfs_open64(handle, root_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) == 0) {
         api->vfs_close64(handle);
         api->log_str("BAK_EXISTS");
         g_bak_status = 2;
         return 0;
     }
-    if (api->vfs_open64(handle, path, S1_VFS_DISP_CREATE_ALWAYS, S1_VFS_MODE_WRITE_ONLY) != 0) {
+    /* Create under LUTISTA\ if directory exists; fall back to legacy root otherwise */
+    if (api->vfs_open64(handle, sub_path, S1_VFS_DISP_CREATE_ALWAYS, S1_VFS_MODE_WRITE_ONLY) != 0 &&
+        api->vfs_open64(handle, root_path, S1_VFS_DISP_CREATE_ALWAYS, S1_VFS_MODE_WRITE_ONLY) != 0) {
         api->log_str("BAK_OPEN_FAIL");
         g_bak_status = -1;
         return -2;

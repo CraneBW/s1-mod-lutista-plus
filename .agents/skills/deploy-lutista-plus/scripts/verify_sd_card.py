@@ -15,7 +15,19 @@ import hashlib
 from pathlib import Path
 import sys
 
-EXPECTED_FILES = (
+EXPECTED_FILES_LUTISTA = (
+    "S1_DK.BIN",
+    "LUTISTA/S1_PLUG.LST",
+    "LUTISTA/LUT.S1P",
+    "LUTISTA/UNLOCK.S1P",
+    "LUTISTA/TOOLS.S1P",
+    "LUTISTA/REMOTE.S1P",
+    "LUTISTA/BACKUP.S1P",
+    "LUTISTA/UI_STOCK.S1P",
+    "LUTISTA/S1_WEB.ELF",
+)
+
+EXPECTED_FILES_LEGACY = (
     "S1_DK.BIN",
     "S1_PLUG.LST",
     "LUT.S1P",
@@ -86,7 +98,12 @@ def verify_dir(card_root: Path, sums_file: Path | None, strict_expected: bool) -
         )
         return 2
 
-    sums_path = sums_file if sums_file is not None else (card_root / "SHA256SUMS.txt")
+    if sums_file is not None:
+        sums_path = sums_file
+    elif (card_root / "LUTISTA" / "SHA256SUMS.txt").is_file():
+        sums_path = card_root / "LUTISTA" / "SHA256SUMS.txt"
+    else:
+        sums_path = card_root / "SHA256SUMS.txt"
     if not sums_path.is_file():
         print(f"[ERROR] Missing manifest: {sums_path}", file=sys.stderr)
         return 2
@@ -99,18 +116,21 @@ def verify_dir(card_root: Path, sums_file: Path | None, strict_expected: bool) -
 
     errors = 0
     warnings = 0
+    is_lutista_layout = any(k.startswith("LUTISTA/") for k in entries)
+    expected_files = EXPECTED_FILES_LUTISTA if is_lutista_layout else EXPECTED_FILES_LEGACY
 
     if strict_expected:
-        missing_in_manifest = [f for f in EXPECTED_FILES if f not in entries]
-        extra_in_manifest = [f for f in entries if f not in EXPECTED_FILES]
+        missing_in_manifest = [f for f in expected_files if f not in entries]
+        extra_in_manifest = [f for f in entries if f not in expected_files]
         if missing_in_manifest:
-            print(f"[ERROR] SHA256SUMS.txt is missing expected file(s): {', '.join(missing_in_manifest)}")
+            print(f"[ERROR] {sums_path.name} is missing expected file(s): {', '.join(missing_in_manifest)}")
             errors += len(missing_in_manifest)
         if extra_in_manifest:
-            print(f"[WARN]  SHA256SUMS.txt has extra file(s): {', '.join(extra_in_manifest)}")
+            print(f"[WARN]  {sums_path.name} has extra file(s): {', '.join(extra_in_manifest)}")
             warnings += len(extra_in_manifest)
 
-    print(f"Checking {len(entries)} file(s) in {card_root} against {sums_path.name} ...")
+    rel_sums = sums_path.relative_to(card_root) if sums_path.is_relative_to(card_root) else sums_path
+    print(f"Checking {len(entries)} file(s) in {card_root} against {rel_sums} ...")
     for name, expected in entries.items():
         fpath = card_root / name
         if not fpath.is_file():
@@ -123,7 +143,7 @@ def verify_dir(card_root: Path, sums_file: Path | None, strict_expected: bool) -
             errors += 1
         else:
             size = fpath.stat().st_size
-            print(f"  [OK]      {name:<14} ({size:>7,} bytes)")
+            print(f"  [OK]      {name:<22} ({size:>7,} bytes)")
 
     # Safety & cleanliness warnings
     for p in sorted(card_root.iterdir()):
@@ -137,15 +157,29 @@ def verify_dir(card_root: Path, sums_file: Path | None, strict_expected: bool) -
             )
             warnings += 1
 
-    plug_active, plug_optional = parse_plug_lst(card_root / "S1_PLUG.LST")
+    plug_dir = (card_root / "LUTISTA") if is_lutista_layout else card_root
+    plug_active, plug_optional = parse_plug_lst(plug_dir / "S1_PLUG.LST")
     known_plugins = plug_active | plug_optional
-    for p in sorted(card_root.iterdir()):
-        if p.is_file() and p.suffix.upper() == ".S1P" and p.name.upper() not in known_plugins:
-            print(
-                f"  [WARN]    Extra plugin {p.name} is present on card root "
-                "but not referenced in S1_PLUG.LST."
-            )
-            warnings += 1
+    if plug_dir.is_dir():
+        for p in sorted(plug_dir.iterdir()):
+            if p.is_file() and p.suffix.upper() == ".S1P" and p.name.upper() not in known_plugins:
+                loc = "LUTISTA/" if is_lutista_layout else "card root"
+                print(
+                    f"  [WARN]    Extra plugin {p.name} is present in {loc} "
+                    "but not referenced in S1_PLUG.LST."
+                )
+                warnings += 1
+    if is_lutista_layout:
+        for p in sorted(card_root.iterdir()):
+            if not p.is_file():
+                continue
+            upper = p.name.upper()
+            if upper.endswith(".S1P") or upper in ("S1_PLUG.LST", "S1_WEB.ELF"):
+                print(
+                    f"  [WARN]    Legacy root file {p.name} is still present on card root "
+                    "(LUTISTA/ takes priority; safe to remove old root copy)."
+                )
+                warnings += 1
 
     if errors:
         print(f"\nRESULT: FAILED ({errors} error(s), {warnings} warning(s))")

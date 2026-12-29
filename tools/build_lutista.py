@@ -462,6 +462,13 @@ def main() -> None:
         out_file=SD_OUT / "S1_DK.BIN",
     )
 
+    LUTISTA_OUT = SD_OUT / "LUTISTA"
+    LUTISTA_OUT.mkdir(parents=True, exist_ok=True)
+    # Remove any legacy root plugin files so out/sd_card/ root only keeps S1_DK.BIN + LUTISTA/ + LUT/
+    for legacy_fn in ("S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P",
+                      "REMOTE.S1P", "BACKUP.S1P", "UI_STOCK.S1P", "S1_WEB.ELF", "SHA256SUMS.txt"):
+        (SD_OUT / legacy_fn).unlink(missing_ok=True)
+
     build_blob(
         name="LUT",
         sources=[PLUG_DIR / "lut_plugin.c"],
@@ -471,7 +478,7 @@ def main() -> None:
         entry_sym="plugin_init",
         hdr_magic=S1_PLUGIN_HDR_MAGIC,
         abi_minor=3,
-        out_file=SD_OUT / "LUT.S1P",
+        out_file=LUTISTA_OUT / "LUT.S1P",
         allow_neon=True,
     )
 
@@ -484,7 +491,7 @@ def main() -> None:
         entry_sym="plugin_init",
         hdr_magic=S1_PLUGIN_HDR_MAGIC,
         abi_minor=3,
-        out_file=SD_OUT / "UNLOCK.S1P",
+        out_file=LUTISTA_OUT / "UNLOCK.S1P",
     )
 
     build_blob(
@@ -496,12 +503,12 @@ def main() -> None:
         entry_sym="plugin_init",
         hdr_magic=S1_PLUGIN_HDR_MAGIC,
         abi_minor=3,
-        out_file=SD_OUT / "TOOLS.S1P",
+        out_file=LUTISTA_OUT / "TOOLS.S1P",
     )
 
     build_linux_kstub()
     run_host_tests("test_remote_plugin_host")
-    build_linux_web_elf(SD_OUT / "S1_WEB.ELF")
+    build_linux_web_elf(LUTISTA_OUT / "S1_WEB.ELF")
 
     build_blob(
         name="REMOTE",
@@ -512,7 +519,7 @@ def main() -> None:
         entry_sym="plugin_init",
         hdr_magic=S1_PLUGIN_HDR_MAGIC,
         abi_minor=5,
-        out_file=SD_OUT / "REMOTE.S1P",
+        out_file=LUTISTA_OUT / "REMOTE.S1P",
     )
 
     build_blob(
@@ -524,7 +531,7 @@ def main() -> None:
         entry_sym="plugin_init",
         hdr_magic=S1_PLUGIN_HDR_MAGIC,
         abi_minor=1,
-        out_file=SD_OUT / "BACKUP.S1P",
+        out_file=LUTISTA_OUT / "BACKUP.S1P",
     )
 
     build_blob(
@@ -536,11 +543,11 @@ def main() -> None:
         entry_sym="plugin_init",
         hdr_magic=S1_PLUGIN_HDR_MAGIC,
         abi_minor=5,
-        out_file=SD_OUT / "UI_STOCK.S1P",
+        out_file=LUTISTA_OUT / "UI_STOCK.S1P",
         max_stack=512,
     )
 
-    (SD_OUT / "S1_PLUG.LST").write_bytes(
+    (LUTISTA_OUT / "S1_PLUG.LST").write_bytes(
         b"# Lutista+ Plugin List (DC-S1 V2.40)\r\n"
         b"LUT.S1P\r\n"
         b"UNLOCK.S1P\r\n"
@@ -554,12 +561,22 @@ def main() -> None:
     run(["python3", str(ROOT / "tools/bake_s1l.py"), "--samples-dir", str(SD_OUT / "LUT")])
 
     sums = []
-    for fn in ["S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P",
-               "REMOTE.S1P", "BACKUP.S1P", "UI_STOCK.S1P", "S1_WEB.ELF"]:
-        h = hashlib.sha256((SD_OUT / fn).read_bytes()).hexdigest()
-        sums.append(f"{h}  {fn}")
-    (SD_OUT / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
-    print(f"[OK] Exported SD bundle -> {SD_OUT}")
+    manifest_files = [
+        "S1_DK.BIN",
+        "LUTISTA/S1_PLUG.LST",
+        "LUTISTA/LUT.S1P",
+        "LUTISTA/UNLOCK.S1P",
+        "LUTISTA/TOOLS.S1P",
+        "LUTISTA/REMOTE.S1P",
+        "LUTISTA/BACKUP.S1P",
+        "LUTISTA/UI_STOCK.S1P",
+        "LUTISTA/S1_WEB.ELF",
+    ]
+    for rel in manifest_files:
+        h = hashlib.sha256((SD_OUT / rel).read_bytes()).hexdigest()
+        sums.append(f"{h}  {rel}")
+    (LUTISTA_OUT / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+    print(f"[OK] Exported SD bundle -> {SD_OUT} (S1_DK.BIN + LUTISTA/)")
 
 
 if __name__ == "__main__":

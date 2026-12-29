@@ -10,7 +10,8 @@ int s1_ui_render_init(void) { return 0; }
 
 static const char list[] = "#UI_STOCK.S1P\r\nUI_STOCK.S1P\r\n";
 static uint8_t bounce[512];
-static int missing, fail_init, calls;
+static int missing, fail_init, calls, use_lutista_dir = 1;
+static int opened_lutista_lst, opened_lutista_s1p, opened_legacy_lst, opened_legacy_s1p;
 static struct {
     S1PluginHeader hdr;
     uint8_t data[4];
@@ -25,10 +26,32 @@ static struct {
 static int32_t open_mock(void *handle, const char *path, uint32_t disp, uint32_t mode) {
     assert(disp == S1_VFS_DISP_OPEN_EXISTING && mode == S1_VFS_MODE_READ_ONLY);
     uint32_t *h = handle;
-    h[0] = !strcmp(path, "A:\\S1_PLUG.LST");
     h[1] = 0;
-    assert(h[0] || !strcmp(path, "A:\\UI_STOCK.S1P"));
-    return !h[0] && missing ? -1 : 0;
+    if (!strcmp(path, "A:\\LUTISTA\\S1_PLUG.LST")) {
+        if (!use_lutista_dir) return -1;
+        opened_lutista_lst++;
+        h[0] = 1;
+        return 0;
+    }
+    if (!strcmp(path, "A:\\S1_PLUG.LST")) {
+        opened_legacy_lst++;
+        h[0] = 1;
+        return 0;
+    }
+    if (!strcmp(path, "A:\\LUTISTA\\UI_STOCK.S1P")) {
+        if (!use_lutista_dir || missing) return -1;
+        opened_lutista_s1p++;
+        h[0] = 0;
+        return 0;
+    }
+    if (!strcmp(path, "A:\\UI_STOCK.S1P")) {
+        if (missing) return -1;
+        opened_legacy_s1p++;
+        h[0] = 0;
+        return 0;
+    }
+    assert(0 && "unexpected plugin loader path");
+    return -1;
 }
 
 static int32_t read_mock(void *handle, void *buf, uint32_t len) {
@@ -81,9 +104,21 @@ int main(void) {
     missing = 1;
     core_load_plugins_from_list('A');
     assert(s_host_state.plugins_failed == 1 && !calls && !ui_active_skin());
+    assert(opened_lutista_lst == 1 && opened_legacy_lst == 0); /* LUTISTA\ preferred when present! */
     missing = 0;
+    /* Verify legacy fallback works when LUTISTA\ is absent */
+    use_lutista_dir = 0;
+    assert(core_load_one_plugin('A', "UI_STOCK.S1P") == 0);
+    assert(opened_legacy_s1p == 1 && opened_lutista_s1p == 0 && calls == 1);
+    s1_deinit_run_owner(6, S1_DEINIT_POWER_OFF);
+    s_host_state.slots[6].loaded = 0u;
+    calls = 0;
+    /* Re-enable LUTISTA\ (both paths present -> LUTISTA\ MUST win, legacy untouched!) */
+    use_lutista_dir = 1;
+    opened_legacy_s1p = 0;
     file.hdr.bss_size = 65536;
     assert(core_load_one_plugin('A', "UI_STOCK.S1P") == -3);
+    assert(opened_lutista_s1p == 1 && opened_legacy_s1p == 0);
     file.hdr.bss_size = 4;
     file.data[0] ^= 1;
     assert(core_load_one_plugin('A', "UI_STOCK.S1P") == -5);
