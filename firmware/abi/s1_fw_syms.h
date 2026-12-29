@@ -289,6 +289,20 @@
 #define S1_OG3K_PB3_VCL_STOCK_W0   0xE3A03A01u /* mov r3, #4096 */
 #define S1_OG3K_PB3_VCL_STOCK_W2   0xE3A03E87u /* mov r3, #2160 @ 0x01699350 */
 
+/* 07_postboot3.bin Still EXIF/TIFF Dynamic IFD0 Table Engine (JPEG + RW2):
+ *   - 0x01428770 (%4==0 BL 0x01428638): JPEG APP1/EXIF IFD0 serializer (plan+0x1C=0x049E56B8, +0x20=19)
+ *   - 0x01428924 (%4==0 BL 0x0142856A): RW2 TIFF/EXIF IFD0 serializer  (plan+0x1C=0x049E5C28, +0x20=16)
+ *   - Both dynamically compute IFD0 entry count, data offsets, ExifIFD/MakerNote/XMP/JpgFromRaw offsets,
+ *     and RW2 512-byte sector padding directly from the 16-byte tag descriptor table! */
+#define S1_SITE_PB3_EXIF_JPG_BL    0x01428770u /* %4==0: BL 0x01428638 inside 0x0142874E */
+#define S1_FP_PB3_EXIF_JPG_W0      0xFF62F7FFu /* f7ff ff62 = bl 0x01428638 */
+#define S1_SITE_PB3_EXIF_RW2_BL    0x01428924u /* %4==0: BL 0x0142856A inside 0x01428918 */
+#define S1_FP_PB3_EXIF_RW2_W0      0xFE21F7FFu /* f7ff fe21 = bl 0x0142856a */
+#define S1_VA_PB3_JPG_IFD0_TBL     0x049E56B8u /* 19 x 16B IFD0 tag table in PB3 .data (starts 0x010F) */
+#define S1_VA_PB3_RW2_IFD0_TBL     0x049E5C28u /* 16 x 16B IFD0 tag table in PB3 .data (starts 0x0103) */
+#define S1_PB3_JPG_IFD0_COUNT      19u
+#define S1_PB3_RW2_IFD0_COUNT      16u
+
 /* --- Power-Off Mechanical Shutter Curtain Protection (TOOLS.S1P, 03_program.bin 100% verified!) --- */
 #define S1_SITE_POFF_S4_BL         0x004BCB20u /* %4==0: State 4 normal power-off BL 0x0055B24C (pre-EEPROM/dram_sleep) */
 #define S1_SITE_POFF_S6_BL         0x004BCF50u /* %4==0: State 6 fast power-off BL 0x0056517E */

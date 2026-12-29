@@ -440,8 +440,8 @@ static void inventory(void) {
     key(0x400);
     group(0, 0, BASIC, "01", "00");
     group(0, 1, FREE, "23456", "00000");
-    group(0, 2, OUTPUT, "DEFG", "0000");
-    group(0, 3, CATALOG, "HIJ", "000");
+    group(0, 2, OUTPUT, "DEFGH", "00000");
+    group(0, 3, CATALOG, "IJK", "000");
     group(0, 4, QUICK, "01", "00");
     assert(s1_ui_picker_count(&s_plugins[0].inj_float_key) == 9);
     tap(520, 179);
@@ -493,9 +493,9 @@ static void inventory(void) {
     key(0x400);
     group(4, 0, CONFIG, "01", "10");
     group(4, 1, SYSTEM, "234", "000");
-    /* +12 new items: MI_FILM_ACTIVE (PICKER), MI_FILM_STR (INT), MI_OPTICS (SUBPAGE) + 9 optics subpage items (4 ENUM, 3 INT, 2 TOGGLE) */
-    static const int totals[] = {22, 12, 9, 11, 6, 13, 13};
-    assert(rows == 86 && pages == 6 && confirmations == 3 && persist == 25);
+    /* +1 new item: MI_EXIF (TOGGLE) */
+    static const int totals[] = {23, 12, 9, 11, 6, 13, 13};
+    assert(rows == 87 && pages == 6 && confirmations == 3 && persist == 25);
     assert(!memcmp(totals, types, sizeof(types)));
     key(0x40);
     frame("help");

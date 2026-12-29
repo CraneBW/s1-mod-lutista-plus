@@ -661,63 +661,33 @@ static void opt_grain_chunk(void *ctx, uint32_t r0, uint32_t r1, uint32_t worker
                 /* Independent pre-hashed chroma tile row (zero per-pixel hashing!) */
                 const int8_t *trow_c = tile + (((phys_y + (oy ^ 53u)) & OPT_GRAIN_TILE_MASK) << 7);
                 uint32_t ox_c = (ox ^ 77u) & OPT_GRAIN_TILE_MASK;
-
-                if ((ori & 4u) == 0u) {
-                    const int8_t *trow = tile + (ty_base << 7);
-                    int flip_x = (ori & 1u) ? 1 : 0;
-                    for (uint32_t lx = lx0; lx + 1u < lx1; lx += 2u) {
-                        uint32_t u0 = (lx + ox) & OPT_GRAIN_TILE_MASK;
-                        uint32_t u1 = (lx + 1u + ox) & OPT_GRAIN_TILE_MASK;
-                        if (flip_x) { u0 = OPT_GRAIN_TILE_MASK - u0; u1 = OPT_GRAIN_TILE_MASK - u1; }
-                        int32_t n0 = (int32_t)trow[u0];
-                        int32_t n1 = (int32_t)trow[u1];
-                        uint32_t y0 = yp[lx], y1 = yp[lx + 1u];
-                        int32_t o0 = (int32_t)y0 + ((n0 * (int32_t)wlut[y0] * (int32_t)amp) >> 16);
-                        int32_t o1 = (int32_t)y1 + ((n1 * (int32_t)wlut[y1] * (int32_t)amp) >> 16);
-                        if (o0 < 0) o0 = 0; else if (o0 > 255) o0 = 255;
-                        if (o1 < 0) o1 = 0; else if (o1 > 255) o1 = 255;
-                        yp[lx]      = (uint8_t)o0;
-                        yp[lx + 1u] = (uint8_t)o1;
-                        if (do_c) {
-                            int32_t nc = (int32_t)trow_c[((lx >> 1) + ox_c) & OPT_GRAIN_TILE_MASK];
-                            int32_t wc = (int32_t)wlut[(y0 + y1) >> 1];
-                            int32_t dcb = (nc * wc * (int32_t)amp) >> 18;
-                            int32_t dcr = (-nc * wc * (int32_t)amp) >> 19;
-                            int32_t cb = (int32_t)cp[lx]      + dcb;
-                            int32_t cr = (int32_t)cp[lx + 1u] + dcr;
-                            if (cb < -128) cb = -128; else if (cb > 127) cb = 127;
-                            if (cr < -128) cr = -128; else if (cr > 127) cr = 127;
-                            cp[lx]      = (int8_t)cb;
-                            cp[lx + 1u] = (int8_t)cr;
-                        }
-                    }
-                } else {
-                    int flip_x = (ori & 1u) ? 1 : 0;
-                    for (uint32_t lx = lx0; lx + 1u < lx1; lx += 2u) {
-                        uint32_t u0 = (lx + ox) & OPT_GRAIN_TILE_MASK;
-                        uint32_t u1 = (lx + 1u + ox) & OPT_GRAIN_TILE_MASK;
-                        if (flip_x) { u0 = OPT_GRAIN_TILE_MASK - u0; u1 = OPT_GRAIN_TILE_MASK - u1; }
-                        int32_t n0 = (int32_t)tile[(u0 << 7) | ty_base];
-                        int32_t n1 = (int32_t)tile[(u1 << 7) | ty_base];
-                        uint32_t y0 = yp[lx], y1 = yp[lx + 1u];
-                        int32_t o0 = (int32_t)y0 + ((n0 * (int32_t)wlut[y0] * (int32_t)amp) >> 16);
-                        int32_t o1 = (int32_t)y1 + ((n1 * (int32_t)wlut[y1] * (int32_t)amp) >> 16);
-                        if (o0 < 0) o0 = 0; else if (o0 > 255) o0 = 255;
-                        if (o1 < 0) o1 = 0; else if (o1 > 255) o1 = 255;
-                        yp[lx]      = (uint8_t)o0;
-                        yp[lx + 1u] = (uint8_t)o1;
-                        if (do_c) {
-                            int32_t nc = (int32_t)trow_c[((lx >> 1) + ox_c) & OPT_GRAIN_TILE_MASK];
-                            int32_t wc = (int32_t)wlut[(y0 + y1) >> 1];
-                            int32_t dcb = (nc * wc * (int32_t)amp) >> 18;
-                            int32_t dcr = (-nc * wc * (int32_t)amp) >> 19;
-                            int32_t cb = (int32_t)cp[lx]      + dcb;
-                            int32_t cr = (int32_t)cp[lx + 1u] + dcr;
-                            if (cb < -128) cb = -128; else if (cb > 127) cb = 127;
-                            if (cr < -128) cr = -128; else if (cr > 127) cr = 127;
-                            cp[lx]      = (int8_t)cb;
-                            cp[lx + 1u] = (int8_t)cr;
-                        }
+                const int8_t *trow = tile + (ty_base << 7);
+                int flip_x = (ori & 1u) ? 1 : 0;
+                int swap_xy = (ori & 4u) ? 1 : 0;
+                for (uint32_t lx = lx0; lx + 1u < lx1; lx += 2u) {
+                    uint32_t u0 = (lx + ox) & OPT_GRAIN_TILE_MASK;
+                    uint32_t u1 = (lx + 1u + ox) & OPT_GRAIN_TILE_MASK;
+                    if (flip_x) { u0 = OPT_GRAIN_TILE_MASK - u0; u1 = OPT_GRAIN_TILE_MASK - u1; }
+                    int32_t n0 = (int32_t)(swap_xy ? tile[(u0 << 7) | ty_base] : trow[u0]);
+                    int32_t n1 = (int32_t)(swap_xy ? tile[(u1 << 7) | ty_base] : trow[u1]);
+                    uint32_t y0 = yp[lx], y1 = yp[lx + 1u];
+                    int32_t o0 = (int32_t)y0 + ((n0 * (int32_t)wlut[y0] * (int32_t)amp) >> 16);
+                    int32_t o1 = (int32_t)y1 + ((n1 * (int32_t)wlut[y1] * (int32_t)amp) >> 16);
+                    if (o0 < 0) o0 = 0; else if (o0 > 255) o0 = 255;
+                    if (o1 < 0) o1 = 0; else if (o1 > 255) o1 = 255;
+                    yp[lx]      = (uint8_t)o0;
+                    yp[lx + 1u] = (uint8_t)o1;
+                    if (do_c) {
+                        int32_t nc = (int32_t)trow_c[((lx >> 1) + ox_c) & OPT_GRAIN_TILE_MASK];
+                        int32_t wc = (int32_t)wlut[(y0 + y1) >> 1];
+                        int32_t dcb = (nc * wc * (int32_t)amp) >> 18;
+                        int32_t dcr = (-nc * wc * (int32_t)amp) >> 19;
+                        int32_t cb = (int32_t)cp[lx]      + dcb;
+                        int32_t cr = (int32_t)cp[lx + 1u] + dcr;
+                        if (cb < -128) cb = -128; else if (cb > 127) cb = 127;
+                        if (cr < -128) cr = -128; else if (cr > 127) cr = 127;
+                        cp[lx]      = (int8_t)cb;
+                        cp[lx + 1u] = (int8_t)cr;
                     }
                 }
             }

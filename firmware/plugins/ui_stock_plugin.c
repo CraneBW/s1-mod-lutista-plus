@@ -75,7 +75,7 @@ static uint8_t ui_module(uint8_t tab) {
 static uint8_t source_group(uint8_t mod, unsigned i, unsigned count) {
     static const uint8_t lut[] = {BASIC,   BASIC,   FREE,    FREE,   FREE,   FREE,   FREE,
                                   PRESETS, PRESETS, PRESETS, PRESETS, FILM,   FILM,   OUTPUT,
-                                  OUTPUT,  OUTPUT,  OUTPUT,  CATALOG, CATALOG, CATALOG};
+                                  OUTPUT,  OUTPUT,  OUTPUT,  OUTPUT,  CATALOG, CATALOG, CATALOG};
     if (mod == UI_LUT && count == sizeof(lut)) return lut[i];
     if (mod == UI_UNLOCK && count == 8) return i < 2 || i == 7 ? VIDEO : CARDS;
     if (mod == UI_TOOLS && count == 10)
@@ -220,7 +220,7 @@ static void ui_quick_info(UiQuick *q, const S1UiItem *focused) {
     if (!q->name) q->name = visible_type(f + Q_FILM, S1_UI_PICKER);
     if (!q->name) q->name = visible_type(f + (second ? Q_LUT2 : Q_LUT1), S1_UI_PICKER);
     q->strength = visible_type(f + (second ? Q_STR2 : Q_STR1), S1_UI_INT);
-    if (d->main_count == 20) q->dither = visible_type(d->main_items + 15, S1_UI_TOGGLE);
+    if (d->main_count == 21) q->dither = visible_type(d->main_items + 15, S1_UI_TOGGLE);
     int bit = q->name ? star_index(q->name) : -1;
     if (bit >= 0) q->favorite = (s_stars[bit / 8] >> (bit % 8)) & 1;
 }

@@ -394,16 +394,16 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     s1_ui_open_menu();
     const S1UiItem *vis[24];
     uint16_t mcnt = s1_ui_get_active_items(vis, 24u);
-    /* In Preset mode (empty): Enable, Mode, ActivePreset, NewPreset, Optics, StyleLink, Dither, Prec, Rescan, BuildCache, Status + 2 core float rows = 13 */
-    assert(mcnt == 13u);
+    /* In Preset mode (empty): Enable, Mode, ActivePreset, NewPreset, Optics, StyleLink, Dither, Prec, Exif, Rescan, BuildCache, Status + 2 core float rows = 14 */
+    assert(mcnt == 14u);
 
     /* Create preset "CINEMA_1" via callback */
     on_new_preset_named(1, "CINEMA_1", 0);
     assert(s_preset_cnt == 1 && s_preset_idx == 1);
     assert(strcmp(s_presets[0].name, "CINEMA_1") == 0);
     assert(s_presets[0].str2 == 65u); /* Seeded from Free recipe! */
-    /* Now Edit + Delete appear -> 15 items! */
-    assert(s1_ui_get_active_items(vis, 24u) == 15u);
+    /* Now Edit + Delete appear -> 16 items! */
+    assert(s1_ui_get_active_items(vis, 24u) == 16u);
 
     /* Rename -> "KODAK_709" */
     on_rename_preset_done(1, "KODAK_709", 0);
@@ -1934,6 +1934,88 @@ static void test_optics_and_film_packs(const char *tmp_root) {
     printf("[PASS] test_optics_and_film_packs\n");
 }
 
+static void test_exif_metadata_injection(void) {
+    /* 1. Verify strict ascending TIFF 6.0 IFD0 tag order for BOTH JPEG (21) and RW2 (18) */
+    S1Pb3IfdTagEntry mock_jpg[S1_PB3_JPG_IFD0_COUNT];
+    S1Pb3IfdTagEntry mock_rw2[S1_PB3_RW2_IFD0_COUNT];
+    static const uint16_t k_jpg_tags[19] = {
+        0x010F,0x0110,0x0112,0x011A,0x011B,0x0128,0x0131,0x0132,
+        0x013B,0x013E,0x013F,0x0211,0x0213,0x8298,0x8769,0x8825,
+        0xC4A5,0xC6D2,0xC6D3
+    };
+    static const uint16_t k_rw2_tags[16] = {
+        0x0103,0x010F,0x0110,0x0111,0x0112,0x0128,0x0131,0x0132,
+        0x013B,0x02BC,0x8298,0x8769,0x8825,0x9001,0x9002,0x9005
+    };
+    memset(mock_jpg, 0, sizeof(mock_jpg));
+    memset(mock_rw2, 0, sizeof(mock_rw2));
+    for (uint32_t i = 0u; i < 19u; ++i) mock_jpg[i].tag = k_jpg_tags[i];
+    for (uint32_t i = 0u; i < 16u; ++i) mock_rw2[i].tag = k_rw2_tags[i];
+    s1_exif_build_tables(mock_jpg, mock_rw2);
+    for (uint32_t i = 1u; i < S1_EXIF_JPG_EXT_CNT; ++i)
+        assert(s_exif_mem->jpg_tbl[i - 1u].tag < s_exif_mem->jpg_tbl[i].tag);
+    for (uint32_t i = 1u; i < S1_EXIF_RW2_EXT_CNT; ++i)
+        assert(s_exif_mem->rw2_tbl[i - 1u].tag < s_exif_mem->rw2_tbl[i].tag);
+    assert(s_exif_mem->jpg_tbl[0].tag == 0x010Eu && s_exif_mem->jpg_tbl[17].tag == 0x9C9Bu);
+    assert(s_exif_mem->rw2_tbl[1].tag == 0x010Eu && s_exif_mem->rw2_tbl[17].tag == 0x9C9Bu);
+
+    /* 2. Pure ASCII (Film Sim + Glow + Grain) -> emits 0x010E, skips 0x9C9B! */
+    static uint8_t tiff_buf[1024];
+    memset(tiff_buf, 0, sizeof(tiff_buf));
+    s_s1_bake_host_hi = (uintptr_t)tiff_buf & ~(uintptr_t)0xFFFFFFFFu;
+    S1Pb3ExifOut out = { 0u, (uint32_t)(uintptr_t)tiff_buf, 2u /* PB3 II little-endian = 2! */ };
+    S1Pb3IfdDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.data_cursor = 256u;
+
+    s1_exif_set_text("Film: Portra 400 (100%) | Mist 25, Grain M30");
+    assert(s_exif_ready == 1u && s_exif_utf16_bytes == 0u);
+    assert(s1_exif_cb_image_desc(&out, 16u, &desc, &s_exif_mem->jpg_tbl[0], 0u) == 0);
+    assert(s1_exif_cb_xptitle(&out, 28u, &desc, &s_exif_mem->jpg_tbl[17], 0u) == 1); /* Skipped! */
+    assert(tiff_buf[16] == 0x0Eu && tiff_buf[17] == 0x01u && tiff_buf[18] == 2u);
+    assert(strcmp((const char *)(tiff_buf + 256u), "Film: Portra 400 (100%) | Mist 25, Grain M30") == 0);
+    assert((desc.data_cursor & 1u) == 0u);
+
+    /* 3. UTF-8 Chinese (Dual-slot Free LUT with Chinese custom name) -> emits BOTH 0x010E AND 0x9C9B (UTF-16LE)! */
+    memset(tiff_buf, 0, sizeof(tiff_buf));
+    desc.data_cursor = 256u;
+    const char *zh_str = "LUT: \xE6\x9F\xAF\xE8\xBE\xBE" "2383 (80%) + VLOG709 (30%)"; /* "LUT: 柯达2383 (80%) + VLOG709 (30%)" */
+    s1_exif_set_text(zh_str);
+    assert(s_exif_ready == 1u && s_exif_utf16_bytes > 0u);
+    assert(s1_exif_cb_image_desc(&out, 16u, &desc, &s_exif_mem->rw2_tbl[1], 0u) == 0);
+    uint32_t xpt_off = desc.data_cursor;
+    assert(s1_exif_cb_xptitle(&out, 28u, &desc, &s_exif_mem->rw2_tbl[17], 0u) == 0);
+    assert(strcmp((const char *)(tiff_buf + 256u), zh_str) == 0);
+    /* Verify UTF-16LE: 'L' = 0x004C, '柯' = 0x67EF (at char index 5 -> byte 10), '达' = 0x8FBE (byte 12) */
+    assert(tiff_buf[xpt_off + 0u] == 'L' && tiff_buf[xpt_off + 1u] == 0u);
+    assert(tiff_buf[xpt_off + 10u] == 0xEFu && tiff_buf[xpt_off + 11u] == 0x67u);
+    assert(tiff_buf[xpt_off + 12u] == 0xBEu && tiff_buf[xpt_off + 13u] == 0x8Fu);
+    assert(tiff_buf[xpt_off + s_exif_utf16_bytes - 2u] == 0u &&
+           tiff_buf[xpt_off + s_exif_utf16_bytes - 1u] == 0u);
+
+    /* 4. Format integration via lut_refresh_exif_text(): Free 2-slot + Optics-only + OFF */
+    s_enabled = 1;
+    s_exif_en = 1;
+    s_work_mode = LUT_WORK_FREE;
+    if (s_cat_cnt >= 2u && s_mem) {
+        s_free_l1_idx = 1; s_free_str1 = 80;
+        s_free_l2_idx = 2; s_free_str2 = 35;
+        lut_refresh_exif_text();
+        assert(s_exif_ready == 1u && strstr((const char *)s_exif_mem->utf8, "LUT: ") != 0 &&
+               strstr((const char *)s_exif_mem->utf8, "(80%) + ") != 0 &&
+               strstr((const char *)s_exif_mem->utf8, "(35%)") != 0);
+    }
+    on_exif_en_chg(0);
+    assert(s_exif_ready == 0u && s_exif_utf8_len == 0u);
+    assert(s1_exif_cb_image_desc(&out, 16u, &desc, &s_exif_mem->jpg_tbl[0], 0u) == 1);
+    on_exif_en_chg(1);
+    s_enabled = 0;
+    lut_refresh_exif_text();
+    assert(s_exif_ready == 0u);
+
+    printf("[PASS] test_exif_metadata_injection\n");
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_lut_math_and_dual_compose();
@@ -1948,6 +2030,7 @@ int main(int argc, char **argv) {
     test_real_sd_lut_batch_all(argv[1]);
     test_zero_blocking_live_switch(argv[1]);
     test_optics_and_film_packs(argv[1]);
+    test_exif_metadata_injection();
     printf("[ALL LUT.S1P STAGE-1 & STAGE-2 HOST TESTS PASSED]\n");
     return 0;
 }
