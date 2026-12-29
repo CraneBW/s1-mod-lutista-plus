@@ -60,7 +60,7 @@ typedef struct S1PhotoPass {
     uint8_t      photo_style_raw; /* Live DC-S1 V2.40 Photo Style byte (0x029003CE) */
     uint8_t      modified;        /* Set to 1 by plugin if it modified pixels in place */
     uint8_t      touched_partial; /* Set to 1 if plugin only wrote a sub-region (forces post-fp inv) */
-    uint8_t      pad;
+    uint8_t      from_lv_capture; /* 1 if pass belongs to a Live-View still capture (even if PB pressed immediately) */
     uint32_t     slice_count;
     S1PhotoSlice slices[S1_PHOTO_MAX_SLICES];
 } S1PhotoPass;
@@ -109,6 +109,8 @@ typedef uint32_t (*s1_photo_host_fp_fn)(void *ctx, int do_inv);
 void     s1_photo_test_reset(void);
 void     s1_photo_test_set_fp_cb(s1_photo_host_fp_fn cb, void *ctx);
 void     s1_photo_test_set_rec_active(int active);
+void     s1_photo_test_set_disp_mode(uint8_t disp_mode);
+void     s1_photo_test_set_now_ms(uint32_t now_ms);
 void     s1_photo_test_lock_main_lane(int lock);
 void     s1_photo_test_dispatch_cdu(void *param);
 void     s1_photo_test_dispatch_cdu_lr(void *param, uint32_t caller_lr);

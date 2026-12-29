@@ -774,9 +774,12 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     if (!do_glow && !do_lut && !do_grain)
         return;
 #ifndef S1_HOST_TEST
-    /* Never bake any CDU pass while in Playback mode (disp_mode == 2, sole write @ 0x4A4C18
-     * from 0x4BC3AA; restored to 1 @ 0x4BC2F0 on exit) or during 0x4BC3A4->0x4BC3AA entry! */
-    if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE == 2u || s_pb_entering != 0u) {
+    /* Never bake genuine Playback-originated CDU encodes (in-camera RAW Processing / Resize /
+     * Crop), while ALWAYS finishing in-flight Live-View still capture passes (24MP / 1620x1080
+     * MPF cover / 1920x1280 RW2 cover / thumbnails) if Playback or Auto Review opened right
+     * after shutter! (Video covers & movie REC are already excluded upstream in s1_photo.c.) */
+    if ((*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE == 2u || s_pb_entering != 0u) &&
+        !pass->from_lv_capture) {
         s_pb_cdu_skips++;
         return;
     }
@@ -855,6 +858,7 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     }
 
     uint32_t dt = (uint32_t)(lut_bake_now_ms() - t0);
+    s1_exif_note_bake_ms(lut_bake_now_ms());
     if (pass->w >= 2560u) {
         /* On DC-S1 V2.40, Pass 1 of the 6000x4000 Main JPEG is a FULL-FRAME estimate
          * (is_est=1, decimated=0) so Pass 2 is skipped as DUP; distinguish true

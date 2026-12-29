@@ -31,6 +31,8 @@
 #define S1_CDU_HIGHRES_EST_STEP     3u
 #define S1_CDU_LARGE_MIN_W          1024u
 #define S1_CDU_LARGE_MIN_H          512u
+#define S1_LV_CAP_GRACE_MS          4500u /* Quiet-idle grace in Playback for in-flight MPF/RW2 covers */
+#define S1_LV_DAG_Y_SLOTS           32u   /* Ring buffer of CDU y_addr from Live-View Still-DAGs */
 
 typedef uint32_t (*s1_cdu_enc_fn)(void *param);
 typedef void     (*s1_dag_build_fn)(void *ctx, uint32_t *out_count);
@@ -67,6 +69,69 @@ static inline uint32_t photo_atomic_fetch_add(volatile uint32_t *p, uint32_t v) 
     *p = old + v;
     return old;
 #endif
+}
+
+static inline uint32_t photo_atomic_fetch_sub(volatile uint32_t *p, uint32_t v) {
+#ifndef S1_HOST_TEST
+    return __sync_fetch_and_sub(p, v);
+#else
+    uint32_t old = *p;
+    *p = old - v;
+    return old;
+#endif
+}
+
+/* --- Live-View Still Capture Ownership Tracking (survives immediate Playback / Auto Review!) --- */
+static volatile uint32_t s_lv_dag_y[S1_LV_DAG_Y_SLOTS];
+static volatile uint32_t s_lv_dag_y_wr      = 0u;
+static volatile uint32_t s_lv_cap_last_ms   = 0u;
+static volatile uint32_t s_lv_cdu_inflight  = 0u;
+static volatile uint8_t  s_lv_cap_armed     = 0u;
+
+#ifdef S1_HOST_TEST
+static int      s_host_rec_active = 0;
+static uint8_t  s_host_disp_mode  = 1u;
+static uint32_t s_host_now_ms     = 1000u;
+#endif
+
+static inline uint32_t photo_now_ms(void) {
+#ifdef S1_HOST_TEST
+    return s_host_now_ms;
+#else
+    return *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_TICK_MS;
+#endif
+}
+
+static inline int photo_is_playback(void) {
+#ifdef S1_HOST_TEST
+    return (s_host_disp_mode == 2u) ? 1 : 0;
+#else
+    return (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE == 2u) ? 1 : 0;
+#endif
+}
+
+static inline int photo_is_rec_active(void) {
+#ifdef S1_HOST_TEST
+    return s_host_rec_active ? 1 : 0;
+#else
+    return (*(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_A != 0u ||
+            *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_B != 0u ||
+            *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_STATE  != 0u) ? 1 : 0;
+#endif
+}
+
+static void lv_dag_record_y(uint32_t y_addr) {
+    if (y_addr == 0u) return;
+    uint32_t idx = photo_atomic_fetch_add(&s_lv_dag_y_wr, 1u) & (S1_LV_DAG_Y_SLOTS - 1u);
+    s_lv_dag_y[idx] = y_addr;
+}
+
+static int lv_dag_has_y(uint32_t y_addr) {
+    if (y_addr == 0u) return 0;
+    for (uint32_t i = 0u; i < S1_LV_DAG_Y_SLOTS; ++i) {
+        if (s_lv_dag_y[i] == y_addr) return 1;
+    }
+    return 0;
 }
 
 void s1_photo_yield_ms(uint32_t ms) {
@@ -243,7 +308,7 @@ static uint32_t dag_serialize_cdu(void *ctx, uint32_t *out_count) {
     if (!ctx || !out_count)
         return 0u;
     uint32_t count = *out_count;
-    if (count < 2u || count > S1_DAG_MAX_STAGES)
+    if (count < 1u || count > S1_DAG_MAX_STAGES)
         return 0u;
 
 #ifdef S1_HOST_TEST
@@ -258,6 +323,12 @@ static uint32_t dag_serialize_cdu(void *ctx, uint32_t *out_count) {
     uint32_t cfg_va = photo_rd_u32le((const uint8_t *)ctx + 0x24u);
     uint8_t *cfg    = (cfg_va >= 0x00130000u && (cfg_va & 3u) == 0u) ? (uint8_t *)(uintptr_t)cfg_va : 0;
 #endif
+
+    int record_lv_dag = (!photo_is_playback() && !photo_is_rec_active()) ? 1 : 0;
+    if (record_lv_dag) {
+        s_lv_cap_last_ms = photo_now_ms();
+        s_lv_cap_armed   = 1u;
+    }
 
     uint8_t  kind_arr[S1_DAG_MAX_STAGES];
     uint32_t y_arr[S1_DAG_MAX_STAGES];
@@ -290,7 +361,11 @@ static uint32_t dag_serialize_cdu(void *ctx, uint32_t *out_count) {
 #endif
         }
         y_arr[i] = y;
+        if (record_lv_dag && (k == 4u || k == 5u) && y != 0u)
+            lv_dag_record_y(y);
     }
+    if (count < 2u)
+        return 0u;
 
     /* Partition 0..count-1 into contiguous atomic super-nodes */
     uint8_t  stage_grp[S1_DAG_MAX_STAGES];
@@ -985,10 +1060,6 @@ typedef struct {
 static S1PhotoLane s_lane_main;
 static S1PhotoLane s_lane_tiny;
 
-#ifdef S1_HOST_TEST
-static int s_host_rec_active = 0;
-#endif
-
 static void photo_locks_acquire_all(void) {
     cdu_lock_acquire(&s_lane_main.lock);
     cdu_lock_acquire(&s_lane_tiny.lock);
@@ -1009,15 +1080,8 @@ static int cdu_is_video_context(uint32_t caller_lr) {
     uint32_t lr = caller_lr & ~1u;
     if (lr >= S1_DOMAIN_PB3_BASE && lr < S1_PB3_CODE_END)
         return 1;
-#ifndef S1_HOST_TEST
-    if (*(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_A != 0u ||
-        *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_B != 0u ||
-        *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_STATE  != 0u)
+    if (photo_is_rec_active())
         return 1;
-#else
-    if (s_host_rec_active)
-        return 1;
-#endif
     return 0;
 }
 
@@ -1103,6 +1167,29 @@ static void photo_dispatch_lane(void *param, S1PhotoLane *lane, int tiny_lane) {
         return;
     }
 
+    /* Determine whether this CDU pass belongs to a Live-View still capture (even if the user
+     * pressed Playback immediately after shutter or Auto Review popped up before CH1 covers!). */
+    uint32_t now_ms  = photo_now_ms();
+    int      from_lv = 0;
+    if (!photo_is_playback()) {
+        from_lv = 1;
+    } else if (s_lv_cdu_inflight > 0u ||
+               (s_lv_cap_armed != 0u &&
+                ((uint32_t)(now_ms - s_lv_cap_last_ms) <= S1_LV_CAP_GRACE_MS ||
+                 (lv_dag_has_y(lane->raw.y_addr) &&
+                  (uint32_t)(now_ms - s_lv_cap_last_ms) <= 15000u)))) {
+        from_lv = 1;
+    } else if (s_lv_cap_armed != 0u) {
+        s_lv_cap_armed = 0u;
+        for (uint32_t i = 0u; i < S1_LV_DAG_Y_SLOTS; ++i)
+            s_lv_dag_y[i] = 0u;
+    }
+    if (from_lv) {
+        s_lv_cap_armed   = 1u;
+        s_lv_cap_last_ms = now_ms;
+        (void)photo_atomic_fetch_add(&s_lv_cdu_inflight, 1u);
+    }
+
     S1PhotoPass *ps = &lane->pass;
     ps->w               = lane->fr.raw.w;
     ps->h               = lane->fr.raw.h;
@@ -1128,6 +1215,7 @@ static void photo_dispatch_lane(void *param, S1PhotoLane *lane, int tiny_lane) {
 #endif
     ps->modified        = 0u;
     ps->touched_partial = 0u;
+    ps->from_lv_capture = (uint8_t)from_lv;
     ps->slice_count     = lane->plan.slice_count;
     for (uint32_t i = 0u; i < lane->plan.slice_count; ++i) {
         ps->slices[i].y_va      = lane->plan.slices[i].y_va;
@@ -1168,6 +1256,11 @@ static void photo_dispatch_lane(void *param, S1PhotoLane *lane, int tiny_lane) {
         uint32_t post_fp = get_row0_fp(&lane->fr, need_inv);
         cdu_commit_pass(&lane->tracker, &lane->fr, &lane->plan, gen, post_fp);
         (void)photo_atomic_fetch_add(&s_bakes_run, 1u);
+    }
+    if (from_lv) {
+        /* Refresh quiet-idle window at pass END so 2.6s Film Sim / 96MP CH0 keeps CH1 covers armed! */
+        s_lv_cap_last_ms = photo_now_ms();
+        (void)photo_atomic_fetch_sub(&s_lv_cdu_inflight, 1u);
     }
 
     cdu_lock_release(&lane->lock);
@@ -1300,7 +1393,13 @@ int s1_photo_init(void) {
     s_last_err_w    = 0u;
     s_last_err_h    = 0u;
     s_cfg_gen       = 1u;
-    s_loading_owner = -1;
+    for (uint32_t i = 0u; i < S1_LV_DAG_Y_SLOTS; ++i)
+        s_lv_dag_y[i] = 0u;
+    s_lv_dag_y_wr     = 0u;
+    s_lv_cap_last_ms  = 0u;
+    s_lv_cdu_inflight = 0u;
+    s_lv_cap_armed    = 0u;
+    s_loading_owner   = -1;
     s_hooks_installed = 0u;
     return 0;
 }
@@ -1415,6 +1514,8 @@ void s1_photo_test_reset(void) {
     s_host_fp_cb      = 0;
     s_host_fp_ctx     = 0;
     s_host_rec_active = 0;
+    s_host_disp_mode  = 1u;
+    s_host_now_ms     = 1000u;
 }
 
 void s1_photo_test_set_fp_cb(s1_photo_host_fp_fn cb, void *ctx) {
@@ -1424,6 +1525,14 @@ void s1_photo_test_set_fp_cb(s1_photo_host_fp_fn cb, void *ctx) {
 
 void s1_photo_test_set_rec_active(int active) {
     s_host_rec_active = active ? 1 : 0;
+}
+
+void s1_photo_test_set_disp_mode(uint8_t disp_mode) {
+    s_host_disp_mode = disp_mode;
+}
+
+void s1_photo_test_set_now_ms(uint32_t now_ms) {
+    s_host_now_ms = now_ms;
 }
 
 void s1_photo_test_lock_main_lane(int lock) {

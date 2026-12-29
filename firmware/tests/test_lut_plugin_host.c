@@ -600,6 +600,7 @@ typedef struct {
     uint8_t  visit[4000];
     uint32_t call_cnt;
     uint32_t fp_val;
+    uint8_t  last_from_lv;
 } PlannerTrack;
 
 static uint32_t host_fp_cb(void *ctx, int do_inv) {
@@ -610,6 +611,7 @@ static uint32_t host_fp_cb(void *ctx, int do_inv) {
 static void planner_record_cb(void *ctx, S1PhotoPass *pass) {
     PlannerTrack *pt = (PlannerTrack *)ctx;
     pt->call_cnt++;
+    pt->last_from_lv = pass->from_lv_capture;
     for (uint32_t s = 0u; s < pass->slice_count; ++s) {
         const S1PhotoSlice *sl = &pass->slices[s];
         for (uint32_t r = 0u; r < sl->h; ++r) {
@@ -1551,6 +1553,55 @@ static void test_tiny_thumb_lane_and_video_cover_filter(void) {
     s1_photo_get_stats(&pst);
     assert(pst.bakes_run == 4u && pst.skip_dup == 1u);
     assert(pst.err_addr == 0u && pst.err_geom == 0u);
+
+    /* 5. Immediate-Playback Cover Consistency (disp_mode transitions 1 -> 2 right after shutter!):
+     *    - CH0 24MP Main starts in Live View (t=1000ms, disp_mode=1) -> from_lv_capture == 1
+     *    - User immediately presses Playback (disp_mode=2) before CH1 1620x1080 MPF / 1920x1280 RW2
+     *      covers arrive at t=3600ms -> BOTH MUST still get from_lv_capture == 1!
+     *    - MovieSoft video cover (LR=0x014FE510) MUST STILL be rejected even while capture is armed!
+     *    - After quiet idle in Playback (>4.5s, t=12000ms), a Playback-originated CDU encode
+     *      (e.g. in-camera RAW Processing / Resize) MUST get from_lv_capture == 0! */
+    s1_photo_test_reset();
+    s1_photo_test_set_fp_cb(host_fp_cb, &pt);
+    h = s1_photo_register(&spec);
+    assert(h >= 0 && s1_photo_set_active(h, 1) == 0);
+
+    /* 5a. CH0 6000x4000 Main JPEG in Live View at t=1000ms */
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0x24000001u;
+    s1_photo_test_set_disp_mode(1u);
+    s1_photo_test_set_now_ms(1000u);
+    fill_cdu_param(p, 0x98000000u, 0x99800000u, 6000u, 4000u, 6016u, 6016u, 1u, 12000000u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x0059D803u);
+    assert(pt.call_cnt == 1u && pt.last_from_lv == 1u);
+
+    /* 5b. User hits Playback immediately (disp_mode=2); 2.6s later CH1 1620x1080 MPF cover arrives */
+    s1_photo_test_set_disp_mode(2u);
+    s1_photo_test_set_now_ms(3600u);
+    pt.fp_val = 0x16201080u;
+    fill_cdu_param(p, 0x9B000000u, 0x9B400000u, 1620u, 1080u, 1664u, 1664u, 0u, 1500000u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x0065E059u);
+    assert(pt.call_cnt == 2u && pt.last_from_lv == 1u);
+
+    /* 5c. 400ms later RW2 1920x1280 cover arrives while still in Playback -> from_lv_capture == 1! */
+    s1_photo_test_set_now_ms(4000u);
+    pt.fp_val = 0x19201280u;
+    fill_cdu_param(p, 0x9B800000u, 0x9BC00000u, 1920u, 1280u, 1920u, 1920u, 0u, 2000000u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x0065E059u);
+    assert(pt.call_cnt == 3u && pt.last_from_lv == 1u);
+
+    /* 5d. MovieSoft video cover during the armed window is STILL 100% blocked! */
+    fill_cdu_param(p, 0x9C000000u, 0x9C400000u, 1920u, 1080u, 1920u, 1920u, 0u, 1000000u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x014FE510u);
+    assert(pt.call_cnt == 3u);
+
+    /* 5e. Quiet idle in Playback (>4.5s -> t=12000ms): in-camera Playback RAW/Resize gets from_lv==0 */
+    s1_photo_test_set_now_ms(12000u);
+    pt.fp_val = 0x99990001u;
+    fill_cdu_param(p, 0x9C800000u, 0x9CC00000u, 1920u, 1280u, 1920u, 1920u, 0u, 2000000u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x0065E059u);
+    assert(pt.call_cnt == 4u && pt.last_from_lv == 0u);
+
     printf("[PASS] test_tiny_thumb_lane_and_video_cover_filter\n");
 }
 

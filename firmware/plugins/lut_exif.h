@@ -248,14 +248,29 @@ static void s1_exif_build_tables(const S1Pb3IfdTagEntry *stock_jpg, const S1Pb3I
     s_exif_mem->rw2_tbl[17] = e_xpt;
 }
 
+static volatile uint32_t s_exif_last_bake_ms    = 0u;
+static volatile uint8_t  s_exif_last_bake_armed = 0u;
+
+static inline void s1_exif_note_bake_ms(uint32_t now_ms) {
+    s_exif_last_bake_ms    = now_ms;
+    s_exif_last_bake_armed = 1u;
+}
+
 #ifndef S1_HOST_TEST
 static int s1_exif_is_still_capture(void) {
     if (*(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_A != 0u ||
         *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_B != 0u ||
         *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_STATE  != 0u)
         return 0;
-    if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE == 2u)
-        return 0;
+    if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE == 2u) {
+        if (!s_exif_last_bake_armed)
+            return 0;
+        uint32_t now_ms = *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_TICK_MS;
+        if ((uint32_t)(now_ms - s_exif_last_bake_ms) > 4500u) {
+            s_exif_last_bake_armed = 0u;
+            return 0;
+        }
+    }
     return 1;
 }
 
