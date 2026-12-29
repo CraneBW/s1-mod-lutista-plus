@@ -76,6 +76,11 @@ typedef struct S1LutHeapMem {
     uint8_t           film_ini_buf[16384]              __attribute__((aligned(64)));
     S1OpticsHeap      optics                           __attribute__((aligned(64)));
     S1LutExifMem      exif                             __attribute__((aligned(64)));
+    S1LutPreset       presets[LUT_MAX_PRESETS];
+    S1OpticsParams    preset_optics[LUT_MAX_PRESETS];
+    S1BlueNoise32     bn                               __attribute__((aligned(64)));
+    S1DebandScratch   deband                           __attribute__((aligned(64)));
+    S1LutParseScratch parse_scratch;
 } S1LutHeapMem;
 
 /* --- Persistent Plugin State --- */
@@ -158,8 +163,8 @@ static char            s_loaded_l2[64];
 static int32_t         s_enabled       = 0; /* Master LUT switch (forces LV + SOOC together) */
 static int32_t         s_work_mode     = LUT_WORK_FREE;
 static int32_t         s_style_link    = 1; /* Photo Style linkage switch */
-static int32_t         s_dither        = 1; /* 4x4 Bayer ordered dithering */
-static int32_t         s_bake_prec     = 0; /* 0 = 17^3 Fast (L1-hot, default), 1 = 33^3 Fine (previews still 17^3) */
+static int32_t         s_dither        = 1; /* 0=OFF, 1=Auto (V-Log Deband + BlueNoise), 2=Always Deband */
+static int32_t         s_bake_prec     = 0; /* 0 = 17^3 Fast (L1-hot, default), 1 = 33^3 Fine */
 static int32_t         s_exif_en       = 1; /* Write LUT/Preset/Film/Optics into JPG & RW2 EXIF */
 
 /* Free LUT mode state (all persisted in s_kv) */
@@ -171,9 +176,9 @@ static int32_t         s_free_style    = (int32_t)S1_STYLE_UNSET;
 static char            s_free_l1_name[64];
 static char            s_free_l2_name[64];
 
-/* Preset Group mode state (initially EMPTY = 0 presets!) */
-static S1LutPreset     s_presets[LUT_MAX_PRESETS];
-static S1OpticsParams  s_preset_optics[LUT_MAX_PRESETS];
+/* Preset Group mode state (stored in PB3 heap s_mem to save 2.75 KiB Slot-0 BSS!) */
+#define s_presets       (s_mem->presets)
+#define s_preset_optics (s_mem->preset_optics)
 static int32_t         s_preset_cnt    = 0;
 static int32_t         s_preset_idx    = 0; /* 0=OFF (or empty), 1..s_preset_cnt */
 
@@ -211,6 +216,12 @@ static const char *const k_work_mode_opts[3] = {
 static const char *const k_prec_opts[2] = {
     "17^3 高速|17^3 Fast",
     "33^3 精细|33^3 Fine"
+};
+
+static const char *const k_dither_opts[3] = {
+    "关闭|OFF",
+    "自动|Auto",
+    "强力|Strong"
 };
 
 static const char *const k_glow_mode_opts[OPT_GLOW_COUNT] = {
@@ -335,7 +346,7 @@ static int find_film_by_title(const char *title) {
 static S1OpticsParams *get_active_optics_mut(void) {
     if (s_work_mode == LUT_WORK_FREE)
         return &s_free_optics;
-    if (s_work_mode == LUT_WORK_PRESET && s_preset_idx > 0 && s_preset_idx <= s_preset_cnt)
+    if (s_work_mode == LUT_WORK_PRESET && s_mem && s_preset_idx > 0 && s_preset_idx <= s_preset_cnt)
         return &s_preset_optics[s_preset_idx - 1];
     if (s_work_mode == LUT_WORK_FILM)
         return &s_film_optics;
@@ -349,6 +360,8 @@ static int ensure_heap_mem(void) {
     if (s_mem) {
         s1_smp_pool_init(&s_smp, s_mem->smp_stk, (uint32_t)sizeof(s_mem->smp_stk[0]));
         s_exif_mem = &s_mem->exif;
+        s_lut_parse_scratch_ptr = &s_mem->parse_scratch;
+        s1_bn32_init(&s_mem->bn, s_mem->optics.glow_a);
     }
     return (s_mem != 0);
 }
@@ -769,27 +782,31 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     }
 #endif
     uint8_t dmode = S1_LUT_DITHER_OFF;
-    if (s_dither) {
-        /* Auto-select STRONG 5:6:5 Bayer on DC-S1 V-Log (0x0A / 0x24) */
-        dmode = (pass->photo_style_raw == 0x0Au || pass->photo_style_raw == 0x24u)
-                ? S1_LUT_DITHER_STRONG : S1_LUT_DITHER_STD;
+    if (s_dither == 2) {
+        /* Full-size 24MP JPEG gets Pre-LUT Q2 GradFun2DB deband; <2560 MPF/RW2 previews use
+         * fast zero-DC-bias 32x32 Blue Noise STRONG (exact 33^3 color parity, ~40% faster CH1!). */
+        dmode = (pass->w >= 2560u) ? S1_LUT_DITHER_DEBAND : S1_LUT_DITHER_STRONG;
+    } else if (s_dither == 1) {
+        /* Auto-select Pre-LUT Deband on 24MP DC-S1 V-Log (0x0A / 0x24), fast 32x32 Blue Noise
+         * STRONG on V-Log previews (<2560), and STD Blue Noise on gamma-encoded Photo Styles. */
+        int is_vlog = (pass->photo_style_raw == 0x0Au || pass->photo_style_raw == 0x24u);
+        dmode = is_vlog ? ((pass->w >= 2560u) ? S1_LUT_DITHER_DEBAND : S1_LUT_DITHER_STRONG)
+                        : S1_LUT_DITHER_STD;
     }
+    /* Always match active LUT grid (33^3 Fine or 17^3 Fast) across Main 24MP, MPF 1620x1080,
+     * RW2 1920x1280 & grid thumbnails: downgrading w<2560 previews from 33^3 -> 17^3 loses
+     * up to 25-45% saturation on steep V-Log film LUTs, causing pale playback covers vs zoom! */
     uint8_t         bake_grid = (uint8_t)s_comp_grid;
     const uint32_t *bake_lut  = s_mem->comp_ycbcr;
-    /* Scheme 3: Even in 33^3 Fine mode, bake RW2 (1920x1280), MPF (1620x1080) & EXIF/grid
-     * thumbnail passes (w < 2560) using the L1-hot 17^3 sub-grid (0 perceptible loss, faster write-out!). */
-    if (bake_grid == 33u && pass->w < 2560u) {
-        bake_grid = 17u;
-        bake_lut  = s_mem->comp_ycbcr17;
-    }
 
     /* Dedicated single-core fast lane for small EXIF / Playback-Grid thumbnails (< 1024x1024,
      * e.g. 160x120 / 320x212 / 800x600): runs on CH1's core with dedicated bounce_tiny so it
-     * NEVER touches s_smp, glow_a/b/core, CH0's bounce[0..2], or shared timing stats! */
+     * NEVER touches s_smp, glow_a/b/core, deband, CH0's bounce[0..2], or shared timing stats! */
     if (pass->w < 1024u && pass->bake_h < 1024u) {
         if (do_lut) {
-            s1_lut_bake_pass_single(pass, bake_grid, s_comp_is_mono,
-                                    dmode, s_mem->y17_hot, bake_lut, &s_mem->bounce_tiny);
+            s1_lut_bake_pass_single_ex(pass, bake_grid, s_comp_is_mono,
+                                       dmode, s_mem->y17_hot, bake_lut,
+                                       &s_mem->bn, &s_mem->bounce_tiny);
         }
         if (do_grain) {
             s1_optics_apply_grain(0, s_api, pass, &s_mem->optics, &s_mem->bounce_tiny, opt, s_grain_shot_seq, 1);
@@ -798,7 +815,7 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     }
 
     uint32_t t0 = lut_bake_now_ms();
-    /* Stage 1: Optical Glow / Halation BEFORE 3D-LUT (matching physical filter / emulsion bounce) */
+    /* Stage 1: Optical Glow / Halation BEFORE 3D-LUT (Q12 Blue Noise dithered -> zero halo rings!) */
     if (do_glow && !pass->decimated) {
 #ifndef S1_HOST_TEST
         while (__sync_lock_test_and_set(&s_glow_busy, 1u) != 0u)
@@ -806,7 +823,8 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
 #else
         s_glow_busy = 1u;
 #endif
-        s1_optics_apply_glow(&s_smp, s_api, pass, &s_mem->optics, s_mem->bounce, opt, 0);
+        s1_optics_apply_glow_ex(&s_smp, s_api, pass, &s_mem->optics, s_mem->bounce,
+                                s_dither ? s_mem->bn.u8 : 0, opt, 0);
 #ifndef S1_HOST_TEST
         __sync_lock_release(&s_glow_busy);
 #else
@@ -814,10 +832,11 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
 #endif
     }
 
-    /* Stage 2: Direct-YCbCr 17^3 / 33^3 3D-LUT */
+    /* Stage 2: Direct-YCbCr 17^3 / 33^3 3D-LUT (+ Pre-LUT Q2 Spatial Deband & 32x32 Blue Noise) */
     if (do_lut) {
-        s1_lut_bake_pass(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
-                         dmode, s_mem->y17_hot, bake_lut, s_mem->bounce);
+        s1_lut_bake_pass_ex(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
+                            dmode, s_mem->y17_hot, bake_lut,
+                            &s_mem->bn, &s_mem->deband, s_mem->bounce);
     }
 
     /* Stage 3: Physically-based Analog Film Grain AFTER 3D-LUT (spektrafilm luminance response) */
@@ -1256,7 +1275,7 @@ static void lut_save_kv(int do_flush) {
     (void)s_api->kv_set_i32(s_kv, "en",    s_enabled ? 1 : 0);
     (void)s_api->kv_set_i32(s_kv, "mode",  s_work_mode);
     (void)s_api->kv_set_i32(s_kv, "slink", s_style_link ? 1 : 0);
-    (void)s_api->kv_set_i32(s_kv, "dith",  s_dither ? 1 : 0);
+    (void)s_api->kv_set_i32(s_kv, "dith",  s_dither);
     (void)s_api->kv_set_i32(s_kv, "prec",  s_bake_prec ? 1 : 0);
     (void)s_api->kv_set_i32(s_kv, "exif",  s_exif_en ? 1 : 0);
 
@@ -1274,22 +1293,27 @@ static void lut_save_kv(int do_flush) {
 
     (void)s_api->kv_set_i32(s_kv, "p_cnt", s_preset_cnt);
     (void)s_api->kv_set_i32(s_kv, "p_idx", s_preset_idx);
-    for (int32_t i = 0; i < s_preset_cnt && i < (int32_t)LUT_MAX_PRESETS; ++i) {
-        char k[8], ko[8];
-        make_preset_key((uint32_t)i, k);
-        make_preset_opt_key((uint32_t)i, ko);
-        (void)s_api->kv_set_blob(s_kv, k, &s_presets[i], (uint32_t)sizeof(S1LutPreset));
-        (void)s_api->kv_set_blob(s_kv, ko, &s_preset_optics[i], (uint32_t)sizeof(S1OpticsParams));
+    if (s_mem) {
+        for (int32_t i = 0; i < s_preset_cnt && i < (int32_t)LUT_MAX_PRESETS; ++i) {
+            char k[8], ko[8];
+            make_preset_key((uint32_t)i, k);
+            make_preset_opt_key((uint32_t)i, ko);
+            (void)s_api->kv_set_blob(s_kv, k, &s_presets[i], (uint32_t)sizeof(S1LutPreset));
+            (void)s_api->kv_set_blob(s_kv, ko, &s_preset_optics[i], (uint32_t)sizeof(S1OpticsParams));
+        }
     }
     if (do_flush && s_api->kv_flush)
         (void)s_api->kv_flush();
 }
 
 static void lut_load_kv(void) {
+    (void)ensure_heap_mem();
     s1_optics_set_defaults(&s_free_optics);
     s1_optics_set_defaults(&s_film_optics);
-    for (uint32_t i = 0u; i < LUT_MAX_PRESETS; ++i)
-        s1_optics_set_defaults(&s_preset_optics[i]);
+    if (s_mem) {
+        for (uint32_t i = 0u; i < LUT_MAX_PRESETS; ++i)
+            s1_optics_set_defaults(&s_preset_optics[i]);
+    }
     s_film_title[0] = '\0';
     s_film_str = 100;
     s_opt_float_en = 1;
@@ -1303,7 +1327,7 @@ static void lut_load_kv(void) {
                                              : LUT_WORK_FREE;
     }
     if (s_api->kv_get_i32(s_kv, "slink", &v) == S1_KV_OK) s_style_link = v ? 1 : 0;
-    if (s_api->kv_get_i32(s_kv, "dith", &v) == S1_KV_OK)  s_dither     = v ? 1 : 0;
+    if (s_api->kv_get_i32(s_kv, "dith", &v) == S1_KV_OK)  s_dither     = (v < 0) ? 0 : (v > 2 ? 2 : v);
     if (s_api->kv_get_i32(s_kv, "prec", &v) == S1_KV_OK)  s_bake_prec  = v ? 1 : 0;
     if (s_api->kv_get_i32(s_kv, "exif", &v) == S1_KV_OK)  s_exif_en    = v ? 1 : 0;
 
@@ -1339,7 +1363,7 @@ static void lut_load_kv(void) {
     /* Presets default to 0 (EMPTY!) when no KV entries exist */
     s_preset_cnt = 0;
     s_preset_idx = 0;
-    if (s_api->kv_get_i32(s_kv, "p_cnt", &v) == S1_KV_OK && v > 0 && v <= (int32_t)LUT_MAX_PRESETS) {
+    if (s_mem && s_api->kv_get_i32(s_kv, "p_cnt", &v) == S1_KV_OK && v > 0 && v <= (int32_t)LUT_MAX_PRESETS) {
         int32_t valid = 0;
         for (int32_t i = 0; i < v; ++i) {
             char k[8], ko[8];
@@ -1482,7 +1506,7 @@ static void on_style_link_chg(int32_t v) {
 }
 
 static void on_dither_chg(int32_t v) {
-    s_dither = v ? 1 : 0;
+    s_dither = (v < 0) ? 0 : (v > 2 ? 2 : v);
     if (s_api && s_api->photo_bump_cfg_gen)
         s_api->photo_bump_cfg_gen();
     lut_save_kv(0);
@@ -2512,9 +2536,9 @@ static S1UiItem s_main_items[MI_COUNT] = {
         .u.toggle = { &s_style_link, on_style_link_chg }
     },
     [MI_DITHER] = {
-        .type = S1_UI_TOGGLE, .flags = 0u, .persist_id = 0u,
-        .label = "Bayer 防断层|Bayer Dither",
-        .u.toggle = { &s_dither, on_dither_chg }
+        .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,
+        .label = "防断层/去色带|Deband & Dither",
+        .u.enm = { &s_dither, k_dither_opts, 3u, on_dither_chg }
     },
     [MI_PREC] = {
         .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,

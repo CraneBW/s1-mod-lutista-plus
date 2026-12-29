@@ -1176,7 +1176,8 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
     assert(s_bake_prec == 0 && s_comp_grid == 17u);
     on_prec_chg(1);
     assert(s_comp_ready == 1u && s_comp_grid == 33u);
-    /* Scheme 3 verification: lut_on_photo_pass bakes 1920x1280 preview via comp_ycbcr17 (17^3)! */
+    /* Verify 33^3 preview parity: lut_on_photo_pass MUST bake 1920x1280 / 1620x1080 covers
+     * with the exact same 33^3 grid as 24MP Main JPEG so V-Log covers never look washed out! */
     {
         static uint8_t py[1920u * 4u], py_ref[1920u * 4u];
         static int8_t  pc[1920u * 4u], pc_ref[1920u * 4u];
@@ -1196,9 +1197,9 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
         assert(((uintptr_t)pc & ~(uintptr_t)0xFFFFFFFFu) == s_s1_bake_host_hi);
         lut_on_photo_pass(0, &pp);
 
-        /* Must match direct 17^3 bake with s_mem->comp_ycbcr17 bit-for-bit! */
-        s1_lut_bake_host_slice(py_ref, pc_ref, 1920u, 4u, 1920u, 1920u, 0u, 1u, 1u, 17u,
-                               s_comp_is_mono, S1_LUT_DITHER_STD, s_mem->y17_hot, s_mem->comp_ycbcr17);
+        /* Must match direct 33^3 bake with s_mem->comp_ycbcr bit-for-bit! */
+        s1_lut_bake_host_slice(py_ref, pc_ref, 1920u, 4u, 1920u, 1920u, 0u, 1u, 1u, 33u,
+                               s_comp_is_mono, S1_LUT_DITHER_STD, s_mem->y17_hot, s_mem->comp_ycbcr);
         assert(memcmp(py, py_ref, sizeof(py)) == 0);
         assert(memcmp(pc, pc_ref, sizeof(pc)) == 0);
     }
@@ -2022,6 +2023,185 @@ static void test_exif_metadata_injection(void) {
     printf("[PASS] test_exif_metadata_injection\n");
 }
 
+static void test_blue_noise_and_prelut_deband(void) {
+    assert(s_mem != 0 && s_mem->bn.ready == 1u);
+
+    /* 1. Verify 32x32 Void-and-Cluster Blue Noise exact uniform histogram & zero DC bias */
+    uint32_t hist[256];
+    memset(hist, 0, sizeof(hist));
+    int32_t s_q3s = 0, s_q3h = 0, s_q4s = 0, s_q4h = 0, s_q5 = 0, s_q6 = 0;
+    for (uint32_t y = 0u; y < 32u; ++y) {
+        for (uint32_t x = 0u; x < 32u; ++x) {
+            hist[s_mem->bn.u8[y][x]]++;
+            s_q3s += s_mem->bn.q3_std[y][x];
+            s_q3h += s_mem->bn.q3_strong[y][x];
+            s_q4s += s_mem->bn.q4_std[y][x];
+            s_q4h += s_mem->bn.q4_strong[y][x];
+            s_q5  += s_mem->bn.q5_deband[y][x];
+            s_q6  += s_mem->bn.q6_deband[y][x];
+        }
+    }
+    for (uint32_t v = 0u; v < 256u; ++v) assert(hist[v] == 4u);
+    assert(s_q3s == 3584 && s_q3h == 3584);
+    assert(s_q4s == 7680 && s_q4h == 7680);
+    assert(s_q5  == 15872 && s_q6 == 32256);
+
+    /* 2. Build a steep 4x V-Log-like 33^3 LUT (Y & Cb/Cr gain = 4x around mid-range) */
+    static uint32_t vlog_lut[S1L_YCBCR33_NODES];
+    for (uint32_t cr = 0u; cr < 33u; ++cr) {
+        for (uint32_t cb = 0u; cb < 33u; ++cb) {
+            for (uint32_t y = 0u; y < 33u; ++y) {
+                int32_t yi  = (int32_t)(y * 8u);
+                int32_t cbi = (int32_t)(cb * 8u);
+                int32_t cri = (int32_t)(cr * 8u);
+                int32_t yo  = 128 + (yi  - 128) * 4;
+                int32_t cbo = 128 + (cbi - 128) * 4;
+                int32_t cro = 128 + (cri - 128) * 4;
+                if (yo  < 0) yo  = 0; else if (yo  > 255) yo  = 255;
+                if (cbo < 0) cbo = 0; else if (cbo > 255) cbo = 255;
+                if (cro < 0) cro = 0; else if (cro > 255) cro = 255;
+                vlog_lut[cr * 1089u + cb * 33u + y] =
+                    (uint32_t)yo | ((uint32_t)cbo << 8) | ((uint32_t)cro << 16);
+            }
+        }
+    }
+
+    /* 3. Multi-tile (W=1152 > 1024) + Multi-chunk (H=300 >= 256 -> 3 chunks, seams at y=100,200)
+     *    V-Log smooth gradient + sharp 1-px vertical & horizontal edge preservation! */
+    enum { DW = 1152, DH = 300 };
+    static uint8_t y_3c[DW * DH], y_1c[DW * DH], y_old[DW * DH];
+    static int8_t  c_3c[DW * DH], c_1c[DW * DH], c_old[DW * DH];
+    for (uint32_t y = 0u; y < DH; ++y) {
+        for (uint32_t x = 0u; x < DW; ++x) {
+            /* Gentle V-Log sky gradient: 1 LSB every 32 px across 1152 px */
+            uint8_t yv = (uint8_t)(110u + (x / 32u));
+            int8_t  cb = (int8_t)(-6 + (int32_t)(x / 64u));
+            int8_t  cr = (int8_t)(4 - (int32_t)(x / 96u));
+            /* Inject a sharp 1-pixel bright line at x==500 and sharp horizontal line at y==150 */
+            if (x == 500u || y == 150u) {
+                yv = 210u; cb = 20; cr = -20;
+            }
+            y_3c[y * DW + x] = yv;
+            if ((x & 1u) == 0u) {
+                c_3c[y * DW + x]      = cb;
+                c_3c[y * DW + x + 1u] = cr;
+            }
+        }
+    }
+    memcpy(y_1c, y_3c, sizeof(y_3c));
+    memcpy(c_1c, c_3c, sizeof(c_3c));
+    memcpy(y_old, y_3c, sizeof(y_3c));
+    memcpy(c_old, c_3c, sizeof(c_3c));
+
+    S1PhotoPass p3c, p1c, pold;
+    memset(&p3c, 0, sizeof(p3c));
+    p3c.w = DW; p3c.bake_h = DH; p3c.row_span = DW; p3c.is_nv16 = 1u;
+    p3c.y_cached = 0; p3c.c_cached = 0; p3c.slice_count = 1u;
+    p3c.slices[0].h = DH; p3c.slices[0].ys = DW; p3c.slices[0].cs = DW;
+    p3c.slices[0].phys_step = 1u;
+
+    s_s1_bake_host_hi = ((uintptr_t)y_3c) & ~(uintptr_t)0xFFFFFFFFu;
+    p3c.slices[0].y_va = (uint32_t)(uintptr_t)y_3c;
+    p3c.slices[0].c_va = (uint32_t)(uintptr_t)c_3c;
+    p1c = p3c;
+    p1c.slices[0].y_va = (uint32_t)(uintptr_t)y_1c;
+    p1c.slices[0].c_va = (uint32_t)(uintptr_t)c_1c;
+    pold = p3c;
+    pold.slices[0].y_va = (uint32_t)(uintptr_t)y_old;
+    pold.slices[0].c_va = (uint32_t)(uintptr_t)c_old;
+
+    /* Run 3-chunk SMP path (&s_smp) vs 1-chunk reference (0) and old 8-bit STRONG */
+    s1_lut_bake_pass_ex(&s_smp, 0, &p3c, 33u, 0u, S1_LUT_DITHER_DEBAND,
+                        0, vlog_lut, &s_mem->bn, &s_mem->deband, s_mem->bounce);
+    s1_lut_bake_pass_ex(0, 0, &p1c, 33u, 0u, S1_LUT_DITHER_DEBAND,
+                        0, vlog_lut, &s_mem->bn, &s_mem->deband, s_mem->bounce);
+    s1_lut_bake_pass_ex(0, 0, &pold, 33u, 0u, S1_LUT_DITHER_STRONG,
+                        0, vlog_lut, &s_mem->bn, 0, s_mem->bounce);
+
+    /* 3a. 0-LSB BIT-EXACT parity between 3-chunk (seams y=100,200) and 1-chunk across ALL pixels! */
+    assert(memcmp(y_3c, y_1c, sizeof(y_3c)) == 0);
+    assert(memcmp(c_3c, c_1c, sizeof(c_3c)) == 0);
+
+    /* 3b. Sharp 1-pixel line at x==500 and y==150 MUST stay crisp (254..255 with <=1 LSB BN dither)
+     *     AND adjacent pixels (x=499/501, y=149/151) MUST have ZERO halo bleeding! */
+    for (uint32_t y = 20u; y < DH - 20u; ++y) {
+        assert(y_3c[y * DW + 500u] >= 254u);
+        if (y != 150u) {
+            assert(y_3c[y * DW + 499u] < 140u && y_3c[y * DW + 501u] < 140u);
+        }
+    }
+    for (uint32_t x = 20u; x < DW - 20u; ++x)
+        assert(y_3c[150u * DW + x] >= 254u);
+
+    /* 3c. Quantify banding cliff reduction across smooth ramp region x=[64..420] (away from x=500) */
+    double max_step_old = 0.0, max_step_new = 0.0;
+    double prev_old = 0.0, prev_new = 0.0;
+    for (uint32_t x = 64u; x <= 420u; ++x) {
+        double sum_o = 0.0, sum_n = 0.0;
+        for (uint32_t y = 20u; y < 120u; ++y) {
+            sum_o += (double)y_old[y * DW + x];
+            sum_n += (double)y_3c[y * DW + x];
+        }
+        double avg_o = sum_o / 100.0;
+        double avg_n = sum_n / 100.0;
+        if (x > 64u) {
+            double do_ = avg_o - prev_old; if (do_ < 0) do_ = -do_;
+            double dn_ = avg_n - prev_new; if (dn_ < 0) dn_ = -dn_;
+            if (do_ > max_step_old) max_step_old = do_;
+            if (dn_ > max_step_new) max_step_new = dn_;
+        }
+        prev_old = avg_o;
+        prev_new = avg_n;
+    }
+    /* Old 8-bit cliff is ~4.0 LSB; Pre-LUT Q2 Deband must cut it by >3x (< 1.2 LSB)! */
+    assert(max_step_old > 3.0);
+    assert(max_step_new < 1.2);
+
+    /* 4. NV12 3-chunk vs 1-chunk bit-exact parity under S1_LUT_DITHER_DEBAND */
+    static uint8_t ny_3c[DW * DH], ny_1c[DW * DH];
+    static int8_t  nc_3c[DW * (DH / 2)], nc_1c[DW * (DH / 2)];
+    for (uint32_t y = 0u; y < DH; ++y)
+        for (uint32_t x = 0u; x < DW; ++x)
+            ny_3c[y * DW + x] = (uint8_t)(112u + (x / 32u));
+    for (uint32_t p = 0u; p < DH / 2; ++p)
+        for (uint32_t x = 0u; x < DW; x += 2u) {
+            nc_3c[p * DW + x]      = (int8_t)(-4 + (int32_t)(x / 96u));
+            nc_3c[p * DW + x + 1u] = (int8_t)(3 - (int32_t)(x / 96u));
+        }
+    memcpy(ny_1c, ny_3c, sizeof(ny_3c));
+    memcpy(nc_1c, nc_3c, sizeof(nc_3c));
+    S1PhotoPass np3, np1;
+    memset(&np3, 0, sizeof(np3));
+    np3.w = DW; np3.bake_h = DH; np3.row_span = DW; np3.is_nv16 = 0u;
+    np3.slice_count = 1u; np3.slices[0].h = DH; np3.slices[0].ys = DW; np3.slices[0].cs = DW;
+    np3.slices[0].phys_step = 1u;
+    s_s1_bake_host_hi = ((uintptr_t)ny_3c) & ~(uintptr_t)0xFFFFFFFFu;
+    np3.slices[0].y_va = (uint32_t)(uintptr_t)ny_3c;
+    np3.slices[0].c_va = (uint32_t)(uintptr_t)nc_3c;
+    np1 = np3;
+    np1.slices[0].y_va = (uint32_t)(uintptr_t)ny_1c;
+    np1.slices[0].c_va = (uint32_t)(uintptr_t)nc_1c;
+    s1_lut_bake_pass_ex(&s_smp, 0, &np3, 33u, 0u, S1_LUT_DITHER_DEBAND,
+                        0, vlog_lut, &s_mem->bn, &s_mem->deband, s_mem->bounce);
+    s1_lut_bake_pass_ex(0, 0, &np1, 33u, 0u, S1_LUT_DITHER_DEBAND,
+                        0, vlog_lut, &s_mem->bn, &s_mem->deband, s_mem->bounce);
+    assert(memcmp(ny_3c, ny_1c, sizeof(ny_3c)) == 0);
+    assert(memcmp(nc_3c, nc_1c, sizeof(nc_3c)) == 0);
+
+    /* 5. Verify 3-state s_dither (0=OFF / 1=Auto / 2=Strong) KV persistence */
+    on_dither_chg(2);
+    assert(s_dither == 2);
+    lut_save_kv(1);
+    s_dither = 0;
+    lut_load_kv();
+    assert(s_dither == 2);
+    on_dither_chg(1); /* Restore default Auto */
+    lut_save_kv(1);
+
+    printf("[PASS] test_blue_noise_and_prelut_deband (cliff %.2f -> %.2f LSB, 0-LSB 3C seam parity)\n",
+           max_step_old, max_step_new);
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_lut_math_and_dual_compose();
@@ -2037,6 +2217,7 @@ int main(int argc, char **argv) {
     test_zero_blocking_live_switch(argv[1]);
     test_optics_and_film_packs(argv[1]);
     test_exif_metadata_injection();
+    test_blue_noise_and_prelut_deband();
     printf("[ALL LUT.S1P STAGE-1 & STAGE-2 HOST TESTS PASSED]\n");
     return 0;
 }

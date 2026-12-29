@@ -380,6 +380,7 @@ typedef struct OptGlowApplyJob {
     const S1PhotoPass *pass;
     const uint16_t    *glow; /* Q12: 0..4064 */
     S1BakeBounce      *bounce;
+    const uint8_t    (*bn_u8)[32]; /* Optional 32x32 zero-DC-bias Blue Noise table */
     uint32_t           gw;
     uint32_t           gh;
     uint32_t           ds;
@@ -431,6 +432,8 @@ static void opt_glow_apply_chunk(void *ctx, uint32_t y0, uint32_t y1, uint32_t w
         uint8_t *y_dram = (uint8_t *)s1_bake_va(pass->y_va + y * ys);
         int do_c = (hal_q8 > 0u && (is_nv16 || ((y & 1u) == 0u))) ? 1 : 0;
         int8_t *c_dram = do_c ? (int8_t *)s1_bake_va(pass->c_va + (is_nv16 ? y : (y >> 1)) * cs) : 0;
+        const uint8_t *bn_y = j->bn_u8 ? j->bn_u8[y & 31u] : 0;
+        const uint8_t *bn_c = j->bn_u8 ? j->bn_u8[((is_nv16 ? y : (y >> 1)) + 11u) & 31u] : 0;
 
         for (uint32_t tx = 0u; tx < w; tx += S1_BAKE_BOUNCE_TILE_W) {
             uint32_t tw = w - tx;
@@ -462,29 +465,36 @@ static void opt_glow_apply_chunk(void *ctx, uint32_t y0, uint32_t y1, uint32_t w
                 uint32_t wx0 = 256u - wx1;
                 uint32_t gx1 = gx0 + (gw >= 2u ? 1u : 0u);
 
-                uint32_t top = (gr0[gx0] * wx0 + gr0[gx1] * wx1) >> 8;
-                uint32_t bot = (gr1[gx0] * wx0 + gr1[gx1] * wx1) >> 8;
-                uint32_t g8  = ((top * wy0 + bot * wy1) >> 12); /* Q12 -> 0..255 */
-                if (g8 == 0u) continue;
-                if (g8 > 255u) g8 = 255u;
+                uint32_t top = (gr0[gx0] * wx0 + gr0[gx1] * wx1) >> 8; /* Q12 */
+                uint32_t bot = (gr1[gx0] * wx0 + gr1[gx1] * wx1) >> 8; /* Q12 */
+                uint32_t g12 = (top * wy0 + bot * wy1) >> 8;           /* Q12: 0..4095 */
+                if (g12 == 0u) continue;
+                if (g12 > 4095u) g12 = 4095u;
 
-                /* Screen blend for Y (prevents harsh highlight clipping!) */
-                uint32_t g_y = (g8 * tot_y_q8) >> 8;
-                if (g_y > 255u) g_y = 255u;
-                if (g_y > 0u) {
+                uint32_t px0 = tx + lx;
+                /* Screen blend for Y in Q12 with exact zero-DC-bias Blue Noise dither (zero halo rings!) */
+                uint32_t g_y12 = (g12 * tot_y_q8) >> 8;
+                if (g_y12 > 4095u) g_y12 = 4095u;
+                if (g_y12 > 0u) {
+                    uint32_t d0 = bn_y ? (((uint32_t)bn_y[px0 & 31u] << 4) + ((uint32_t)bn_y[px0 & 31u] >> 4)) : 2048u;
+                    uint32_t d1 = bn_y ? (((uint32_t)bn_y[(px0 + 1u) & 31u] << 4) + ((uint32_t)bn_y[(px0 + 1u) & 31u] >> 4)) : 2048u;
                     uint32_t s0 = yp[lx], s1 = yp[lx + 1u];
-                    uint32_t o0 = s0 + ((g_y * (255u - s0)) >> 8);
-                    uint32_t o1 = s1 + ((g_y * (255u - s1)) >> 8);
+                    uint32_t o0 = s0 + ((g_y12 * (255u - s0) + d0) >> 12);
+                    uint32_t o1 = s1 + ((g_y12 * (255u - s1) + d1) >> 12);
                     yp[lx]      = (uint8_t)(o0 > 255u ? 255u : o0);
                     yp[lx + 1u] = (uint8_t)(o1 > 255u ? 255u : o1);
                 }
 
-                /* Film Halation warm amber-red back-reflection in signed Cb/Cr */
+                /* Film Halation warm amber-red back-reflection in Q12 with uncorrelated Cb/Cr Blue Noise */
                 if (do_c) {
-                    uint32_t gh8 = (g8 * hal_q8) >> 8;
-                    if (gh8 > 0u) {
-                        int32_t cb = (int32_t)cp[lx]      - (int32_t)((gh8 * 44u) >> 8);
-                        int32_t cr = (int32_t)cp[lx + 1u] + (int32_t)((gh8 * 92u) >> 8);
+                    uint32_t gh12 = (g12 * hal_q8) >> 8;
+                    if (gh12 > 0u) {
+                        uint32_t bc0 = bn_c ? (uint32_t)bn_c[(px0 >> 1) & 31u] : 128u;
+                        uint32_t bc1 = bn_c ? (uint32_t)bn_c[((px0 >> 1) + 16u) & 31u] : 128u;
+                        uint32_t dcb = (gh12 * 44u + (bc0 << 4) + (bc0 >> 4)) >> 12;
+                        uint32_t dcr = (gh12 * 92u + (bc1 << 4) + (bc1 >> 4)) >> 12;
+                        int32_t cb = (int32_t)cp[lx]      - (int32_t)dcb;
+                        int32_t cr = (int32_t)cp[lx + 1u] + (int32_t)dcr;
                         if (cb < -128) cb = -128; else if (cb > 127) cb = 127;
                         if (cr < -128) cr = -128; else if (cr > 127) cr = 127;
                         cp[lx]      = (int8_t)cb;
@@ -512,10 +522,11 @@ static void opt_glow_apply_chunk(void *ctx, uint32_t y0, uint32_t y1, uint32_t w
         s1_bake_dsb();
 }
 
-static void s1_optics_apply_glow(S1SmpPool *smp, const S1SdkApi *api,
-                                 S1PhotoPass *pass, S1OpticsHeap *hp,
-                                 S1BakeBounce *bounce,
-                                 const S1OpticsParams *p, int single_core) {
+static void s1_optics_apply_glow_ex(S1SmpPool *smp, const S1SdkApi *api,
+                                    S1PhotoPass *pass, S1OpticsHeap *hp,
+                                    S1BakeBounce *bounce,
+                                    const uint8_t (*bn_u8)[32],
+                                    const S1OpticsParams *p, int single_core) {
     if (!pass || !hp || !s1_optics_glow_active(p)) return;
     if (pass->decimated || pass->w < 64u || pass->bake_h < 64u) return;
 
@@ -573,7 +584,7 @@ static void s1_optics_apply_glow(S1SmpPool *smp, const S1SdkApi *api,
     uint32_t hal_q8  = (p->glow_mode == OPT_GLOW_HALATION || p->glow_mode == OPT_GLOW_BOTH) ? str_q8 : 0u;
 
     OptGlowApplyJob aj = {
-        pass, hp->glow_a, bounce, gw, gh, ds, (65536u + (ds >> 1)) / ds, mist_q8, hal_q8
+        pass, hp->glow_a, bounce, bn_u8, gw, gh, ds, (65536u + (ds >> 1)) / ds, mist_q8, hal_q8
     };
     if (single_core || !smp || pass->bake_h < 256u)
         opt_glow_apply_chunk(&aj, 0u, pass->bake_h, 0u);
@@ -581,6 +592,13 @@ static void s1_optics_apply_glow(S1SmpPool *smp, const S1SdkApi *api,
         s1_smp_pool_run(smp, api, pass->bake_h, 16u, 256u, opt_glow_apply_chunk, &aj);
 
     pass->modified = 1u;
+}
+
+static inline void s1_optics_apply_glow(S1SmpPool *smp, const S1SdkApi *api,
+                                        S1PhotoPass *pass, S1OpticsHeap *hp,
+                                        S1BakeBounce *bounce,
+                                        const S1OpticsParams *p, int single_core) {
+    s1_optics_apply_glow_ex(smp, api, pass, hp, bounce, 0, p, single_core);
 }
 
 /* ============================================================================

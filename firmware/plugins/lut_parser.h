@@ -231,7 +231,8 @@ typedef struct S1LutParseScratch {
     int32_t      last_cache_rc;
 } S1LutParseScratch;
 
-static S1LutParseScratch s_lut_parse_scratch;
+static S1LutParseScratch *s_lut_parse_scratch_ptr = 0;
+#define s_lut_parse_scratch (*s_lut_parse_scratch_ptr)
 
 /* Probe header of a .S1L / .CUBE / .VLT file for title + #LUMIXPHOTOSTYLE style tag.
  * Preserves any pre-populated custom title (e.g. from LIST.TXT "file|Title").
