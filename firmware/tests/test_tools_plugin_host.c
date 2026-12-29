@@ -1059,6 +1059,31 @@ static void mon_fill_tinted_beef(uint16_t *dst, int r_bias, int g_bias, int b_bi
 }
 
 static void test_avio_arbiter_and_exposure_monitor(void) {
+    /* 0. Regression guard: verify s1_avio_beef9_slot_off() is a strict 729/729 bijection
+     *    matching DC-S1 V2.40 0x00166000 octant layout ({0,125,225,325,405,505,585,665})! */
+    uint8_t seen[729];
+    memset(seen, 0, sizeof(seen));
+    for (uint32_t bi = 0u; bi < 9u; ++bi)
+        for (uint32_t gi = 0u; gi < 9u; ++gi)
+            for (uint32_t ri = 0u; ri < 9u; ++ri) {
+                uint32_t sl = s1_avio_beef9_slot_off(ri, gi, bi);
+                assert(sl < 729u && seen[sl] == 0u);
+                seen[sl] = 1u;
+            }
+    assert(s1_avio_beef9_slot_off(0u, 0u, 0u) == 0u);
+    assert(s1_avio_beef9_slot_off(2u, 0u, 0u) == 1u);
+    assert(s1_avio_beef9_slot_off(0u, 0u, 2u) == 4u);
+    assert(s1_avio_beef9_slot_off(0u, 2u, 0u) == 16u);
+    assert(s1_avio_beef9_slot_off(8u, 8u, 8u) == 124u);
+    assert(s1_avio_beef9_slot_off(1u, 0u, 0u) == 125u);
+    assert(s1_avio_beef9_slot_off(0u, 0u, 1u) == 225u);
+    assert(s1_avio_beef9_slot_off(1u, 0u, 1u) == 325u);
+    assert(s1_avio_beef9_slot_off(0u, 1u, 0u) == 405u);
+    assert(s1_avio_beef9_slot_off(1u, 1u, 0u) == 505u);
+    assert(s1_avio_beef9_slot_off(0u, 1u, 1u) == 585u);
+    assert(s1_avio_beef9_slot_off(1u, 1u, 1u) == 665u);
+    assert(s1_avio_beef9_slot_off(7u, 7u, 7u) == 728u);
+
     static uint16_t lut_warm[S1_AVIO_BEEF9_WORDS];
     static uint16_t lut_cool[S1_AVIO_BEEF9_WORDS];
     mon_fill_tinted_beef(lut_warm, +32, 0, -24);

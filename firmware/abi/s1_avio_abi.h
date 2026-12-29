@@ -45,20 +45,51 @@ int             s1_avio_unregister(S1AvioHandle h);
 int             s1_avio_set_layer(S1AvioHandle h, int active, const uint16_t *beef_buf);
 const uint16_t *s1_avio_get_lower_table(S1AvioHandle h);
 
-/* Pure-integer 9^3 0xBEEF octant slot bijection (verified MC892 0x166000) */
+/* Exact AVIO 0xBEEF v1 8-octant slot index for (ri, gi, bi) in 0..8.
+ * Verified 729/729 bit-exact against DC-S1 V2.40 03_program.bin @ 0x00166000 / 0x00186000
+ * and octant-size table @ 0x00B74548 ({125, 100, 100, 80, 100, 80, 80, 64}).
+ *
+ * Layout inside each octant (oct = (go << 2) | (bo << 1) | ro):
+ *   1. Core 4x4x4 (rx<4, gx<4, bx<4): gx*16 + bx*4 + rx  (slots 0..63)
+ *   2. Boundary faces (gx==4, bx==4, rx==4) when corresponding parity is even (0)
+ *   3. Boundary edges (gb, gr, br) when both parities are even
+ *   4. Corner (8,8,8) at slot 124 of octant 0 */
 static inline uint32_t s1_avio_beef9_slot_off(uint32_t ri, uint32_t gi, uint32_t bi) {
-    uint32_t oct = ((bi & 1u) << 2) | ((gi & 1u) << 1) | (ri & 1u);
-    uint32_t base = (oct & 4u) ? 450u : 0u;
-    if (oct & 2u) base += (oct & 4u) ? 150u : 250u;
-    if (oct & 1u) {
-        if (oct == 1u) base += 125u;
-        else if (oct == 3u) base += 100u;
-        else if (oct == 5u) base += 75u;
-        else base += 60u;
+    static const uint16_t k_oct_base[8] = { 0u, 125u, 225u, 325u, 405u, 505u, 585u, 665u };
+    uint32_t ro = ri & 1u, go = gi & 1u, bo = bi & 1u;
+    uint32_t oct  = (go << 2) | (bo << 1) | ro;
+    uint32_t rx   = ri >> 1, gx = gi >> 1, bx = bi >> 1;
+    uint32_t base = (uint32_t)k_oct_base[oct];
+
+    if (rx < 4u && gx < 4u && bx < 4u)
+        return base + gx * 16u + bx * 4u + rx;
+
+    uint32_t off = 64u;
+    if (go == 0u) {
+        if (gx == 4u && rx < 4u && bx < 4u) return base + off + bx * 4u + rx;
+        off += 16u;
     }
-    uint32_t cr = (ri & 1u) ? 4u : 5u;
-    uint32_t cg = (gi & 1u) ? 4u : 5u;
-    return base + (bi >> 1) * (cr * cg) + (gi >> 1) * cr + (ri >> 1);
+    if (bo == 0u) {
+        if (bx == 4u && rx < 4u && gx < 4u) return base + off + gx * 4u + rx;
+        off += 16u;
+    }
+    if (ro == 0u) {
+        if (rx == 4u && gx < 4u && bx < 4u) return base + off + gx * 4u + bx;
+        off += 16u;
+    }
+    if (go == 0u && bo == 0u) {
+        if (gx == 4u && bx == 4u && rx < 4u) return base + off + rx;
+        off += 4u;
+    }
+    if (go == 0u && ro == 0u) {
+        if (gx == 4u && rx == 4u && bx < 4u) return base + off + bx;
+        off += 4u;
+    }
+    if (bo == 0u && ro == 0u) {
+        if (bx == 4u && rx == 4u && gx < 4u) return base + off + gx;
+        off += 4u;
+    }
+    return base + off; /* Corner (8,8,8) -> 124 */
 }
 
 #endif /* S1_AVIO_ABI_H */
