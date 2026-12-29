@@ -149,15 +149,26 @@ int s1_style_apply_safe(uint8_t style_id) {
     /* Check stock mode eligibility (0x004A553E) before committing */
     typedef int  (*fw_is_allowed_fn)(uint32_t style);
     typedef void (*fw_set_style_fn)(uint32_t style, uint32_t a1, uint32_t a2);
-    typedef void (*fw_commit_ui_fn)(void);
-    fw_is_allowed_fn fn_allow = (fw_is_allowed_fn)(uintptr_t)(S1_FW_IS_STYLE_ALLOWED | 1u);
-    fw_set_style_fn  fn_set   = (fw_set_style_fn)(uintptr_t)(S1_FW_SET_PHOTO_STYLE | 1u);
-    fw_commit_ui_fn  fn_ui    = (fw_commit_ui_fn)(uintptr_t)(S1_FW_COMMIT_UI | 1u);
+    typedef void (*fw_void_fn)(void);
+    fw_is_allowed_fn fn_allow  = (fw_is_allowed_fn)(uintptr_t)(S1_FW_IS_STYLE_ALLOWED | 1u);
+    fw_set_style_fn  fn_set    = (fw_set_style_fn)(uintptr_t)(S1_FW_SET_PHOTO_STYLE | 1u);
+    fw_void_fn       fn_dirty  = (fw_void_fn)(uintptr_t)(S1_FW_STYLE_MARK_DIRTY | 1u);
+    fw_void_fn       fn_commit = (fw_void_fn)(uintptr_t)(S1_FW_STYLE_ISP_COMMIT | 1u);
+    fw_void_fn       fn_ui     = (fw_void_fn)(uintptr_t)(S1_FW_COMMIT_UI | 1u);
 
     if (fw_raw != 0 && fn_allow((uint32_t)fw_raw) == 0)
         return -2; /* Current camera mode disallows target style (e.g., V-Log/HLG) */
 
     fn_set((uint32_t)fw_raw, 0u, 0u);
+    fn_dirty();
+    /* Verified 03_program.bin @ 0x00370306 / 0x00641C76: push updated Gamma/Matrix/ISO
+     * directly to the Live View ISP (0x004DF846 -> 0x0053D948) so Live View updates
+     * immediately while Quick Float is open (never while video REC is active!). */
+    if (*(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_A == 0u &&
+        *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_B == 0u &&
+        *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_STATE  == 0u) {
+        fn_commit();
+    }
     fn_ui();
     return 0;
 #endif

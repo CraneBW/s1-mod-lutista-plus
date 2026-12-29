@@ -94,6 +94,8 @@
 
 #define S1_RAM_PHOTO_STYLE         0x029003CEu /* Live camera Photo Style enum byte */
 #define S1_FW_SET_PHOTO_STYLE      0x004A5E10u /* void(uint32_t style, uint32_t a1, uint32_t a2) */
+#define S1_FW_STYLE_MARK_DIRTY     0x004A728Eu /* void(void): mark Photo Style dirty (paired @ 0x0037030A) */
+#define S1_FW_STYLE_ISP_COMMIT     0x004E815Au /* void(void) -> b.w 0x004DF846: commit Gamma/Matrix/ISO to LV ISP */
 #define S1_FW_IS_STYLE_ALLOWED     0x004A553Eu /* int(uint32_t style) */
 #define S1_FW_IS_VLOG_STYLE        0x004A552Eu /* int(uint32_t style) */
 #define S1_FW_IS_HLG_STYLE         0x004A59ACu /* int(uint32_t style) */
