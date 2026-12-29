@@ -8,6 +8,7 @@
  */
 #include <stdint.h>
 #include "s1_heap_abi.h"
+#include "s1_sched_abi.h"
 #include "s1_fw_syms.h"
 
 #define S1_HEAP_MAX_ALLOCS  64u
@@ -37,6 +38,18 @@ static S1HeapAllocRec s_allocs[S1_HEAP_MAX_ALLOCS];
 static S1HeapStats    s_stats;
 static uint8_t        s_pool_ready = 0u;
 static volatile uint32_t s_heap_spin = 0u;
+#ifndef S1_HOST_TEST
+static uint32_t       s_fw_dram_hnd = 0xFFFFFFFFu;
+static void heap_on_deinit(void *ctx, uint32_t reason) {
+    (void)ctx; (void)reason;
+    if (s_fw_dram_hnd < 0xFFFF0000u) {
+        typedef void (*fw_dram_free_fn)(uint32_t hnd);
+        ((fw_dram_free_fn)(uintptr_t)(S1_FW_DRAM_FREE | 1u))(s_fw_dram_hnd);
+        s_fw_dram_hnd = 0xFFFFFFFFu;
+        s_pool_ready  = 0u;
+    }
+}
+#endif
 
 static void heap_lock(void) {
 #ifndef S1_HOST_TEST
@@ -137,7 +150,7 @@ static void heap_ensure_pool_unlocked(void) {
     fw_dma_to_va_fn     fn_tova  = (fw_dma_to_va_fn)(uintptr_t)(S1_FW_DMA_TO_CPU_VA | 1u);
     static const uint32_t k_try_flags[2] = { 0x0400u, 0u };
     for (uint32_t ti = 0u; ti < 2u; ++ti) {
-        uint32_t h = fn_alloc(2u * 1024u * 1024u, 1u, k_try_flags[ti]);
+        uint32_t h = fn_alloc(1536u * 1024u, 1u, k_try_flags[ti]);
         if (h < 0xFFFF0000u) {
             uint32_t dma = fn_addr(h);
             uint32_t va  = fn_tova(dma);
@@ -145,6 +158,8 @@ static void heap_ensure_pool_unlocked(void) {
             int va_ok = ((va >= 0x02000000u && va < 0x70000000u) ||
                          (va >= 0x82000000u && va < 0xF0000000u));
             if (va_ok && sz >= 512u * 1024u) {
+                s_fw_dram_hnd = h;
+                (void)s1_deinit_register(heap_on_deinit, 0);
                 heap_reset_pool((uintptr_t)va, sz);
                 return;
             }

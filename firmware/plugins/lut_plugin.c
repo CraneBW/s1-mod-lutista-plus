@@ -86,6 +86,7 @@ static uint8_t         s_host_uncached_io[S1_LUT_BATCH_IO] __attribute__((aligne
 #else
 static uint8_t        *s_uncached_io     = 0;
 static uint32_t        s_uncached_io_cap = 0u;
+static uint32_t        s_uncached_hnd    = 0xFFFFFFFFu;
 static uint8_t         s_uncached_tried  = 0u;
 #endif
 static uint8_t         s_beef_idx = 0u;
@@ -303,6 +304,7 @@ static uint8_t *get_dfs_io_buf(uint32_t *out_cap) {
                 sz >= S1_LUT_BATCH_IO && (va & 63u) == 0u) {
                 s_uncached_io     = (uint8_t *)(uintptr_t)va;
                 s_uncached_io_cap = S1_LUT_BATCH_IO;
+                s_uncached_hnd    = h;
             } else {
                 fn_free(h);
             }
@@ -784,7 +786,7 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
                                     dmode, s_mem->y17_hot, bake_lut, &s_mem->bounce_tiny);
         }
         if (do_grain) {
-            s1_optics_apply_grain(0, s_api, pass, &s_mem->optics, opt, s_grain_shot_seq, 1);
+            s1_optics_apply_grain(0, s_api, pass, &s_mem->optics, &s_mem->bounce_tiny, opt, s_grain_shot_seq, 1);
         }
         return;
     }
@@ -798,7 +800,7 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
 #else
         s_glow_busy = 1u;
 #endif
-        s1_optics_apply_glow(&s_smp, s_api, pass, &s_mem->optics, opt, 0);
+        s1_optics_apply_glow(&s_smp, s_api, pass, &s_mem->optics, s_mem->bounce, opt, 0);
 #ifndef S1_HOST_TEST
         __sync_lock_release(&s_glow_busy);
 #else
@@ -816,7 +818,7 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     if (do_grain) {
         if (!pass->decimated && pass->w >= 2560u)
             s_grain_shot_seq += 0x9E3779B9u;
-        s1_optics_apply_grain(&s_smp, s_api, pass, &s_mem->optics, opt, s_grain_shot_seq, 0);
+        s1_optics_apply_grain(&s_smp, s_api, pass, &s_mem->optics, s_mem->bounce, opt, s_grain_shot_seq, 0);
     }
 
     uint32_t dt = (uint32_t)(lut_bake_now_ms() - t0);
@@ -2159,6 +2161,8 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
             s_api->heap_get_stats(&hst);
             if (hst.pool_base >= 0x16100000u)
                 (void)append_str(buf, p, cap, "U");
+            else if (hst.pool_base == S1_PB3_HEAP_BASE)
+                (void)append_str(buf, p, cap, "P");
         }
 #endif
     } else if (s_enabled && s_last_apply_rc == LUT_ERR_NO_CACHE && s_lut_parse_scratch.last_cache_rc != 0) {
@@ -2545,6 +2549,18 @@ static const S1UiPluginDesc s_lut_ui_desc = {
 };
 
 #ifndef S1_HOST_TEST
+static void lut_on_deinit(void *ctx, uint32_t reason) {
+    (void)ctx; (void)reason;
+    if (s_uncached_hnd < 0xFFFF0000u) {
+        typedef void (*fw_dram_free_fn)(uint32_t hnd);
+        ((fw_dram_free_fn)(uintptr_t)(S1_FW_DRAM_FREE | 1u))(s_uncached_hnd);
+        s_uncached_hnd = 0xFFFFFFFFu;
+        s_uncached_io  = 0;
+    }
+}
+#endif
+
+#ifndef S1_HOST_TEST
 __attribute__((section(".text.plugin_init")))
 #endif
 int plugin_init(const S1SdkApi *api) {
@@ -2557,6 +2573,10 @@ int plugin_init(const S1SdkApi *api) {
     s_reconfig_busy = 0u;
     s_glow_busy = 0u;
     s_loaded_film_id = 0u;
+#ifndef S1_HOST_TEST
+    if (api->abi_minor >= 3u && api->deinit_register)
+        (void)api->deinit_register(lut_on_deinit, 0);
+#endif
     (void)ensure_heap_mem();
     s1_lv_avio_init(&s_lv, api, lut_beef_ptr(0u));
 

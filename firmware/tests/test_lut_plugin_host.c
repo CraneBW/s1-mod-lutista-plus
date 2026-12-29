@@ -1692,28 +1692,79 @@ static void test_optics_and_film_packs(const char *tmp_root) {
     pass.slices[0].ys = W; pass.slices[0].cs = W; pass.slices[0].h = H;
     pass.slices[0].phys_row0 = 0u; pass.slices[0].phys_step = 1u;
 
-    /* Black Mist: blooms surrounding Y smoothly, keeps Cb/Cr strictly neutral (0) */
+    /* Black Mist: blooms surrounding Y smoothly, keeps Cb/Cr strictly neutral (0).
+     * Verify BOTH cached (y_cached=1) AND uncached L1 burst-bounce (y_cached=0) are 0-LSB identical! */
     S1OpticsParams op;
     s1_optics_set_defaults(&op);
     op.glow_mode = OPT_GLOW_MIST; op.glow_str = 80u; op.glow_rad = OPT_RAD_MED; op.glow_thr = 60u;
-    s1_optics_apply_glow(0, 0, &pass, &s_mem->optics, &op, 1);
+    pass.y_cached = 0; pass.c_cached = 0;
+    s1_optics_apply_glow(0, 0, &pass, &s_mem->optics, &s_mem->bounce_tiny, &op, 1);
     assert(pass.modified == 1u);
     assert(y_buf[240u * W + 346u] > 90u);   /* Tight core halo right outside spotlight! */
     assert(y_buf[240u * W + 356u] > 62u);   /* Smooth wide bounce tail 12px away! */
     assert(y_buf[10u * W + 10u] == 60u);    /* Far dark corner completely untouched! */
     assert(c_buf[240u * W + 346u] == 0 && c_buf[240u * W + 347u] == 0); /* Neutral Mist chroma! */
 
-    /* Halation: warm amber-red Cr+ / Cb- glow around bright spotlight */
+    /* Halation: warm amber-red Cr+ / Cb- glow around bright spotlight (uncached burst-bounce!) */
     memset(y_buf, 60, sizeof(y_buf));
     memset(c_buf, 0, sizeof(c_buf));
     for (uint32_t y = 216u; y < 264u; ++y)
         for (uint32_t x = 296u; x < 344u; ++x)
             y_buf[y * W + x] = 252u;
     op.glow_mode = OPT_GLOW_HALATION;
-    s1_optics_apply_glow(0, 0, &pass, &s_mem->optics, &op, 1);
+    s1_optics_apply_glow(0, 0, &pass, &s_mem->optics, &s_mem->bounce_tiny, &op, 1);
     assert(c_buf[240u * W + 346u] < -2);    /* Cb shifted negative (warm yellow/amber) */
     assert(c_buf[240u * W + 347u] > 8);     /* Cr shifted positive (red-orange halation!) */
     assert(c_buf[10u * W + 11u] == 0);      /* Far dark corner untouched */
+
+    /* Multi-tile (W=1280 > 1024) bit-exact check: Uncached L1 burst-bounce MUST equal Cached direct (0 LSB)! */
+    {
+        const uint32_t MW = 1280u, MH = 96u;
+        static uint8_t my_a[1280u * 96u], my_b[1280u * 96u];
+        static int8_t  mc_a[1280u * 96u], mc_b[1280u * 96u];
+        for (uint32_t y = 0u; y < MH; ++y) {
+            for (uint32_t x = 0u; x < MW; ++x) {
+                uint8_t v = (x >= 1010u && x < 1060u && y >= 32u && y < 64u) ? 250u
+                          : (uint8_t)(48u + ((x * 5u + y * 3u) & 63u));
+                my_a[y * MW + x] = v;
+                mc_a[y * MW + x] = (int8_t)(((x + y) & 15) - 8);
+            }
+        }
+        memcpy(my_b, my_a, sizeof(my_a));
+        memcpy(mc_b, mc_a, sizeof(mc_a));
+        S1PhotoPass pa, pb;
+        memset(&pa, 0, sizeof(pa));
+        s_s1_bake_host_hi = (uintptr_t)my_a & ~(uintptr_t)0xFFFFFFFFu;
+        assert(((uintptr_t)my_b & ~(uintptr_t)0xFFFFFFFFu) == s_s1_bake_host_hi);
+        assert(((uintptr_t)mc_a & ~(uintptr_t)0xFFFFFFFFu) == s_s1_bake_host_hi);
+        assert(((uintptr_t)mc_b & ~(uintptr_t)0xFFFFFFFFu) == s_s1_bake_host_hi);
+        pa.w = MW; pa.h = MH; pa.bake_h = MH; pa.row_span = MW;
+        pa.y_stride = MW; pa.c_stride = MW; pa.is_nv16 = 1u; pa.slice_count = 1u;
+        pa.y_va = (uint32_t)(uintptr_t)my_a; pa.c_va = (uint32_t)(uintptr_t)mc_a;
+        pa.slices[0].y_va = pa.y_va; pa.slices[0].c_va = pa.c_va;
+        pa.slices[0].ys = MW; pa.slices[0].cs = MW; pa.slices[0].h = MH;
+        pa.slices[0].phys_row0 = 0u; pa.slices[0].phys_step = 1u;
+        pa.y_cached = 1; pa.c_cached = 1;
+        pb = pa;
+        pb.y_va = (uint32_t)(uintptr_t)my_b; pb.c_va = (uint32_t)(uintptr_t)mc_b;
+        pb.slices[0].y_va = pb.y_va; pb.slices[0].c_va = pb.c_va;
+        pb.y_cached = 0; pb.c_cached = 0;
+
+        op.glow_mode = OPT_GLOW_BOTH; op.glow_str = 70u; op.glow_rad = OPT_RAD_LARGE; op.glow_thr = 55u;
+        s1_optics_apply_glow(0, 0, &pa, &s_mem->optics, &s_mem->bounce_tiny, &op, 1);
+        s1_optics_apply_glow(0, 0, &pb, &s_mem->optics, &s_mem->bounce_tiny, &op, 1);
+        assert(memcmp(my_a, my_b, sizeof(my_a)) == 0);
+        assert(memcmp(mc_a, mc_b, sizeof(mc_a)) == 0);
+
+        op.grain_mode = OPT_GRAIN_COARSE; op.grain_str = 65u;
+        op.grain_profile = OPT_GPROF_NEG; op.grain_chroma = 1u;
+        s1_optics_prepare_grain(&s_mem->optics, &op);
+        s1_optics_apply_grain(0, 0, &pa, &s_mem->optics, &s_mem->bounce_tiny, &op, 0xCAFEBABEu, 1);
+        s1_optics_apply_grain(0, 0, &pb, &s_mem->optics, &s_mem->bounce_tiny, &op, 0xCAFEBABEu, 1);
+        assert(memcmp(my_a, my_b, sizeof(my_a)) == 0);
+        assert(memcmp(mc_a, mc_b, sizeof(mc_a)) == 0);
+        s_s1_bake_host_hi = (uintptr_t)y_buf & ~(uintptr_t)0xFFFFFFFFu;
+    }
 
     /* 2. spektrafilm-based Grain Luminance Distribution (NEG vs SLIDE + zero DC shift + chroma Cb > Cr) */
     static const uint8_t test_y[3] = { 64u, 96u, 224u };
@@ -1727,7 +1778,7 @@ static void test_optics_and_film_packs(const char *tmp_root) {
         for (int b = 0; b < 3; ++b) {
             memset(y_buf, test_y[b], sizeof(y_buf));
             memset(c_buf, 0, sizeof(c_buf));
-            s1_optics_apply_grain(0, 0, &pass, &s_mem->optics, &op, 0x12345678u + (uint32_t)b, 1);
+            s1_optics_apply_grain(0, 0, &pass, &s_mem->optics, &s_mem->bounce_tiny, &op, 0x12345678u + (uint32_t)b, 1);
             int64_t sum = 0; uint64_t sq = 0u;
             uint64_t cb_sq = 0u, cr_sq = 0u;
             for (uint32_t i = 0u; i < W * H; ++i) {
