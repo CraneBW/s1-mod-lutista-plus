@@ -299,6 +299,16 @@
 #define S1_VA_AC_DC_ADC_U16        0x00159218u /* 10-bit SAR ADC (>963 => AC/DC coupler present) */
 #define S1_VA_GRIP_BATT_ADC_U16    0x0015922Cu /* 10-bit SAR ADC (0..1023) grip battery */
 
+/* --- Stock Camera ISO Getter / Setter (03_program.bin 100% verified!) ---
+ * ISO code table (0x00308828 TBB & 0x00C403xx):
+ *   0=AUTO, 1=i.ISO, 5=100, 8=200, 11=400, 13=640, 14=800, 17=1600, 20=3200, 21=4000 */
+#define S1_RAM_ISO_CODE            0x02903A16u /* u8: active camera ISO code (0x02903950 + 0xC6) */
+#define S1_RAM_ISO_DB_MODE         0x0290092Eu /* u8: 0=ISO mode, 1=Movie dB Gain mode (0x028FF950 + 0xFDE) */
+#define S1_FW_IS_DB_MODE           0x004B092Cu /* int(void): returns 1 if dB Gain mode, 0 if ISO mode */
+#define S1_FW_SET_ISO              0x004F5588u /* void(uint32_t iso_code): stock ISO setter (16 callers) */
+#define S1_FP_SET_ISO_HW0          0x2100u     /* movs r1, #0 @ 0x004F5588 */
+#define S1_FP_SET_ISO_HW1          0xE7B2u     /* b.n 0x4f54f2 @ 0x004F558A */
+
 #define S1_VA_EEP_MSHUT_T1_U16     0x001BAE64u /* eep_fix t1_us (stock = 512 us) */
 #define S1_VA_EEP_MSHUT_DT_U16     0x001BAE66u /* eep_fix dt_us (stock = 768 us) */
 #define S1_VA_EEP_MSHUT_SIM_U16    0x001BAE78u /* eep_fix dummy/sim flag (0 = real HW active) */

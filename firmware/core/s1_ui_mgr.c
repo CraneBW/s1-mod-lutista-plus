@@ -1735,10 +1735,12 @@ int s1_ui_init(void) {
     s_lv_guides.grid = 0u;
     s_lv_guides.safe = 0u;
     s_lv_guides.reserved = 0u;
-    s_lv_mon_bar.visible = 0u;
-    s_lv_mon_bar.ei_base = 0u;
-    s_lv_mon_bar.ei_thirds = 0;
-    s_lv_mon_bar.fc_mode = 0u;
+    s_lv_mon_bar.visible    = 0u;
+    s_lv_mon_bar.fc_mode    = 0u;
+    s_lv_mon_bar.ei_ev      = 0;
+    s_lv_mon_bar.iso_locked = 0u;
+    s_lv_mon_bar.ei_iso     = 0u;
+    s_lv_mon_bar.reserved   = 0u;
     s_core_cursor = 0u;
 
     for (uint32_t i = 0u; i < S1_UI_MAX_PLUGINS; ++i) s_plugins[i].in_use = 0u;
@@ -2248,17 +2250,21 @@ int s1_ui_query_lv_guides(S1UiLvGuides *out) {
 
 int s1_ui_set_lv_monitor_bar(const S1UiLvMonitorBar *bar) {
     if (!bar) {
-        s_lv_mon_bar.visible   = 0u;
-        s_lv_mon_bar.ei_base   = 0u;
-        s_lv_mon_bar.ei_thirds = 0;
-        s_lv_mon_bar.fc_mode   = 0u;
+        s_lv_mon_bar.visible    = 0u;
+        s_lv_mon_bar.fc_mode    = 0u;
+        s_lv_mon_bar.ei_ev      = 0;
+        s_lv_mon_bar.iso_locked = 0u;
+        s_lv_mon_bar.ei_iso     = 0u;
+        s_lv_mon_bar.reserved   = 0u;
     } else {
-        if (bar->ei_base > 2u || bar->ei_thirds < -6 || bar->ei_thirds > 6 || bar->fc_mode > 2u)
+        if (bar->ei_ev < -2 || bar->ei_ev > 2 || bar->fc_mode > 2u)
             return -1;
-        s_lv_mon_bar.visible   = bar->visible ? 1u : 0u;
-        s_lv_mon_bar.ei_base   = bar->ei_base;
-        s_lv_mon_bar.ei_thirds = bar->ei_thirds;
-        s_lv_mon_bar.fc_mode   = bar->fc_mode;
+        s_lv_mon_bar.visible    = bar->visible ? 1u : 0u;
+        s_lv_mon_bar.fc_mode    = bar->fc_mode;
+        s_lv_mon_bar.ei_ev      = bar->ei_ev;
+        s_lv_mon_bar.iso_locked = bar->iso_locked ? 1u : 0u;
+        s_lv_mon_bar.ei_iso     = bar->ei_iso;
+        s_lv_mon_bar.reserved   = 0u;
     }
 #ifndef S1_HOST_TEST
     __asm__ volatile("dmb sy" ::: "memory");
@@ -2269,7 +2275,7 @@ int s1_ui_set_lv_monitor_bar(const S1UiLvMonitorBar *bar) {
 
 int s1_ui_query_lv_monitor_bar(S1UiLvMonitorBar *out) {
     S1UiLvMonitorBar snap = s_lv_mon_bar;
-    if (!snap.visible || (!snap.ei_base && !snap.fc_mode)) return 0;
+    if (!snap.visible || (!snap.ei_iso && !snap.fc_mode)) return 0;
     if (s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW) return 0;
 #ifndef S1_HOST_TEST
     if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE != 1u) return 0;

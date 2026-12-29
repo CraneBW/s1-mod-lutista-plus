@@ -405,7 +405,7 @@ static void group(int tab, int rank, int id, const char *indices, const char *id
         if (expected->type == S1_UI_SUBPAGE) {
             const S1UiPage *pg = expected->u.subpage.page;
             const char *sub = tab == 0 ? "000000" : tab == 1 ? "6780"
-                            : id == MONITOR ? "CDEFG0" : id == GUIDES ? "789A" : "3400050";
+                            : id == MONITOR ? "CDHEFG0" : id == GUIDES ? "789A" : "3400050";
             key(2);
             UiMenu child;
             ui_project(&child);
@@ -467,8 +467,8 @@ static void inventory(void) {
     key(0x400);
     group(4, 0, CONFIG, "01", "10");
     group(4, 1, SYSTEM, "234", "000");
-    static const int totals[] = {18, 8, 5, 11, 5, 13, 12};
-    assert(rows == 72 && pages == 5 && confirmations == 3 && persist == 23);
+    static const int totals[] = {19, 8, 5, 11, 5, 13, 12};
+    assert(rows == 73 && pages == 5 && confirmations == 3 && persist == 24);
     assert(!memcmp(totals, types, sizeof(types)));
     key(0x40);
     frame("help");

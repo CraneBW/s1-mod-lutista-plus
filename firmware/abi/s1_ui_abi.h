@@ -202,10 +202,12 @@ typedef struct S1UiLvGuides {
 
 /* Live View bottom status/legend bar for EI & False Color (Zero-FPU safe!) */
 typedef struct S1UiLvMonitorBar {
-    uint8_t visible;   /* 1 = show bottom status bar in Live View (hidden in Menu/Float) */
-    uint8_t ei_base;   /* 0=OFF, 1=640, 2=4000 */
-    int8_t  ei_thirds; /* -6..+6 (-2.0 .. +2.0 EV in 1/3 stops) */
-    uint8_t fc_mode;   /* 0=OFF, 1=Video (16-235), 2=Full (0-255) */
+    uint8_t  visible;    /* 1 = show bottom status bar in Live View (hidden in Menu/Float) */
+    uint8_t  fc_mode;    /* 0=OFF, 1=Video (16-235), 2=Full (0-255) */
+    int8_t   ei_ev;      /* -2..+2 exact 1-EV stops */
+    uint8_t  iso_locked; /* 1 = camera native ISO auto-locked */
+    uint16_t ei_iso;     /* Effective EI ISO for active Photo Style (0=EI OFF, e.g. 200/1280/8000) */
+    uint16_t reserved;
 } S1UiLvMonitorBar;
 
 /* Public plugin-facing UI API */

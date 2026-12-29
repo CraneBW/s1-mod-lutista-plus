@@ -1064,6 +1064,13 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     mon_fill_tinted_beef(lut_warm, +32, 0, -24);
     mon_fill_tinted_beef(lut_cool, -24, 0, +32);
 
+    MonMockHw mon_hw;
+    memset(&mon_hw, 0, sizeof(mon_hw));
+    mon_hw.fw_style  = 0x00u; /* Standard (Low 100 / High 800, Gamma 2.2) */
+    mon_hw.iso_code  = MON_ISO_CODE_AUTO;
+    mon_hw.disp_mode = 1u;
+    s_mon_mock = &mon_hw;
+
     g_kv_a_len = 0u; g_kv_b_len = 0u;
     reset_hw();
     S1SdkApi api;
@@ -1072,9 +1079,10 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     uint32_t lv_pkt[22] = { 0 };
     s1_key_process_packet(lv_pkt, 10u, S1_KEY_SCOPE_LIVEVIEW);
 
-    /* Default state: master OFF, bottom legend bar default ON (hidden while master OFF), AVIO inactive */
-    assert(s_mon_enabled == 0 && s_mon_bar_en == 1 && s_mon_float_en == 0);
+    /* Default state: master OFF, lock_iso=1, bottom bar=1, float_en=0, camera still ISO AUTO */
+    assert(s_mon_enabled == 0 && s_mon_lock_iso == 1 && s_mon_bar_en == 1 && s_mon_float_en == 0);
     assert(s_mon_avio_h != S1_AVIO_INVALID_HANDLE);
+    assert(mon_hw.iso_code == MON_ISO_CODE_AUTO && mon_hw.set_iso_calls == 0u);
     assert(s1_avio_host_get_active_handle() == S1_AVIO_INVALID_HANDLE);
     S1UiLvMonitorBar bar;
     assert(s1_ui_query_lv_monitor_bar(&bar) == 0);
@@ -1088,88 +1096,152 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     assert(s1_avio_set_layer(lut_h, 1, lut_warm) == 0);
     assert(s1_avio_host_get_active_handle() == lut_h);
 
-    /* 2. Enable Exposure Monitor with EI=640, 0.0 EV, FC=OFF:
-     *    0.0 EV neutral needs NO AVIO override (LUT stays active untouched!) while bottom bar IS shown! */
-    s_mon_ei_base = 1; s_mon_ei_thirds = 0; s_mon_fc_mode = 0;
+    /* 2. Enable Exposure Monitor (Low Native, 0 EV) in Standard:
+     *    - Auto-locks camera ISO from AUTO (0) -> ISO 100 (5)!
+     *    - 0 EV neutral keeps LUT untouched while bottom bar shows EI 100 (0EV)! */
+    s_mon_ei_base = 1; s_mon_ei_ev = 0; s_mon_fc_mode = 0;
     on_mon_enabled_chg(1);
+    assert(mon_hw.iso_code == MON_ISO_CODE_100 && s_mon_iso_locked == 1u && s_mon_saved_iso == MON_ISO_CODE_AUTO);
     assert(s1_avio_host_get_active_handle() == lut_h);
     assert(s1_ui_query_lv_monitor_bar(&bar) == 1);
-    assert(bar.ei_base == 1u && bar.ei_thirds == 0 && bar.fc_mode == 0u);
+    assert(bar.ei_iso == 100u && bar.ei_ev == 0 && bar.iso_locked == 1u && bar.fc_mode == 0u);
 
-    /* 3. Set EI +1.0 EV (thirds=+3): TOOLS (pri 100) overrides LUT (pri 50) & composes over warm LUT! */
-    s_mon_ei_thirds = 3;
-    on_mon_param_chg(3);
+    /* 3. Set EI +1 EV (Gamma 2.2): TOOLS (pri 100) overrides LUT (pri 50) via input-space trilinear compose! */
+    s_mon_ei_ev = 1;
+    on_mon_param_chg(1);
     assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1 && bar.ei_iso == 200u && bar.ei_ev == 1);
     const uint16_t *hw = s1_avio_host_get_hw_beef();
     assert(hw != 0);
     uint32_t r = 0, g = 0, b = 0;
-    /* Node (2,2,2) -> base 64 -> warm LUT (96, 64, 40) -> +1 EV (2x) -> (~192, ~128, ~80) */
+    /* Node (2,2,2) -> Gamma2.2 +1 EV (~34.3% = 87) -> warm LUT (+32, 0, -24) -> (~119, ~87, ~63) */
     mon_decode_slot(hw, 2u, 2u, 2u, &r, &g, &b);
-    assert(r > g + 35u && g > b + 35u && g >= 118u && g <= 138u);
+    assert(r > g + 22u && g > b + 16u && g >= 80u && g <= 96u);
 
-    /* 4. Live LUT switch while EI +1.0 EV is ON -> on_lower_change automatically recomposes cool LUT! */
+    /* 4. Live LUT switch while EI +1 EV is ON -> on_lower_change automatically recomposes cool LUT! */
     assert(s1_avio_set_layer(lut_h, 1, lut_cool) == 0);
     assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
     hw = s1_avio_host_get_hw_beef();
     mon_decode_slot(hw, 2u, 2u, 2u, &r, &g, &b);
-    assert(b > g + 35u && g > r + 35u);
+    assert(b > g + 22u && g > r + 16u);
 
-    /* 5. Simultaneous EI +1.0 EV + False Color Video (16-235):
-     *    Unregister LUT first to test clean identity + EI + FC math! */
+    /* 5. Live Photo Style transitions via mon_sched_tick (CineD -> HLG -> V-Log -> High Native):
+     *    Automatically updates locked native ISO, bottom bar EI ISO, AND OETF curve! */
     assert(s1_avio_unregister(lut_h) == 0);
-    assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
+    mon_hw.fw_style = 0x07u; /* CineD -> Low 200 (code 8), EI +1 EV = 400 */
+    mon_sched_tick(0);
+    assert(mon_hw.iso_code == MON_ISO_CODE_200);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1 && bar.ei_iso == 400u);
+
+    mon_hw.fw_style = 0x0Bu; /* HLG -> Low 400 (code 11), EI +1 EV = 800 */
+    mon_sched_tick(0);
+    assert(mon_hw.iso_code == MON_ISO_CODE_400);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1 && bar.ei_iso == 800u);
+
+    mon_hw.fw_style = 0x0Au; /* V-Log -> Low 640 (code 13), EI +1 EV = 1280 */
+    mon_sched_tick(0);
+    assert(mon_hw.iso_code == MON_ISO_CODE_640);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1 && bar.ei_iso == 1280u);
+    /* Verify exact V-Log curve: node (1,1,1) = 12.5% black floor stays anchored (~32), NOT lifted! */
+    hw = s1_avio_host_get_hw_beef();
+    mon_decode_slot(hw, 1u, 1u, 1u, &r, &g, &b);
+    assert(g >= 28u && g <= 36u);
+    /* Node (4,4,4) = 50% -> V-Log +1 EV = 57.1% (~146), smooth & exact! */
+    mon_decode_slot(hw, 4u, 4u, 4u, &r, &g, &b);
+    assert(g >= 140u && g <= 152u);
+
+    /* Switch to High Native in V-Log -> locks ISO 4000 (code 21), EI +1 EV = 8000! */
+    s_mon_ei_base = 2;
+    on_mon_param_chg(2);
+    assert(mon_hw.iso_code == MON_ISO_CODE_4000);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1 && bar.ei_iso == 8000u);
+
+    /* 6. Simultaneous exact 1-EV EI + 6-band False Color (Video 16-235 & Full 0-255) */
+    mon_hw.fw_style = 0x00u; /* Standard Gamma 2.2 */
+    mon_sched_tick(0);
+    assert(mon_hw.iso_code == MON_ISO_CODE_800);
+    s_mon_ei_ev = 1; /* +1 EV */
     s_mon_fc_mode = 1; /* Video 16-235 */
     on_mon_param_chg(1);
     hw = s1_avio_host_get_hw_beef();
-    /* Node (2,2,2) -> base 64 -> Video black=16, (64-16)*2 + 16 = 112 -> (112-16)/219 = 43.8% -> GREEN! */
-    mon_decode_slot(hw, 2u, 2u, 2u, &r, &g, &b);
-    assert(g > 190u && r < 60u && b < 130u); /* Green middle-gray band (0x28D66B) */
-    /* Node (0,0,0) -> 0 -> <5% -> PURPLE (0x8B45FF) */
+    /* Node (2,2,2) -> Gamma2.2 +1 EV = 34.3% (~87) -> neutral; Node (3,3,3) -> 51.4% (~131) -> (131-16)/219 = 52.5%;
+     * Node (0,0,0) -> 0 -> PURPLE; Node (8,8,8) -> 255 -> RED! */
     mon_decode_slot(hw, 0u, 0u, 0u, &r, &g, &b);
     assert(b > 220u && r > 110u && g < 90u);
-    /* Node (8,8,8) -> 255 -> >=98% -> RED (0xFF3030) */
     mon_decode_slot(hw, 8u, 8u, 8u, &r, &g, &b);
     assert(r > 230u && g < 70u && b < 70u);
 
-    /* Check Full range (0-255) & EI monotonicity across -6..+6 thirds (with FC OFF) */
+    /* Full range (0-255) at 0 EV: node (5,5,5)=62.5% -> PINK, node (7,7,7)=87.5% -> YELLOW */
     s_mon_fc_mode = 2;
-    s_mon_ei_thirds = 0;
+    s_mon_ei_ev = 0;
     on_mon_param_chg(2);
     hw = s1_avio_host_get_hw_beef();
-    /* Node (5,5,5) -> 159/255 = 62.4% -> PINK (55-70% skin band, 0xFF80B8) */
     mon_decode_slot(hw, 5u, 5u, 5u, &r, &g, &b);
     assert(r > 230u && b > 160u && g >= 110u && g <= 150u);
-    /* Node (7,7,7) -> 223/255 = 87.5% -> YELLOW (86-98%, 0xFFDA28) */
     mon_decode_slot(hw, 7u, 7u, 7u, &r, &g, &b);
     assert(r > 230u && g > 195u && b < 60u);
 
+    /* Exact monotonicity across -2..+2 EV for all 3 curves */
     s_mon_fc_mode = 0;
-    uint32_t prev_g = 0u;
-    for (int32_t t = MON_EI_MIN; t <= MON_EI_MAX; ++t) {
-        s_mon_ei_thirds = t;
-        on_mon_param_chg(t);
-        if (t == 0) {
-            assert(s1_avio_host_get_active_handle() == S1_AVIO_INVALID_HANDLE);
-            prev_g = 64u;
-            continue;
+    static const uint8_t k_test_styles[3] = { 0x00u, 0x0Au, 0x0Bu };
+    for (uint32_t s = 0u; s < 3u; ++s) {
+        mon_hw.fw_style = k_test_styles[s];
+        uint32_t prev_g = 0u;
+        for (int32_t ev = MON_EI_MIN; ev <= MON_EI_MAX; ++ev) {
+            s_mon_ei_ev = ev;
+            on_mon_param_chg(ev);
+            if (ev == 0) {
+                assert(s1_avio_host_get_active_handle() == S1_AVIO_INVALID_HANDLE);
+                prev_g = 128u;
+                continue;
+            }
+            hw = s1_avio_host_get_hw_beef();
+            mon_decode_slot(hw, 4u, 4u, 4u, &r, &g, &b);
+            assert(g > prev_g);
+            prev_g = g;
         }
-        hw = s1_avio_host_get_hw_beef();
-        mon_decode_slot(hw, 2u, 2u, 2u, &r, &g, &b);
-        assert(g >= prev_g);
-        prev_g = g;
     }
 
-    /* 6. Fallback back to LUT when Exposure Monitor turns OFF! */
+    /* 7. Fallback to LUT + automatic restore of original ISO AUTO when Monitor turns OFF! */
+    mon_hw.fw_style = 0x00u;
     lut_h = s1_avio_register(&lut_spec);
     assert(s1_avio_set_layer(lut_h, 1, lut_warm) == 0);
-    s_mon_ei_thirds = 3;
-    on_mon_param_chg(3);
+    s_mon_ei_ev = 1;
+    on_mon_param_chg(1);
     assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
+    assert(mon_hw.iso_code == MON_ISO_CODE_800);
     on_mon_enabled_chg(0);
     assert(s1_avio_host_get_active_handle() == lut_h);
     assert(s1_ui_query_lv_monitor_bar(&bar) == 0);
+    assert(mon_hw.iso_code == MON_ISO_CODE_AUTO && s_mon_iso_locked == 0u);
 
-    /* 7. Bottom bar toggle OFF hides bar; non-LV scope hides bar */
+    /* Safety guards: REC / dB Gain / bad FP NEVER mutate camera ISO, pending retries on exit! */
+    mon_hw.rec_busy = 1u;
+    uint32_t calls_before = mon_hw.set_iso_calls;
+    on_mon_enabled_chg(1);
+    assert(mon_hw.set_iso_calls == calls_before && mon_hw.iso_code == MON_ISO_CODE_AUTO && s_mon_iso_pending == 1u);
+    mon_hw.rec_busy = 0u;
+    mon_sched_tick(0);
+    assert(mon_hw.iso_code == MON_ISO_CODE_800 && s_mon_iso_pending == 0u);
+
+    mon_hw.db_mode = 1u;
+    calls_before = mon_hw.set_iso_calls;
+    on_mon_enabled_chg(0);
+    assert(mon_hw.set_iso_calls == calls_before && s_mon_iso_pending == 1u);
+    mon_hw.db_mode = 0u;
+    mon_sched_tick(0);
+    assert(mon_hw.iso_code == MON_ISO_CODE_AUTO && s_mon_iso_locked == 0u);
+
+    /* External ISO drift (e.g. Mode Dial switch Photo <-> Video) is re-locked on tick */
+    on_mon_enabled_chg(1);
+    assert(mon_hw.iso_code == MON_ISO_CODE_800);
+    mon_hw.iso_code = MON_ISO_CODE_AUTO;
+    mon_sched_tick(0);
+    assert(mon_hw.iso_code == MON_ISO_CODE_800);
+    on_mon_enabled_chg(0);
+    assert(mon_hw.iso_code == MON_ISO_CODE_AUTO);
+
+    /* 8. Bottom bar toggle OFF hides bar; non-LV scope hides bar */
     on_mon_enabled_chg(1);
     assert(s1_ui_query_lv_monitor_bar(&bar) == 1);
     s_mon_bar_en = 0;
@@ -1183,20 +1255,19 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     s1_key_process_packet(lv_pkt, 12u, S1_KEY_SCOPE_LIVEVIEW);
     assert(s1_ui_query_lv_monitor_bar(&bar) == 1);
 
-    /* 8. Dynamic "Show in Quick Float" toggle for Exposure Monitor (via real MENU toggle!) */
+    /* 9. Dynamic "Show in Quick Float" toggle for Exposure Monitor (via real MENU toggle!) */
     s1_ui_open_menu();
     const S1UiItem *m_items[16];
     uint16_t m_cnt = s1_ui_get_active_items(m_items, 16u);
     assert(m_cnt == 10u);
     uint32_t nav_pkt[22] = { 0 };
     uint32_t tk = 20u;
-    /* DOWN once exits tab focus to item 0, then (m_cnt - 2) DOWNs reaches inj_float_en */
     for (uint32_t step = 0u; step < (uint32_t)m_cnt - 1u; ++step) {
         memset(nav_pkt, 0, sizeof(nav_pkt)); nav_pkt[0] = nav_pkt[1] = 0x08u;
         s1_key_process_packet(nav_pkt, tk++, S1_KEY_SCOPE_MENU);
     }
     assert(s1_ui_get_active_cursor() == m_cnt - 2u);
-    memset(nav_pkt, 0, sizeof(nav_pkt)); nav_pkt[0] = nav_pkt[1] = 0x10u; /* CENTER toggles float ON */
+    memset(nav_pkt, 0, sizeof(nav_pkt)); nav_pkt[0] = nav_pkt[1] = 0x10u;
     s1_key_process_packet(nav_pkt, tk++, S1_KEY_SCOPE_MENU);
     assert(*m_items[m_cnt - 2u]->u.toggle.val == 1);
     s1_ui_close();
@@ -1208,34 +1279,38 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     s1_key_process_packet(exp_pkt, 145u, S1_KEY_SCOPE_LIVEVIEW);
     assert(s1_ui_get_state()->mode == S1_UI_MODE_FLOAT);
     const S1UiItem *flt[16];
-    assert(s1_ui_get_active_items(flt, 16u) == 4u); /* Base TOOLS 4 items only (float_en OFF) */
+    assert(s1_ui_get_active_items(flt, 16u) == 4u);
     on_mon_float_en_chg(1);
-    assert(s1_ui_get_active_items(flt, 16u) == 7u); /* + Exp Mon, EI EV, False Col */
+    assert(s1_ui_get_active_items(flt, 16u) == 7u);
     s_mon_ei_base = 0; on_mon_param_chg(0);
-    assert(s1_ui_get_active_items(flt, 16u) == 6u); /* EI OFF hides EI EV slider */
+    assert(s1_ui_get_active_items(flt, 16u) == 6u);
     on_mon_enabled_chg(0);
-    assert(s1_ui_get_active_items(flt, 16u) == 5u); /* Master OFF keeps Exp Mon toggle only */
+    assert(s1_ui_get_active_items(flt, 16u) == 5u);
     on_mon_float_en_chg(0);
     assert(s1_ui_get_active_items(flt, 16u) == 4u);
     s1_ui_close();
 
-    /* 9. KV persistence across cold reboot for persist_id 11..16 */
-    s_mon_enabled = 1; s_mon_ei_base = 2; s_mon_ei_thirds = -4;
+    /* 10. KV persistence across cold reboot for persist_id 11..17 */
+    s_mon_enabled = 1; s_mon_ei_base = 2; s_mon_ei_ev = -2; s_mon_lock_iso = 0;
     s_mon_fc_mode = 1; s_mon_bar_en = 0; s_mon_float_en = 1;
     s1_ui_open_menu();
     s1_ui_close();
 
     boot_tools(&api);
-    assert(s_mon_enabled == 1 && s_mon_ei_base == 2 && s_mon_ei_thirds == -4);
+    assert(s_mon_enabled == 1 && s_mon_ei_base == 2 && s_mon_ei_ev == -2 && s_mon_lock_iso == 0);
     assert(s_mon_fc_mode == 1 && s_mon_bar_en == 0 && s_mon_float_en == 1);
     assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
 
-    /* 10. Clean deinit releases AVIO layer & clears bottom bar */
+    /* 11. Clean deinit restores locked ISO, releases AVIO layer & clears bottom bar */
+    s_mon_lock_iso = 1; on_mon_param_chg(1);
+    assert(mon_hw.iso_code == MON_ISO_CODE_800 && s_mon_iso_locked == 1u);
     s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(mon_hw.iso_code == MON_ISO_CODE_AUTO && s_mon_iso_locked == 0u);
     assert(s1_avio_host_get_active_handle() == S1_AVIO_INVALID_HANDLE);
     assert(s1_ui_query_lv_monitor_bar(&bar) == 0);
+    s_mon_mock = 0;
 
-    printf("[PASS] test_avio_arbiter_and_exposure_monitor (priority + compose + EI + FC + KV + float)\n");
+    printf("[PASS] test_avio_arbiter_and_exposure_monitor (exact 1-EV + V-Log/HLG/G22 + native ISO lock + FC + KV)\n");
 }
 
 int main(void) {

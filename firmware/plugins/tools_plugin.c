@@ -167,11 +167,18 @@ static const S1UiItem s_mon_subpage_items[] = {
         .u.enm      = { &s_mon_ei_base, k_mon_ei_base_opts, MON_EI_BASE_COUNT, on_mon_param_chg },
     },
     {
-        .label      = "EI 预览补偿|EI Offset",
+        .label      = "EI 曝光档位|EI Stops",
         .type       = S1_UI_INT,
         .flags      = S1_UI_FLAG_PERSIST,
         .persist_id = 13u,
-        .u.num      = { &s_mon_ei_thirds, MON_EI_MIN, MON_EI_MAX, 1, 3, 0, "/3 EV", on_mon_param_chg },
+        .u.num      = { &s_mon_ei_ev, MON_EI_MIN, MON_EI_MAX, 1, 1, 0, " EV", on_mon_param_chg },
+    },
+    {
+        .label      = "自动锁定原生 ISO|Lock Native ISO",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 17u,
+        .u.toggle   = { &s_mon_lock_iso, on_mon_param_chg },
     },
     {
         .label      = "伪色模式|False Color",
@@ -349,11 +356,11 @@ static S1UiItem s_tools_float_items[TOOLS_FI_COUNT] = {
         .u.toggle   = { &s_mon_enabled, on_mon_enabled_chg },
     },
     [TOOLS_FI_MON_EI] = {
-        .label      = "EI 补偿|EI EV",
+        .label      = "EI 档位|EI EV",
         .type       = S1_UI_INT,
         .flags      = S1_UI_FLAG_HIDDEN,
         .persist_id = 0u,
-        .u.num      = { &s_mon_ei_thirds, MON_EI_MIN, MON_EI_MAX, 1, 3, 0, "/3 EV", on_mon_param_chg },
+        .u.num      = { &s_mon_ei_ev, MON_EI_MIN, MON_EI_MAX, 1, 1, 0, " EV", on_mon_param_chg },
     },
     [TOOLS_FI_MON_FC] = {
         .label      = "伪色|False Col",

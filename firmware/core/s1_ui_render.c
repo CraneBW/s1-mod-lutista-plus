@@ -1399,25 +1399,15 @@ static uint32_t mon_fmt_str(char *dst, uint32_t pos, uint32_t cap, const char *s
     return pos;
 }
 
-static void mon_format_ei_label(char *dst, uint32_t cap, uint8_t ei_base, int8_t thirds) {
-    static const uint16_t k_ei640[13] = {
-        160u, 200u, 250u, 320u, 400u, 500u, 640u, 800u, 1000u, 1250u, 1600u, 2000u, 2500u
-    };
-    static const uint16_t k_ei4000[13] = {
-        1000u, 1250u, 1600u, 2000u, 2500u, 3200u, 4000u, 5000u, 6400u, 8000u, 10000u, 12800u, 16000u
-    };
-    static const char *const k_ev[13] = {
-        "-2.0", "-1.7", "-1.3", "-1.0", "-0.7", "-0.3", "0.0",
-        "+0.3", "+0.7", "+1.0", "+1.3", "+1.7", "+2.0"
-    };
+static void mon_format_ei_label(char *dst, uint32_t cap, uint16_t ei_iso, int8_t ei_ev) {
+    static const char *const k_ev[5] = { "-2EV", "-1EV", "0EV", "+1EV", "+2EV" };
     if (!dst || cap == 0u) return;
-    int idx = (int)thirds + 6;
+    int idx = (int)ei_ev + 2;
     if (idx < 0) idx = 0;
-    if (idx > 12) idx = 12;
-    uint16_t iso = (ei_base == 2u) ? k_ei4000[idx] : k_ei640[idx];
+    if (idx > 4) idx = 4;
     uint32_t p = 0u;
     p = mon_fmt_str(dst, p, cap, "EI ");
-    p = mon_fmt_u32(dst, p, cap, iso);
+    p = mon_fmt_u32(dst, p, cap, ei_iso);
     p = mon_fmt_str(dst, p, cap, " (");
     p = mon_fmt_str(dst, p, cap, k_ev[idx]);
     (void)mon_fmt_str(dst, p, cap, ")");
@@ -1431,10 +1421,10 @@ static void render_lv_monitor_bar(int32_t surf_h, int32_t vp_w, int32_t vp_h,
     static const uint32_t k_cols[6] = {
         0x8B45FFFFu, 0x2580FFFFu, 0x28D66BFFu, 0xFF80B8FFu, 0xFFDA28FFu, 0xFF3030FFu
     };
-    if (!bar || !bar->visible || (!bar->ei_base && !bar->fc_mode) || !fdl_ready())
+    if (!bar || !bar->visible || (!bar->ei_iso && !bar->fc_mode) || !fdl_ready())
         return;
 
-    int32_t ei_w = bar->ei_base ? sx(236) : 0;
+    int32_t ei_w = bar->ei_iso ? sx(248) : 0;
     int32_t fc_w = bar->fc_mode ? sx(534) : 0;
     int32_t total_w = ei_w + fc_w + sx(16);
     if (total_w > vp_w - sx(24)) total_w = vp_w - sx(24);
@@ -1446,10 +1436,10 @@ static void render_lv_monitor_bar(int32_t surf_h, int32_t vp_w, int32_t vp_h,
     draw_rect(surf_h, left, top, total_w, h, COL_BORDER, VG_STROKE_PATH);
 
     int32_t cx = left + sx(8);
-    if (bar->ei_base) {
+    if (bar->ei_iso) {
         char ebuf[32];
-        mon_format_ei_label(ebuf, sizeof(ebuf), bar->ei_base, bar->ei_thirds);
-        uint32_t col = (bar->ei_thirds != 0) ? COL_ORANGE : COL_WHITE;
+        mon_format_ei_label(ebuf, sizeof(ebuf), bar->ei_iso, bar->ei_ev);
+        uint32_t col = (bar->ei_ev != 0) ? COL_ORANGE : COL_WHITE;
         draw_text_center(surf_h, cx + ei_w / 2, top + h / 2, (uint8_t)sx(20), col, ebuf);
         cx += ei_w;
         if (bar->fc_mode)
