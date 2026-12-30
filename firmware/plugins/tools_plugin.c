@@ -15,9 +15,7 @@
  *      - 7 Frame Ratios, 7 Composition Grids, 2 Independent Safe Areas (Zero-FPU OSD overlay)
  *      - Optional "Show in Quick Float" toggle dynamically adds/removes Guides in TOOLS float
  *   4. Live View Exposure Monitor (tools_monitor.h)
- *      - EI Exposure Reference (Base 640 / 4000, -2.0..+2.0 EV in 1/3 stops) + 6-band False Color
- *      - Registers S1_AVIO_PRI_MONITOR (100) on Core AVIO 9^3 arbiter (composes over LUT.S1P
- *        if active, works completely standalone if LUT.S1P is disabled)
+ *      - EI and false colour take priority over creative preview layers.
  *      - Optional Bottom Legend Bar (default ON) + optional "Show in Quick Float" toggle
  *   5. Quick Float Exposure:
  *      - Exposes Shutter Off, Trap Focus, Focus Thresh, Focus Meter (+ optional Guides / Monitor)

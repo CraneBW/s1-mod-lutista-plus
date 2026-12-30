@@ -1125,16 +1125,18 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     /* 2. Enable Exposure Monitor (default Low Native = 0, 0 EV) in Standard:
      *    - Auto-locks camera ISO from AUTO (0) -> ISO 100 (5)!
      *    - Float mirror s_mon_flt_mode automatically reflects 1 (Low Native)!
-     *    - 0 EV neutral keeps LUT untouched while bottom bar shows EI 100 (0EV)! */
+     *    - 0 EV holds the stock preview without a 6-bit identity cube. */
     s_mon_ei_base = 0; s_mon_ei_ev = 0; s_mon_fc_mode = 0;
     on_mon_enabled_chg(1);
     assert(s_mon_flt_mode == 1);
     assert(mon_hw.iso_code == MON_ISO_CODE_100 && s_mon_iso_locked == 1u && s_mon_saved_iso == MON_ISO_CODE_AUTO);
-    assert(s1_avio_host_get_active_handle() == lut_h);
+    assert(s1_avio_host_get_active_handle() == S1_AVIO_INVALID_HANDLE);
+    assert(!s1_avio_host_get_hw_beef());
+    assert(s1_avio_get_lower_table(s_mon_avio_h) == lut_warm);
     assert(s1_ui_query_lv_monitor_bar(&bar) == 1);
     assert(bar.ei_iso == 100u && bar.ei_ev == 0 && bar.iso_locked == 1u && bar.fc_mode == 0u);
 
-    /* 3. Set EI +1 EV (Gamma 2.2): TOOLS (pri 100) overrides LUT (pri 50) via input-space trilinear compose! */
+    /* 3. Set EI +1 EV (Gamma 2.2): only the monitor can affect the image. */
     s_mon_ei_ev = 1;
     on_mon_param_chg(1);
     assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
@@ -1142,16 +1144,17 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     const uint16_t *hw = s1_avio_host_get_hw_beef();
     assert(hw != 0);
     uint32_t r = 0, g = 0, b = 0;
-    /* Node (2,2,2) -> Gamma2.2 +1 EV (~34.3% = 87) -> warm LUT (+32, 0, -24) -> (~119, ~87, ~63) */
+    /* The neutral node must stay neutral even with a warm creative preset. */
     mon_decode_slot(hw, 2u, 2u, 2u, &r, &g, &b);
-    assert(r > g + 22u && g > b + 16u && g >= 80u && g <= 96u);
+    assert(r == g && g == b && g >= 80u && g <= 96u);
 
-    /* 4. Live LUT switch while EI +1 EV is ON -> on_lower_change automatically recomposes cool LUT! */
+    /* 4. Changing the hidden LUT must not swap banks or tint the monitor. */
     assert(s1_avio_set_layer(lut_h, 1, lut_cool) == 0);
     assert(s1_avio_host_get_active_handle() == s_mon_avio_h);
-    hw = s1_avio_host_get_hw_beef();
+    assert(hw == s1_avio_host_get_hw_beef());
+    assert(s1_avio_get_lower_table(s_mon_avio_h) == lut_cool);
     mon_decode_slot(hw, 2u, 2u, 2u, &r, &g, &b);
-    assert(b > g + 22u && g > r + 16u);
+    assert(r == g && g == b);
 
     /* 5. Live Photo Style transitions via mon_sched_tick (CineD -> HLG -> V-Log -> High Native):
      *    Automatically updates locked native ISO, bottom bar EI ISO, AND OETF curve! */
