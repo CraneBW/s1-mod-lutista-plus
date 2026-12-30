@@ -1,0 +1,758 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; img-src blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>菜单背景制作 · Lutista+</title>
+<style>
+:root {
+  --ink: #182e31;
+  --muted: #566d70;
+  --teal: #006c61;
+  --line: #dae4e0;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body {
+  margin: 0;
+  color: var(--ink);
+  background: #f4f7f5;
+  font: 15px/1.65 system-ui, "PingFang SC", "Source Han Sans CN", "Microsoft YaHei", sans-serif;
+  overflow-wrap: anywhere;
+}
+h1, h2, p, figure, dl, dd { margin: 0 }
+h1 { font-size: clamp(25px, 3vw, 34px); letter-spacing: -.03em; margin: 26px 0 16px }
+h2 { font-size: 19px }
+p, dt { color: var(--muted) }
+code { font: 600 .94em var(--mono); color: var(--ink) }
+button, input, summary { font: inherit; cursor: pointer }
+button, a { color: var(--teal); font-weight: 600; text-decoration: none }
+button { background: none; padding: 0; border: 0 }
+button:disabled, input:disabled { opacity: .48; cursor: default }
+:focus-visible { outline: 3px solid #c17813; outline-offset: 3px }
+.icon {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+.row, .group, .action, summary { display: flex; align-items: center; gap: 10px }
+.row { justify-content: space-between }
+main, .bar { width: min(1080px, 92%); margin: auto }
+header { background: white; border-bottom: 1px solid var(--line) }
+.bar { min-height: 66px; font-size: 14px; color: var(--muted); white-space: nowrap }
+.brand { margin-right: auto; font: 750 23px/1 system-ui, sans-serif; letter-spacing: -.04em; color: var(--ink) }
+.brand strong, .icon { color: var(--teal) }
+.brand .icon { width: 32px; height: 32px }
+.bar a { margin-left: 14px; padding-left: 24px; border-left: 1px solid var(--line) }
+.bar a:hover, button:not(.action, :disabled):hover { color: #003d35; text-decoration: underline }
+.editor {
+  display: grid;
+  grid-template-columns: 1.6fr 1fr;
+  gap: clamp(26px, 3.3vw, 44px);
+  align-items: center;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: white;
+  box-shadow: 0 6px 22px #163f3208;
+}
+figure, .controls { min-width: 0 }
+#frame { position: relative; aspect-ratio: 512/341 }
+#frame.over::after {
+  content: "松开载入图片";
+  position: absolute;
+  inset: 0;
+  background: #073e39e8;
+  color: white;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+#empty, .landscape, canvas { position: absolute; inset: 0; width: 100%; height: 100% }
+#empty { display: grid; place-content: center; justify-items: center; gap: 10px; padding-bottom: 7%; background: #edf4ee; border-radius: 10px; overflow: hidden }
+.landscape { pointer-events: none }
+#empty > *:not(svg) { position: relative }
+#empty p { font-size: 14px; color: #375955 }
+.action {
+  justify-content: center;
+  background: var(--teal);
+  color: white;
+  font-size: 16px;
+  border-radius: 10px;
+  padding: 12px 24px;
+}
+.action .icon { color: inherit }
+.action:not(:disabled):hover { background: #00564d }
+#choose { box-shadow: 0 4px 12px #17433826 }
+canvas { cursor: grab; touch-action: none; user-select: none }
+canvas:focus-visible { outline-offset: -4px }
+canvas:active { cursor: grabbing }
+figcaption { min-height: 32px; margin-top: 10px; font-size: 14px; color: var(--muted) }
+#status.error { color: #ae381f }
+#replace { flex: none; min-height: 32px }
+.controls { padding-right: 12px; font-size: 14px }
+#format {margin: 11px 0 2px; width:100%; font: inherit; font-weight:600; color:var(--ink); border:1px solid #adc8bf; padding:8px 10px; border-radius:9px; background:#fff}
+#format:focus-visible {outline:2px solid var(--teal); outline-offset:2px}
+#compat {font-size:13px;line-height:1.55}
+#reset { min-height: 36px; gap: 5px }
+#reset .icon { width: 16px }
+.controls p { margin-top: 8px }
+.zoom { margin-top: 20px; font-weight: 600 }
+output { font: 600 15px var(--mono); color: var(--teal) }
+.slider { gap: 14px; margin-top: 6px }
+.slider button { border: 1px solid var(--line); border-radius: 50%; width: 34px; height: 34px; flex: none; font-size: 20px; line-height: 1 }
+input[type=range] { width: 100%; min-width: 0; margin: 0; height: 38px; accent-color: var(--teal) }
+.format { margin: 22px 0 14px; padding-top: 22px; border-top: 1px solid var(--line) }
+.badge { background: #e5f5ee; color: var(--teal); font-size: 13px; font-weight: 600; padding: 2px 10px; border-radius: 6px }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 6px }
+dd { text-align: right; font-variant-numeric: tabular-nums; font-weight: 550 }
+#save { width: 100%; margin-top: 20px }
+#install { margin: 30px 0 54px; scroll-margin-top: 16px }
+#install > p { margin: 6px 0 18px }
+details { border-top: 1px solid var(--line) }
+details:last-child { border-bottom: 1px solid var(--line) }
+summary { padding: 15px 2px; font-weight: 650; list-style: none }
+summary::-webkit-details-marker { display: none }
+summary::after { content: ""; margin: 0 6px 4px auto; width: 8px; height: 8px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg) }
+details[open] summary::after { transform: rotate(225deg); margin-bottom: -4px }
+details p { padding: 0 26px 12px 32px }
+@media (max-width: 960px) {
+  .editor { grid-template-columns: 1.35fr 1fr; padding: 18px; gap: 22px }
+  .controls { padding: 0 }
+}
+@media (max-width: 780px) {
+  main, .bar { max-width: 590px }
+  .bar { min-height: 56px; gap: 6px; font-size: 13px }
+  .brand { font-size: 20px; gap: 6px }
+  .brand .icon { width: 26px }
+  .bar a { margin-left: 6px; padding-left: 12px }
+  h1 { margin: 14px 0 10px }
+  .editor { display: block; padding: 14px; border-radius: 15px }
+  figcaption { margin: 7px 0 8px; font-size: 12px; min-height: 28px }
+  #empty { gap: 6px }
+  #empty p { font-size: 13px }
+  #choose { font-size: 15px; padding: 10px 18px }
+  .controls p, .slider { margin-top: 2px }
+  .zoom { margin-top: 10px }
+  .format { margin: 10px 0 6px; padding-top: 12px }
+  #save { margin-top: 12px }
+  dl { gap: 2px }
+  #install { margin-top: 22px; font-size: 14px }
+  details p { padding: 0 0 12px }
+}
+@media (max-width: 430px) {
+  .bar .group:not(.brand) .icon { display: none }
+  .sky-detail { transform: translate(10px, -30px) }
+  .birds { transform: translate(-45px, -22px) }
+}
+@media (max-width: 360px) {
+  .privacy small { display: none }
+}
+.privacy small { font-size: inherit }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar row">
+    <div class="brand group">
+      <svg class="icon" viewBox="0 0 32 32" stroke-width="2.5" aria-hidden="true">
+        <path d="M2 11V6a2 2 0 0 1 2-2h6m12 0h6a2 2 0 0 1 2 2v5M2 21v5a2 2 0 0 0 2 2h6m12 0h6a2 2 0 0 0 2-2v-5"/>
+        <circle cx="16" cy="16" r="8"/><circle cx="16" cy="16" r="3.5" fill="#eda849" stroke="none"/>
+      </svg>
+      <span>Lutista<strong>+</strong></span>
+    </div>
+    <span class="group privacy">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5ZM8.5 12l2.5 2.5 5-5"/></svg>
+      <span>离线处理<small>，不上传</small></span>
+    </span>
+    <a href="#install">使用说明 ↓</a>
+  </div>
+</header>
+<main>
+  <h1>菜单背景制作</h1>
+  <noscript>请在支持 JavaScript 的浏览器中打开本页。</noscript>
+  <div class="editor">
+    <figure>
+      <div id="frame">
+        <div id="empty">
+          <svg class="landscape" viewBox="0 0 600 400" aria-hidden="true">
+            <defs>
+              <linearGradient id="sky" x2="0" y2="1">
+                <stop stop-color="#d8eeeb"/><stop offset=".68" stop-color="#fff4da"/>
+              </linearGradient>
+              <linearGradient id="water" x2="0" y2="1">
+                <stop stop-color="#d0e5d7"/><stop offset="1" stop-color="#83c1b9"/>
+              </linearGradient>
+            </defs>
+            <path fill="url(#sky)" d="M0 0h600v400H0z"/>
+            <g class="sky-detail">
+              <circle cx="456" cy="111" r="34" fill="#ffbd69"/>
+              <path stroke="#fff" opacity=".75" stroke-width="4" stroke-linecap="round" d="M475 124h57m-31 10h47M87 98h75m-94 12h48"/>
+            </g>
+            <path class="birds" fill="none" stroke="#4e8985" stroke-width="2" stroke-linecap="round" d="M151 143q9-2 14 6 2-8 11-10m2-12q6-1 9 4 2-6 8-7"/>
+            <path fill="#bedbd1" d="M0 222q50-32 119 6t128 37q61 6 119-16t71-27q41-17 75-5t88 16v151H0z"/>
+            <path fill="#94c4b9" d="M0 207q55-7 105 32t111 43l69 23H0zm600-25q-44 2-82 39t-72 36q-30-1-94 30l-65 22h313z"/>
+            <path fill="#60a59c" d="M0 237q74-3 132 34t109 23q46-5 76 14H0zm600-20q-34 17-76 52t-142 35h218z"/>
+            <path fill="url(#water)" d="M0 306h600v94H0z"/>
+            <path stroke="#fff8dc" opacity=".8" stroke-width="2" stroke-linecap="round" d="M368 316h62m-137 11h45m45 16h77m-115 15h60m-94 15h24M206 332h38"/>
+            <path fill="#367e79" d="M600 261q-33 5-78 36l-66 23h144zM0 273q45-3 124 38t110 26l-33 9L0 368z"/>
+            <path fill="#1e5959" d="M0 299q72 4 141 47t182 54H0zm600 38q-46 0-108 34t-148 29h256z"/>
+            <path stroke="white" stroke-width="2" opacity=".95" fill="none" d="M22 45V22h23m510 0h23v23M22 355v23h23m510 0h23v-23"/>
+          </svg>
+          <button class="action" id="choose">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m4 19 6-5 3 2 4-5 4 4"/></svg>
+            选择图片
+          </button>
+          <p>或将一张图片拖到这里</p>
+        </div>
+        <canvas hidden id="crop" width="1024" height="682" tabindex="0"
+                aria-label="裁切预览，拖动或用方向键移动图片，双击复位"></canvas>
+      </div>
+      <figcaption class="row">
+        <span id="status" role="status">静态 JPG、PNG 或 WebP，限 32 MiB、2400 万像素</span>
+        <button hidden id="replace">重新选图</button>
+      </figcaption>
+      <input hidden id="file" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp">
+    </figure>
+    <section class="controls" aria-label="调整与导出">
+      <div class="row">
+        <h2 class="group">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14"/></svg>
+          调整构图
+        </h2>
+        <button class="group" id="reset" disabled>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></svg>
+          复位
+        </button>
+      </div>
+      <p>居中铺满，拖动画面或用方向键调整位置。</p>
+      <div class="row zoom"><label for="zoom">缩放</label><output id="scale" for="zoom">100%</output></div>
+      <div class="slider group">
+        <button id="minus" aria-label="缩小" disabled>−</button>
+        <input id="zoom" type="range" min="100" max="300" value="100" disabled>
+        <button id="plus" aria-label="放大" disabled>+</button>
+      </div>
+      <div class="row format">
+        <h2 class="group">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8M8 17h5"/></svg>
+          导出背景
+        </h2>
+        <span class="badge" id="version">精细 v4</span>
+      </div>
+      <select id="format" aria-label="导出格式">
+        <option value="4">精细压缩　1024 × 512</option>
+        <option value="3">兼容亮版　512 × 341</option>
+      </select>
+      <dl>
+        <dt>裁切尺寸</dt><dd id="resolution">1024 × 682 px</dd>
+        <dt>文件大小</dt><dd id="bytes">最多 393 KiB</dd>
+      </dl>
+      <p id="compat">需配套 v4 核心与 UI 插件。按背屏比例裁切后压缩，机内还原为 1024 × 682 画面，显存不足时降级。旧版请选兼容亮版。</p>
+      <button id="save" class="action" disabled>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+        下载 MENUBG.S1B
+      </button>
+    </section>
+  </div>
+
+  <section id="install">
+    <h2>在相机上使用</h2>
+    <p>本页只生成下载文件，不连接相机或写卡。请先备份旧背景，任选一种方式把文件放入启动卡的 <code>LUTISTA/</code> 目录。若下载时文件名带了编号，请改回 <code>MENUBG.S1B</code>。</p>
+    <details>
+      <summary>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8q10-9 20 0M5 12q7-7 14 0M8 16q4-4 8 0"/><circle cx="12" cy="20" r="1"/></svg>
+        无线传输
+      </summary>
+      <p>在相机原厂菜单中开启蓝牙、关闭飞行模式。打开 Lutista+ 的 <b>REMOTE → 相机热点 (AP + Web)</b>。用手机或电脑连接该热点，在浏览器中另开一页，访问机身显示的地址。</p>
+      <p>进入<b>相册与文件 → SD 文件 → LUTISTA</b>（从 CFB 启动则选「CFB 文件」）。切到「列表」「全部」，先下载旧文件留存，再点「上传」选择 <code>MENUBG.S1B</code>。同名文件会被覆盖，请等待提示上传完成。</p>
+    </details>
+    <details>
+      <summary>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9l6-6h9v18H4zM9 9v2m3-5v5m3-5v5"/></svg>
+        用读卡器复制
+      </summary>
+      <p>正常关机后取出启动卡。用读卡器确认卡上有 <code>S1_DK.BIN</code> 和 <code>LUTISTA</code> 目录，不要只看卷标。备份后将下载的文件复制为 <code>LUTISTA/MENUBG.S1B</code>，安全弹出，再装回相机。直接修改原照片的扩展名无效。</p>
+    </details>
+    <details>
+      <summary>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="15" rx="2"/><path d="m8 12 3 3 5-6"/></svg>
+        启用背景与切换效果
+      </summary>
+      <p>需在启动卡的 <code>LUTISTA/S1_PLUG.LST</code> 中启用 <code>UI_STOCK.S1P</code>（去掉行首的 <code>#</code>）。首次放图或启用插件后重启相机。新版会提前缓存。无线换图后，在当前布局把「菜单背景」关闭再恢复，按 BACK 退出后重开。也可重启相机。</p>
+      <p>仿原厂布局进入 <b>CORE → 配置 → 菜单背景</b>。默认布局直接进 <b>CORE → 菜单背景</b>。选「全透」「轻遮罩」或「关闭」，按 BACK 退出保存。从关闭恢复后需重开菜单。两种布局共用图片，分别记住效果。</p>
+      <p>松下菜单的六个主列表使用 <b>原厂菜单背景</b> 独立开关，默认关闭。在同一 CORE 页面向下找到它，打开后按 BACK 保存，再按机身 MENU 查看。没有该选项的版本仅支持 Lutista+ 菜单。</p>
+      <p>取景、浮窗、EVF 和 HDMI 保持原样。若一直只有纯色，请核对文件名、启动卡和插件设置。在 CORE 选择「立即保存全部配置到卡」即可保留背景诊断。</p>
+    </details>
+  </section>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const frame = byId('frame'), canvas = byId('crop'), zoom = byId('zoom');
+const ctx = canvas.getContext('2d', {alpha: false, colorSpace: 'srgb', willReadFrequently: true});
+let W = canvas.width, H = canvas.height;
+const format = byId('format');
+function resetSize() {
+  byId('bytes').textContent = format.value === '4' ? '最多 393 KiB' : '698,384 字节';
+}
+format.onchange = () => {
+  drag = null;
+  const high = format.value === '4', ratio = (high ? 1024 : 512)/W;
+  dx *= ratio; dy *= ratio;
+  W = canvas.width = high ? 1024 : 512;
+  H = canvas.height = high ? 682 : 341;
+  byId('version').textContent = high ? '精细 v4' : '亮版 v3';
+  byId('resolution').textContent = W+' × '+H+' px';
+  byId('compat').textContent = high ? '需配套 v4 核心与 UI 插件。按背屏比例裁切后压缩，机内还原为 1024 × 682 画面，显存不足时降级。旧版请选兼容亮版。' : '支持旧版 UI_STOCK。图片放大两倍铺满背屏，透明区域以黑色填充。';
+  resetSize(); draw();
+};
+let photo = null, request = 0, drag = null;
+let dx = 0, dy = 0, scale = 1;
+
+function message(text, error = false) {
+  byId('status').textContent = text;
+  byId('status').classList.toggle('error', error);
+}
+
+function draw() {
+  resetSize();
+  if (!photo) return;
+  // Offsets are in unzoomed preview pixels, so zoom keeps the same centre.
+  scale = zoom.valueAsNumber / 100;
+  const fit = Math.max(W / photo.width, H / photo.height) * scale;
+  const w = Math.max(W, photo.width * fit), h = Math.max(H, photo.height * fit);
+  const clamp = (d, limit) => Math.max(-limit, Math.min(limit, d));
+  dx = clamp(dx, (w - W) / (2 * scale));
+  dy = clamp(dy, (h - H) / (2 * scale));
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.imageSmoothingQuality = 'high';
+  ctx.setTransform(...photo.axes, W / 2 + dx * scale, H / 2 + dy * scale);
+  const [rawW, rawH] = photo.axes[0] === 0 ? [h, w] : [w, h];
+  ctx.drawImage(photo.bitmap, -rawW / 2, -rawH / 2, rawW, rawH);
+  ctx.restore();
+  byId('scale').value = zoom.value + '%';
+  byId('minus').disabled = zoom.value === zoom.min;
+  byId('plus').disabled = zoom.value === zoom.max;
+  if (byId('status').textContent !== photo.label) message(photo.label);
+}
+
+function reset() {
+  drag = null;
+  dx = dy = 0;
+  zoom.value = zoom.min;
+  draw();
+}
+byId('reset').onclick = canvas.ondblclick = reset;
+zoom.oninput = draw;
+byId('minus').onclick = () => { zoom.stepDown(10); draw(); };
+byId('plus').onclick = () => { zoom.stepUp(10); draw(); };
+canvas.onpointerdown = e => {
+  if (!photo || !e.isPrimary || e.button !== 0) return;
+  canvas.setPointerCapture(e.pointerId);
+  drag = e;
+};
+canvas.onpointermove = e => {
+  if (drag?.pointerId !== e.pointerId) return;
+  const r = canvas.getBoundingClientRect();
+  dx += (e.clientX - drag.clientX) * W / (r.width * scale);
+  dy += (e.clientY - drag.clientY) * H / (r.height * scale);
+  drag = e;
+  draw();
+};
+canvas.onlostpointercapture = canvas.onpointerup = canvas.onpointercancel = e => {
+  if (drag?.pointerId === e.pointerId) drag = null;
+};
+canvas.onkeydown = e => {
+  const direction = {ArrowLeft: [-1,0], ArrowUp: [0,-1], ArrowRight: [1,0], ArrowDown: [0,1]}[e.key];
+  if (!direction) return;
+  e.preventDefault();
+  const step = (e.shiftKey ? 15 : 3) / scale;
+  dx += direction[0] * step;
+  dy += direction[1] * step;
+  draw();
+};
+
+class InvalidPhoto extends Error {}
+
+function checkSize(w, h) {
+  if (!w || !h || w * h > 24000000) throw new InvalidPhoto('请选择 2400 万像素以内的图片。');
+}
+
+// Check dimensions and animation flags before asking the browser to decode.
+// Neither the filename nor the file picker's MIME type proves the format.
+function imageType(buffer) {
+  const v = new DataView(buffer), len = v.byteLength;
+  const tag = i => String.fromCharCode(...new Uint8Array(buffer, i, 4));
+  const animated = () => { throw new InvalidPhoto('不支持动图，请选择单张静态图片。'); };
+  if (len >= 33 && v.getUint32(0) === 0x89504e47 && v.getUint32(4) === 0x0d0a1a0a && tag(12) === 'IHDR') {
+    checkSize(v.getUint32(16), v.getUint32(20));
+    for (let i = 8; i + 12 <= len; i += v.getUint32(i) + 12) {
+      if (tag(i + 4) === 'acTL') animated();
+      if (tag(i + 4) === 'IDAT') return 'image/png';
+    }
+  }
+  if (len >= 12 && v.getUint16(0) === 0xffd8) {
+    let i = 2;
+    while (i < len && v.getUint8(i++) === 0xff) {
+      while (i < len && v.getUint8(i) === 0xff) i++;
+      if (i + 3 > len) break;
+      const id = v.getUint8(i++);
+      if (id === 0xda || id === 0xd9) break;
+      if (id === 1 || (id >= 0xd0 && id <= 0xd7)) continue;
+      const size = v.getUint16(i);
+      if (size < 2 || i + size > len) break;
+      if (id >= 0xc0 && id <= 0xcf && ![0xc4,0xc8,0xcc].includes(id) && size >= 8) {
+        checkSize(v.getUint16(i + 5), v.getUint16(i + 3));
+        return 'image/jpeg';
+      }
+      i += size;
+    }
+  }
+  if (len >= 25 && tag(0) === 'RIFF' && tag(8) === 'WEBP') {
+    const chunk = tag(12);
+    if (chunk === 'VP8L' && v.getUint8(20) === 0x2f) {
+      const bits = v.getUint32(21, true);
+      checkSize(1 + (bits & 16383), 1 + ((bits >>> 14) & 16383));
+      return 'image/webp';
+    }
+    if (len >= 30 && chunk === 'VP8 ') {
+      checkSize(v.getUint16(26, true) & 16383, v.getUint16(28, true) & 16383);
+      return 'image/webp';
+    }
+    if (len >= 30 && chunk === 'VP8X') {
+      if (v.getUint8(20) & 2) animated();
+      const u24 = i => v.getUint16(i, true) + v.getUint8(i + 2) * 65536;
+      checkSize(u24(24) + 1, u24(27) + 1);
+      return 'image/webp';
+    }
+  }
+  throw new InvalidPhoto('请选择有效的 JPG、PNG 或 WebP 图片。');
+}
+
+// Chromium can ignore WebP EXIF. Read IFD0 only, resetting the orientation
+// in our private copy so browsers with native support cannot apply it twice.
+function webpOrientation(buffer) {
+  const v = new DataView(buffer);
+  for (let i = 12; i + 8 <= v.byteLength;) {
+    const size = v.getUint32(i + 4, true), end = i + 8 + size;
+    if (end > v.byteLength) break;
+    if (v.getUint32(i) === 0x45584946) { // EXIF, optionally prefixed with Exif\0\0
+      let base = i + 8;
+      if (size >= 6 && v.getUint32(base) === 0x45786966) base += 6;
+      if (base + 8 > end) break;
+      const le = v.getUint16(base) === 0x4949;
+      if ((!le && v.getUint16(base) !== 0x4d4d) || v.getUint16(base + 2, le) !== 42) break;
+      const dir = base + v.getUint32(base + 4, le);
+      if (dir < base + 8 || dir + 2 > end) break;
+      const count = v.getUint16(dir, le);
+      for (let j = dir + 2; j + 12 <= end && j < dir + 2 + 12 * count; j += 12) {
+        if (v.getUint16(j, le) !== 274 || v.getUint16(j + 2, le) !== 3 || v.getUint32(j + 4, le) !== 1) continue;
+        const orientation = v.getUint16(j + 8, le);
+        if (orientation < 1 || orientation > 8) break;
+        v.setUint16(j + 8, 1, le);
+        return orientation;
+      }
+      break;
+    }
+    i = end + (size & 1);
+  }
+  return 1;
+}
+
+async function decode(data) {
+  const type = imageType(data);
+  const orientation = type === 'image/webp' ? webpOrientation(data) : 1;
+  const bitmap = await createImageBitmap(new Blob([data], {type}), {imageOrientation: 'from-image'});
+  // Signed axes around the image centre; EXIF 5–8 swap width and height.
+  const axes = [[1,0,0,1], [-1,0,0,1], [-1,0,0,-1], [1,0,0,-1],
+                [0,1,1,0], [0,1,-1,0], [0,-1,-1,0], [0,-1,1,0]][orientation - 1];
+  const {width: w, height: h} = bitmap;
+  return {bitmap, axes, width: orientation < 5 ? w : h, height: orientation < 5 ? h : w};
+}
+
+async function load(files) {
+  const id = ++request;
+  photo?.bitmap.close();
+  photo = drag = null;
+  canvas.hidden = byId('replace').hidden = true;
+  byId('empty').hidden = false;
+  byId('save').disabled = byId('reset').disabled = zoom.disabled = true;
+  byId('plus').disabled = byId('minus').disabled = true;
+  zoom.value = zoom.min;
+  byId('scale').value = '100%';
+  resetSize();
+  message('正在读取图片…');
+  try {
+    if (files.length !== 1) throw new InvalidPhoto('请一次只选择一张图片。');
+    const file = files[0];
+    if (!file.size || file.size > 32 * 1024 * 1024) throw new InvalidPhoto('文件为空或超过 32 MiB，请重新选图。');
+    const data = await file.arrayBuffer();
+    if (id !== request) return;
+    const decoded = await decode(data);
+    if (id !== request) {
+      decoded.bitmap.close();
+      return;
+    }
+    photo = decoded;
+    checkSize(photo.width, photo.height);
+    photo.label = file.name + ' · ' + photo.width + ' × ' + photo.height;
+    reset();
+    canvas.hidden = byId('replace').hidden = false;
+    byId('empty').hidden = true;
+    byId('save').disabled = byId('reset').disabled = zoom.disabled = false;
+  } catch (error) {
+    if (id !== request) return;
+    photo?.bitmap.close();
+    photo = null;
+    message(error instanceof InvalidPhoto ? error.message : '浏览器无法读取这张图片，请转换为普通 JPG 后重试。', true);
+  }
+}
+
+const input = byId('file');
+byId('choose').onclick = byId('replace').onclick = () => input.click();
+input.onchange = () => {
+  if (input.files.length) load(input.files);
+  input.value = '';
+};
+for (const event of ['dragover', 'drop']) window.addEventListener(event, e => e.preventDefault());
+frame.ondragover = () => frame.classList.add('over');
+frame.ondragleave = () => frame.classList.remove('over');
+frame.ondrop = e => {
+  frame.classList.remove('over');
+  load(e.dataTransfer.files);
+};
+
+function crc32(bytes) {
+  let r = 0xffffffff;
+  for (const x of bytes) {
+    r ^= x;
+    for (let n = 0; n < 8; n++) r = (r >>> 1) ^ ((r & 1) ? 0xedb88320 : 0);
+  }
+  return (r ^ 0xffffffff) >>> 0;
+}
+
+// Least-squares vertical fit for the LCD's two-row bilinear sampler.
+// Process 128 columns per strip so the floating-point work area is 1.5 MiB.
+function textureRows(pixels) {
+  const width=1024, height=512, band=128, stride=band*3;
+  const diag=new Float64Array(height), upper=new Float64Array(height);
+  const scale=new Float64Array(height), weights=[];
+  for(let y=0;y<682;y++) {
+    const v=Math.min(height-1,Math.max(0,(y+.5)*height/682-.5));
+    const lo=Math.floor(v), hi=Math.min(height-1,lo+1);
+    const b=v-lo, a=1-b;
+    diag[lo]+=a*a;
+    diag[hi]+=b*b;
+    upper[lo]+=a*b;
+    weights.push([lo*stride,hi*stride,a,b]);
+  }
+  for(let y=1;y<height;y++) {
+    scale[y]=upper[y-1]/diag[y-1];
+    diag[y]-=scale[y]*upper[y-1];
+  }
+  const work=new Float64Array(height*stride);
+  const output=new Uint8Array(width*height*3);
+  for(let x=0;x<width;x+=band) {
+    work.fill(0);
+    for(let y=0;y<682;y++) {
+      const [lo,hi,a,b]=weights[y];
+      let src=4*(y*width+x);
+      for(let j=0;j<stride;j+=3,src+=4) {
+        for(let k=0;k<3;k++) {
+          const t=pixels[src+k];
+          work[lo+j+k]+=t*a;
+          work[hi+j+k]+=t*b;
+        }
+      }
+    }
+    for(let y=1;y<height;y++) {
+      for(let j=y*stride;j<(y+1)*stride;j++) work[j]-=scale[y]*work[j-stride];
+    }
+    for(let y=height-1;y>=0;y--) {
+      const c=upper[y], d=diag[y];
+      let dst=3*(y*width+x);
+      for(let j=y*stride;j<(y+1)*stride;j++) {
+        const v=(work[j]-(c ? c*work[j+stride] : 0))/d;
+        work[j]=v;
+        output[dst++]=Math.max(0,Math.min(255,Math.round(v)));
+      }
+    }
+  }
+  return output;
+}
+
+// S1MB v4. Bottom-up, 256 tiles per four scanlines. Keep the two
+// encoders in sync, including rounding and first-candidate tie breaks.
+function detailPayload(rgba) {
+  const pixels = textureRows(rgba);
+  const packed = new Uint8Array(16 + 128 * 3136);
+  packed.set([83,49,77,66,4,2]);
+  const header = new DataView(packed.buffer);
+  header.setUint16(6,1024,true);
+  header.setUint16(8,512,true);
+  const dist = (p,q) => (p[0]-q[0])**2 + (p[1]-q[1])**2 + (p[2]-q[2])**2;
+  function mean(group) {
+    let r=0,g=0,b=0;
+    for (const p of group) {r+=p[0];g+=p[1];b+=p[2];}
+    return [r,g,b].map(x => Math.round(x/group.length));
+  }
+  function nearest(p,pal) {
+    let k=0, err=dist(p,pal[0]);
+    for (let i=1; i<pal.length; i++) {
+      const e=dist(p,pal[i]);
+      if (e<err) {err=e;k=i;}
+    }
+    return k;
+  }
+  function farthest(pts,pal) {
+    let best=pts[0], score=-1;
+    for (const p of pts) {
+      const e=dist(p,pal[nearest(p,pal)]);
+      if (e>score) {best=p;score=e;}
+    }
+    return best;
+  }
+  function indices(bytes,ids,bits) {
+    for (let i=0;i<16;i+=8) {
+      let value=0;
+      for (let j=0;j<8;j++) value |= ids[i+j] << (bits*j);
+      for (let j=0;j<bits;j++) bytes.push((value >>> (8*j)) & 255);
+    }
+  }
+  function line(pts,a,b,bits) {
+    const m=(1<<bits)-1;
+    const norm=dist(a,b);
+    const pal=[];
+    for (let n=0;n<=m;n++) {
+      pal.push(a.map((v,c)=>Math.round(((m-n)*v+n*b[c])/m)));
+    }
+    let error=0;
+    const ids=[];
+    for (const p of pts) {
+      const t=(p[0]-a[0])*(b[0]-a[0])+(p[1]-a[1])*(b[1]-a[1])+(p[2]-a[2])*(b[2]-a[2]);
+      const i=Math.min(m,Math.max(0,Math.round(t*m/norm)));
+      ids.push(i);
+      error+=dist(p,pal[i]);
+    }
+    const data=a.concat(b);
+    indices(data,ids,bits);
+    return {kind:bits-1,error,data};
+  }
+  function cluster(pts,a,b) {
+    let pal=[a,b];
+    while (pal.length<4) pal.push(farthest(pts,pal));
+    for (let n=0;n<2;n++) {
+      const groups=[[],[],[],[]];
+      for (const p of pts) groups[nearest(p,pal)].push(p);
+      pal=groups.map((g,k)=>g.length ? mean(g) : pal[k]);
+    }
+    let error=0;
+    const ids=pts.map(p=>{
+      const k=nearest(p,pal);
+      error+=dist(p,pal[k]);
+      return k;
+    });
+    const data=pal[0].concat(pal[1],pal[2],pal[3]);
+    indices(data,ids,2);
+    return {kind:3,error,data};
+  }
+  let pos=16;
+  for(let y=0;y<512;y+=4) {
+    const row=[], upgrades=[];
+    let budget=3136-64;
+    for(let x=0;x<1024;x+=4) {
+      const pts=[];
+      for(let v=0;v<4;v++){
+        let i=3*((511-y-v)*1024+x);
+        for(let u=0;u<4;u++,i+=3) pts.push([pixels[i],pixels[i+1],pixels[i+2]]);
+      }
+      const mid=mean(pts), origin=farthest(pts,[mid]);
+      let base={kind:0,data:mid};
+      if (dist(mid,origin)>4) {
+        const b=farthest(pts,[origin]), a=farthest(pts,[b]);
+        base=line(pts,a,b,2);
+        if (base.error>32) {
+          let extra=line(pts,a,b,3);
+          if (extra.error>64) {
+            const alternative=cluster(pts,a,b);
+            if (alternative.error+32<extra.error) extra=alternative;
+          }
+          const gain=base.error-extra.error, cost=extra.data.length-base.data.length;
+          if (gain>16) upgrades.push({index:x/4,extra,cost,score:gain/cost});
+        }
+      }
+      row.push(base);
+      budget-=base.data.length;
+    }
+    upgrades.sort((a,b)=>b.score-a.score||a.index-b.index);
+    for (const option of upgrades) {
+      if (option.cost>budget) continue;
+      row[option.index]=option.extra;
+      budget-=option.cost;
+    }
+    const start=pos;
+    pos+=64;
+    for (let k=0;k<256;k++) {
+      const q=row[k];
+      packed[start+(k>>2)] |= q.kind << (2*(k%4));
+      packed.set(q.data,pos);
+      pos+=q.data.length;
+    }
+    if(pos-start>3136) throw new Error('row size');
+  }
+  const bytes=packed.subarray(0,pos);
+  header.setUint32(12,crc32(bytes.subarray(16)),true);
+  return bytes;
+}
+
+function encode() {
+  const rgba = ctx.getImageData(0, 0, W, H).data;
+  if (format.value === '4') return detailPayload(rgba);
+  const bytes = new Uint8Array(16 + rgba.length), header = new DataView(bytes.buffer);
+  bytes.set([83, 49, 77, 66, 3, 1]); // S1MB v3, VG_sRGBA_8888
+  header.setUint16(6, W, true);
+  header.setUint16(8, H, true);
+  // Same as pack.py --bright: bottom row first, 0xRRGGBBFF little-endian.
+  let p = 16;
+  for (let y = H - 1; y >= 0; y--) {
+    for (let i = y * W * 4; i < (y + 1) * W * 4; i += 4) {
+      bytes[p++] = 255;
+      bytes[p++] = rgba[i + 2];
+      bytes[p++] = rgba[i + 1];
+      bytes[p++] = rgba[i];
+    }
+  }
+  header.setUint32(12, crc32(bytes.subarray(16)), true);
+  return bytes;
+}
+
+byId('save').onclick = () => {
+  if (!photo) return;
+  try {
+    const a = document.createElement('a');
+    const bytes = encode();
+    byId('bytes').textContent = bytes.length.toLocaleString('zh-CN') + ' 字节';
+    const url = URL.createObjectURL(new Blob([bytes], {type: 'application/octet-stream'}));
+    a.href = url;
+    a.download = 'MENUBG.S1B';
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 45000);
+    message('已生成背景。请检查下载文件名，再按下方说明复制或上传。');
+  } catch {
+    message('当前浏览器无法导出文件，请用系统浏览器打开本页。', true);
+  }
+};
+</script>
+</body>
+</html>
