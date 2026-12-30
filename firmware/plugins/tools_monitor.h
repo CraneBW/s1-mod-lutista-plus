@@ -2,9 +2,8 @@
  *
  * Pure integer Zero-FPU, zero-libc, stack <= 256 B.
  * Registers a S1_AVIO_PRI_MONITOR (100) layer on Core Unified AVIO 9^3 (0xBEEF) arbiter:
- *   - Higher priority than LUT.S1P (S1_AVIO_PRI_LUT = 50); composes TRUE input-space Cine EI
- *     over any active lower-priority LUT via pure-integer trilinear sampling, and auto-recomposes
- *     via on_lower_change when LUTs switch.
+ *   - EI and false color share the stock signal. They mask the creative
+ *     preview, without changing its recipe or its still-photo activation.
  *   - Exact 1.00 EV stops (-2, -1, 0, +1, +2 EV) using precomputed IEEE-754 Q8 OETF/EOTF tables
  *     automatically selected by the camera's active Photo Style:
  *       * V-Log (0x0A / 0x24)          -> Panasonic V-Log OETF/EOTF (Low 640 / High 4000)
@@ -128,6 +127,9 @@ static S1AvioHandle s_mon_avio_h     = S1_AVIO_INVALID_HANDLE;
 static S1SchedId    s_mon_sched_id   = S1_SCHED_INVALID_ID;
 static uint8_t      s_mon_in_sync    = 0u;
 static uint8_t      s_mon_iso_locked = 0u;
+static uint8_t      s_mon_saved_valid;
+static uint8_t      s_mon_iso_sent, s_mon_iso_seen;
+static int32_t      s_mon_table_key;
 static uint8_t      s_mon_saved_iso  = MON_ISO_CODE_AUTO;
 static uint8_t      s_mon_iso_pending = 0u;
 static uint8_t      s_mon_last_style = 0xFFu;
@@ -241,65 +243,17 @@ static void mon_clamp_state(void) {
     s_mon_flt_mode = s_mon_enabled ? (s_mon_ei_base ? 2 : 1) : 0;
 }
 
-static void mon_decode_beef_node(const uint16_t *tbl, uint32_t ri, uint32_t gi, uint32_t bi,
-                                 uint32_t *out_r, uint32_t *out_g, uint32_t *out_b) {
-    uint32_t slot = s1_avio_beef9_slot_off(ri, gi, bi);
-    uint16_t lo = tbl[2u + slot * 2u];
-    uint16_t hi = tbl[3u + slot * 2u];
-    uint32_t r6 = (uint32_t)(lo & 63u);
-    uint32_t b6 = (uint32_t)((lo >> 6) & 63u);
-    uint32_t g6 = (uint32_t)(((lo >> 12) & 15u) | ((hi & 3u) << 4));
-    *out_r = (r6 * 255u + 31u) / 63u;
-    *out_g = (g6 * 255u + 31u) / 63u;
-    *out_b = (b6 * 255u + 31u) / 63u;
-}
-
-/* Pure-integer trilinear sampler over a 9^3 0xBEEF table at Q8 coordinates (0..2048 == 0.0..8.0). */
-static void mon_sample_lower_trilinear(const uint16_t *lower,
-                                       uint32_t uq8, uint32_t vq8, uint32_t wq8,
-                                       int32_t *out_r, int32_t *out_g, int32_t *out_b) {
-    uint32_t r0 = uq8 >> 8, fr = uq8 & 255u;
-    uint32_t g0 = vq8 >> 8, fg = vq8 & 255u;
-    uint32_t b0 = wq8 >> 8, fb = wq8 & 255u;
-    if (r0 >= 8u) { r0 = 7u; fr = 256u; }
-    if (g0 >= 8u) { g0 = 7u; fg = 256u; }
-    if (b0 >= 8u) { b0 = 7u; fb = 256u; }
-    uint32_t ir = 256u - fr, ig = 256u - fg, ib = 256u - fb;
-
-    uint32_t cr[8], cg[8], cb[8];
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        mon_decode_beef_node(lower, r0 + (k & 1u), g0 + ((k >> 1) & 1u), b0 + ((k >> 2) & 1u),
-                             &cr[k], &cg[k], &cb[k]);
-    }
-    uint32_t acc[3];
-    const uint32_t *ch[3] = { cr, cg, cb };
-    for (uint32_t c = 0u; c < 3u; ++c) {
-        const uint32_t *p = ch[c];
-        uint32_t x00 = (p[0] * ir + p[1] * fr + 128u) >> 8;
-        uint32_t x10 = (p[2] * ir + p[3] * fr + 128u) >> 8;
-        uint32_t x01 = (p[4] * ir + p[5] * fr + 128u) >> 8;
-        uint32_t x11 = (p[6] * ir + p[7] * fr + 128u) >> 8;
-        uint32_t y0  = (x00 * ig + x10 * fg + 128u) >> 8;
-        uint32_t y1  = (x01 * ig + x11 * fg + 128u) >> 8;
-        acc[c] = (y0 * ib + y1 * fb + 128u) >> 8;
-    }
-    *out_r = (int32_t)acc[0];
-    *out_g = (int32_t)acc[1];
-    *out_b = (int32_t)acc[2];
-}
-
-/* Pure-integer single-pass 9^3 0xBEEF builder:
- *   Step 1: Exact 1-EV shift in camera signal space (V-Log / HLG / Gamma 2.2)
- *   Step 2: Trilinear composition through lower AVIO LUT (if active) or identity
- *   Step 3: Optional 6-band Rec.709 False Color mapping -> 6-bit 0xBEEF pack */
-static void mon_build_beef9(uint16_t *dst, const uint16_t *lower,
-                            int apply_ei, int32_t ei_ev, uint8_t curve, int32_t fc_mode) {
-    int use_lower = (lower != 0 && lower[0] == 0xBEEFu) ? 1 : 0;
+/* Quantize nine input levels once. No sampling of another plugin's
+ * preview, including when EI and false color are enabled together. */
+static void mon_build_beef9(uint16_t *dst, int32_t ei_ev, uint8_t curve, int32_t fc_mode) {
     int32_t ev_idx = ei_ev + 2;
     if (ev_idx < 0) ev_idx = 0;
     if (ev_idx > 4) ev_idx = 4;
     if (curve > MON_CURVE_HLG) curve = MON_CURVE_G22;
-    const uint16_t *ei_lut = apply_ei ? k_mon_ei_q8[curve][ev_idx] : k_mon_ei_q8[MON_CURVE_G22][2];
+    const uint16_t *ei_lut = k_mon_ei_q8[curve][ev_idx];
+    uint8_t levels[9];
+    for (unsigned i = 0; i < 9; ++i)
+        levels[i] = (uint8_t)((ei_lut[i] * 255u + 1024u) >> 11);
 
     int32_t black = (fc_mode == 1) ? 16 : 0;
     int32_t span  = (fc_mode == 1) ? 219 : 255;
@@ -308,20 +262,9 @@ static void mon_build_beef9(uint16_t *dst, const uint16_t *lower,
     dst[1] = 1u;
 
     for (uint32_t bi = 0u; bi < 9u; ++bi) {
-        uint32_t wq8 = ei_lut[bi];
         for (uint32_t gi = 0u; gi < 9u; ++gi) {
-            uint32_t vq8 = ei_lut[gi];
             for (uint32_t ri = 0u; ri < 9u; ++ri) {
-                uint32_t uq8 = ei_lut[ri];
-                int32_t r, g, b;
-                if (use_lower) {
-                    mon_sample_lower_trilinear(lower, uq8, vq8, wq8, &r, &g, &b);
-                } else {
-                    r = (int32_t)((uq8 * 255u + 1024u) >> 11);
-                    g = (int32_t)((vq8 * 255u + 1024u) >> 11);
-                    b = (int32_t)((wq8 * 255u + 1024u) >> 11);
-                }
-
+                int32_t r = levels[ri], g = levels[gi], b = levels[bi];
                 if (fc_mode != 0) {
                     int32_t y = (54 * r + 183 * g + 19 * b + 128) >> 8;
                     if (y < 0) y = 0;
@@ -360,32 +303,50 @@ static void mon_build_beef9(uint16_t *dst, const uint16_t *lower,
 }
 
 static void mon_sync_native_iso(uint8_t fw_style) {
-    int want_lock = (s_mon_enabled && s_mon_lock_iso) ? 1 : 0;
-    if (want_lock) {
-        uint8_t target_code = MON_ISO_CODE_100;
-        mon_resolve_style(fw_style, 0, &target_code, 0);
-        if (!mon_hw_iso_can_touch()) {
-            s_mon_iso_pending = 1u;
-            return;
-        }
-        if (!s_mon_iso_locked) {
-            s_mon_saved_iso  = mon_hw_get_iso();
-            s_mon_iso_locked = 1u;
-        }
-        if (mon_hw_get_iso() != target_code)
-            mon_hw_set_iso(target_code);
-        s_mon_iso_pending = 0u;
-    } else if (s_mon_iso_locked) {
-        if (!mon_hw_iso_can_touch()) {
-            s_mon_iso_pending = 1u;
-            return;
-        }
-        if (mon_hw_get_iso() != s_mon_saved_iso)
-            mon_hw_set_iso(s_mon_saved_iso);
-        s_mon_iso_locked  = 0u;
-        s_mon_iso_pending = 0u;
-    } else {
-        s_mon_iso_pending = 0u;
+    int want = s_mon_enabled && s_mon_lock_iso;
+    s_mon_iso_locked = 0u;
+    s_mon_iso_pending = 0u;
+    if (!want && !s_mon_saved_valid) return;
+    if (!mon_hw_iso_can_touch()) {
+        s_mon_iso_pending = 1u;
+        return;
+    }
+    uint8_t current = mon_hw_get_iso();
+    if (!want) {
+        if (current != s_mon_saved_iso) mon_hw_set_iso(s_mon_saved_iso);
+        s_mon_iso_sent = s_mon_saved_valid = 0u;
+        return;
+    }
+    if (!s_mon_saved_valid) {
+        s_mon_saved_iso = current;
+        s_mon_saved_valid = 1u;
+    }
+    uint8_t target;
+    mon_resolve_style(fw_style, 0, &target, 0);
+    /* A request may be deferred or declined. Do not keep sending it from
+     * every EV key and timer tick while the same readback is pending. */
+    if (current != target && (s_mon_iso_sent != target || s_mon_iso_seen != current)) {
+        s_mon_iso_sent = target;
+        s_mon_iso_seen = current;
+        mon_hw_set_iso(target);
+        current = mon_hw_get_iso();
+    }
+    if (current == target) {
+        s_mon_iso_sent = 0u;
+        s_mon_iso_locked = 1u;
+    }
+}
+
+static void mon_sched_tick(void *ctx);
+
+static void mon_schedule(void) {
+    if (!s_tools_api || !s_tools_api->sched_add_timer || !s_tools_api->sched_del_timer) return;
+    if (s_mon_enabled || s_mon_iso_pending) {
+        if (s_mon_sched_id == S1_SCHED_INVALID_ID)
+            s_mon_sched_id = s_tools_api->sched_add_timer(250u, mon_sched_tick, 0);
+    } else if (s_mon_sched_id != S1_SCHED_INVALID_ID) {
+        (void)s_tools_api->sched_del_timer(s_mon_sched_id);
+        s_mon_sched_id = S1_SCHED_INVALID_ID;
     }
 }
 
@@ -401,6 +362,7 @@ static void mon_push_core(void) {
 
     /* 1. Auto-lock or restore camera native ISO */
     mon_sync_native_iso(fw_style);
+    mon_schedule();
 
     /* 2. Bottom status / legend bar (default ON; EI and False Color are completely independent) */
     uint16_t eff_iso = s_mon_enabled ? mon_effective_ei_iso(fw_style) : 0u;
@@ -413,44 +375,38 @@ static void mon_push_core(void) {
     bar.reserved   = 0u;
     (void)s1_sdk_set_lv_monitor_bar(s_tools_api, &bar);
 
-    /* 3. Core AVIO 9^3 layer (EI and False Color work independently OR simultaneously in 1 pass!) */
-    int apply_ei  = (s_mon_enabled && s_mon_ei_ev != 0) ? 1 : 0;
-    int need_avio = (apply_ei || s_mon_fc_mode != 0) ? 1 : 0;
-    if (s_mon_avio_h != S1_AVIO_INVALID_HANDLE) {
-        if (need_avio) {
-            const uint16_t *lower = s1_sdk_avio_get_lower_table(s_tools_api, s_mon_avio_h);
-            mon_build_beef9(s_mon_beef, lower, apply_ei, s_mon_ei_ev, curve, s_mon_fc_mode);
-            (void)s1_sdk_avio_set_layer(s_tools_api, s_mon_avio_h, 1, s_mon_beef);
-        } else {
-            (void)s1_sdk_avio_set_layer(s_tools_api, s_mon_avio_h, 0, 0);
-        }
+    /* A 0 EV monitor also owns the screen, with no table quantization.
+     * Changing only ISO or the legend must not trigger an AVIO upload. */
+    int ev = s_mon_enabled ? s_mon_ei_ev : 0;
+    if (!ev) curve = MON_CURVE_G22;
+    int mode = (ev || s_mon_fc_mode) ? 1 : s_mon_enabled ? S1_AVIO_ACTIVE_NEUTRAL : 0;
+    int key = mode == 1 ? 1 + (ev + 2) + 5 * (curve + 3 * s_mon_fc_mode) : -mode;
+    if (s_mon_avio_h != S1_AVIO_INVALID_HANDLE && key != s_mon_table_key) {
+        if (mode == 1) mon_build_beef9(s_mon_beef, ev, curve, s_mon_fc_mode);
+        int rc = s1_sdk_avio_set_layer(s_tools_api, s_mon_avio_h, mode, mode == 1 ? s_mon_beef : 0);
+        if (rc == 0) s_mon_table_key = key;
+        else if (s_tools_api->ui_show_toast)
+            s_tools_api->ui_show_toast("监看未应用，请检查核心版本|Check Monitor Core", S1_UI_TOAST_WARN);
     }
     s_mon_in_sync = 0u;
 }
 
-static void mon_on_lower_change(void *ctx) {
-    (void)ctx;
-    int apply_ei = (s_mon_enabled && s_mon_ei_ev != 0) ? 1 : 0;
-    if (apply_ei || s_mon_fc_mode != 0)
-        mon_push_core();
-}
-
 static void mon_sched_tick(void *ctx) {
     (void)ctx;
-    uint8_t fw_style = mon_hw_get_style();
-    if (s_mon_enabled && fw_style != s_mon_last_style) {
+    if (!s_mon_enabled && !s_mon_iso_pending) return;
+    uint8_t style = mon_hw_get_style();
+    if ((s_mon_enabled && style != s_mon_last_style) ||
+        (s_mon_iso_pending && mon_hw_iso_can_touch())) {
         mon_push_core();
         return;
     }
-    if (s_mon_iso_pending) {
-        mon_push_core();
-        return;
-    }
-    if (s_mon_enabled && s_mon_lock_iso && s_mon_iso_locked) {
-        uint8_t target_code = MON_ISO_CODE_100;
-        mon_resolve_style(fw_style, 0, &target_code, 0);
-        if (mon_hw_get_iso() != target_code && mon_hw_iso_can_touch())
-            mon_hw_set_iso(target_code);
+    if (s_mon_enabled && s_mon_lock_iso && !s_mon_iso_pending) {
+        uint8_t target;
+        mon_resolve_style(style, 0, &target, 0);
+        uint8_t now = mon_hw_get_iso();
+        if ((s_mon_iso_locked && now != target) ||
+            (!s_mon_iso_locked && (now == target || now != s_mon_iso_seen)))
+            mon_push_core();
     }
 }
 
@@ -494,7 +450,7 @@ static void mon_fmt_live_ref(char *buf, uint32_t cap) {
     if (!buf || cap == 0u) return;
     mon_clamp_state();
     if (!s_mon_enabled && !s_mon_fc_mode) {
-        (void)mon_app(buf, 0u, cap, "未启用|Inactive");
+        (void)mon_app(buf, 0u, cap, "启用后优先于胶片和 LUT|Overrides Film and LUT preview");
         return;
     }
     uint8_t fw_style = mon_hw_get_style();
@@ -503,13 +459,19 @@ static void mon_fmt_live_ref(char *buf, uint32_t cap) {
         uint16_t base_iso = 100u;
         mon_resolve_style(fw_style, &base_iso, 0, 0);
         uint16_t eff_iso = mon_effective_ei_iso(fw_style);
-        p = mon_app(buf, p, cap, "ISO");
-        p = mon_app_u32(buf, p, cap, base_iso);
-        p = mon_app(buf, p, cap, "->EI");
+        if (s_mon_iso_locked) {
+            p = mon_app(buf, p, cap, "ISO");
+            p = mon_app_u32(buf, p, cap, base_iso);
+            p = mon_app(buf, p, cap, " → ");
+        }
+        p = mon_app(buf, p, cap, "EI ");
         p = mon_app_u32(buf, p, cap, eff_iso);
         p = mon_app(buf, p, cap, "(");
         p = mon_app(buf, p, cap, k_mon_ev_str[s_mon_ei_ev + 2]);
         p = mon_app(buf, p, cap, "EV)");
+    }
+    if (s_mon_enabled && s_mon_lock_iso && !s_mon_iso_locked) {
+        p = mon_app(buf, p, cap, " ISO?");
     }
     if (s_mon_fc_mode) {
         if (s_mon_enabled) p = mon_app(buf, p, cap, " + ");
@@ -580,6 +542,8 @@ static void mon_reset_defaults(void) {
     s_mon_sched_id    = S1_SCHED_INVALID_ID;
     s_mon_in_sync     = 0u;
     s_mon_iso_locked  = 0u;
+    s_mon_saved_valid = s_mon_iso_sent = s_mon_iso_seen = 0u;
+    s_mon_table_key   = 0;
     s_mon_saved_iso   = MON_ISO_CODE_AUTO;
     s_mon_iso_pending = 0u;
     s_mon_last_style  = 0xFFu;
@@ -592,12 +556,10 @@ static void mon_init(void) {
         spec.reserved[0]     = 0u;
         spec.reserved[1]     = 0u;
         spec.reserved[2]     = 0u;
-        spec.on_lower_change = mon_on_lower_change;
+        spec.on_lower_change = 0;
         spec.ctx             = 0;
         s_mon_avio_h = s1_sdk_avio_register(s_tools_api, &spec);
     }
-    if (s_tools_api && s_tools_api->sched_add_timer)
-        s_mon_sched_id = s_tools_api->sched_add_timer(250u, mon_sched_tick, 0);
     tools_sync_mon_float_visibility();
     mon_push_core();
 }
@@ -608,7 +570,7 @@ static void mon_on_deinit(uint32_t reason) {
         (void)s_tools_api->sched_del_timer(s_mon_sched_id);
         s_mon_sched_id = S1_SCHED_INVALID_ID;
     }
-    if (s_mon_iso_locked && mon_hw_iso_can_touch()) {
+    if (s_mon_saved_valid && mon_hw_iso_can_touch()) {
         if (mon_hw_get_iso() != s_mon_saved_iso)
             mon_hw_set_iso(s_mon_saved_iso);
     }

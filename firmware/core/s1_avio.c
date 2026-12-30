@@ -54,6 +54,35 @@ static uint8_t  s_pending_disable = 0u;
 static uint8_t  s_boot_sync       = 1u;
 static uint8_t  s_pb_entering     = 0u;
 
+/* Native 0x002BEBC0 returns 2 if no free message was available. The
+ * factory UI caches the requested type even on refusal. Observe the
+ * LCD result independently and let only the scheduler retry a request. */
+enum { AVIO_LCD_RETRIES = 3 };
+static struct {
+    uint32_t due;
+    uint8_t failures, enable;
+    volatile uint8_t collecting;
+    volatile uint32_t result;
+    S1AvioLcdStats stats;
+} s_lcd;
+
+static void avio_clear_receipts(void) {
+    s_lcd.failures = s_lcd.collecting = 0;
+    volatile S1AvioLcdStats *p = &s_lcd.stats;
+    p->requests = p->unconfirmed = p->retries = p->recovered = p->last_error = 0;
+}
+
+void s1_avio_lcd_stats(S1AvioLcdStats *out) {
+    if (out) *out = s_lcd.stats;
+}
+
+int s1_avio_lcd_status(void) {
+    if (s_lcd.failures > AVIO_LCD_RETRIES) return S1_AVIO_LCD_STALLED;
+    if (s_lcd.failures || s_pending_disable || (s_pending_dirty && s_active_idx >= 0))
+        return S1_AVIO_LCD_WAIT;
+    return S1_AVIO_LCD_IDLE;
+}
+
 static S1HookId        s_hid_style = S1_HOOK_INVALID_ID;
 static S1HookId        s_hid_apply = S1_HOOK_INVALID_ID;
 static S1HookId        s_hid_push  = S1_HOOK_INVALID_ID;
@@ -119,21 +148,51 @@ static inline volatile uint32_t *avio_slot_ptrs(void) {
 #endif
 }
 
-static inline void avio_mark_force_dirty(void) {
+static inline void avio_mark_lcd_dirty(void) {
 #ifndef S1_HOST_TEST
-    *(volatile uint32_t *)(uintptr_t)S1_RAM_LV_LCD_FORCE  = 1u;
-    *(volatile uint32_t *)(uintptr_t)S1_RAM_LV_HDMI_FORCE = 1u;
-    volatile uint32_t *fp = (volatile uint32_t *)(uintptr_t)S1_RAM_LV_FORCE_REPUSH;
-    fp[0] = 1u;
-    fp[1] = 1u;
+    *(volatile uint32_t *)(uintptr_t)S1_RAM_LV_LCD_FORCE = 1u;
+    *(volatile uint32_t *)(uintptr_t)S1_RAM_LV_FORCE_REPUSH = 1u;
 #endif
 }
 
-static inline void avio_call_fw_apply(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en) {
+static inline void avio_mark_force_dirty(void) {
+#ifndef S1_HOST_TEST
+    avio_mark_lcd_dirty();
+    *(volatile uint32_t *)(uintptr_t)S1_RAM_LV_HDMI_FORCE = 1u;
+    ((volatile uint32_t *)(uintptr_t)S1_RAM_LV_FORCE_REPUSH)[1] = 1u;
+#endif
+}
+
+#ifndef S1_HOST_TEST
+static void avio_issue(avio_apply_fn apply, uint8_t enable, int retry) {
+    ++s_lcd.stats.requests;
+    if (retry) ++s_lcd.stats.retries;
+    s_lcd.result = UINT32_MAX; /* No matching LCD receipt yet. */
+    s_lcd.collecting = enable + 1;
+    if (apply) apply(enable, enable, enable);
+    s_lcd.collecting = 0;
+    if (s_lcd.result == 0u) {
+        if (retry) ++s_lcd.stats.recovered;
+        s_lcd.failures = 0;
+        return;
+    }
+    ++s_lcd.stats.unconfirmed;
+    s_lcd.stats.last_error = s_lcd.result;
+    unsigned attempt = retry ? s_lcd.failures : 0u;
+    s_lcd.enable = enable;
+    if (attempt < AVIO_LCD_RETRIES) {
+        uint32_t now = *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_TICK_MS;
+        s_lcd.due = now + (64u << attempt);
+    }
+    s_lcd.failures = (uint8_t)(attempt + 1);
+}
+#endif
+
+static inline void avio_call_fw_apply(uint8_t enable) {
 #ifdef S1_HOST_TEST
-    (void)slot; (void)lcd_en; (void)hdmi_en;
+    (void)enable;
 #else
-    ((avio_apply_fn)(uintptr_t)(S1_FW_LV_LUT_APPLY | 1u))(slot, lcd_en, hdmi_en);
+    avio_issue((avio_apply_fn)(uintptr_t)(S1_FW_LV_LUT_APPLY | 1u), enable, 0);
 #endif
 }
 
@@ -174,7 +233,14 @@ static void avio_restore_slot1(void) {
 }
 
 static inline int avio_want_enable(void) {
-    return (s_active_idx >= 0 && s_hw_valid && s_pb_entering == 0u) ? 1 : 0;
+    int32_t idx = s_active_idx;
+    return idx >= 0 && s_hw_valid && s_pb_entering == 0u;
+}
+
+static int avio_layer_available(const AvioLayerRec *rec) {
+    if (!rec->in_use || !rec->active) return 0;
+    if (rec->active == S1_AVIO_ACTIVE_NEUTRAL) return 1;
+    return avio_table_valid(rec->beef_src);
 }
 
 static void avio_sync_hw(void) {
@@ -192,12 +258,17 @@ static void avio_sync_hw(void) {
         avio_restore_slot1();
         s_applied       = 0u;
         s_pending_dirty = 0u;
-        if (was_active) {
+        /* A refused clear can outlive the software owner. A later
+         * explicit neutral/off transition must be able to clear stale
+         * pixels even after the automatic retry budget has expired. */
+        int reset_lcd = !s_lcd.enable && s_lcd.failures > AVIO_LCD_RETRIES;
+        if (was_active || reset_lcd) {
             if (sup == 0u) {
                 s_pending_disable = 0u;
                 s_hw_lut_on       = 0u;
-                avio_mark_force_dirty();
-                avio_call_fw_apply(0u, 0u, 0u);
+                if (was_active) avio_mark_force_dirty();
+                else avio_mark_lcd_dirty();
+                avio_call_fw_apply(0u);
             } else {
                 s_pending_disable = 1u;
             }
@@ -211,7 +282,7 @@ static void avio_sync_hw(void) {
         if (s_applied || s_hw_lut_on || avio_fw_cache_vlog_on()) {
             if (sup == 0u) {
                 avio_mark_force_dirty();
-                avio_call_fw_apply(0u, 0u, 0u);
+                avio_call_fw_apply(0u);
                 s_hw_lut_on = 0u;
             }
         }
@@ -225,18 +296,18 @@ static void avio_sync_hw(void) {
     if (sup == 0u) {
         avio_mark_force_dirty();
         s_pending_dirty = 0u;
-        avio_call_fw_apply(1u, 1u, 1u);
+        avio_call_fw_apply(1u);
     } else {
         s_pending_dirty = 1u;
     }
 }
 
 /* Recompute winning layer (highest priority active layer) and copy into inactive ping-pong buf. */
-static void avio_arbitrate(void) {
+static void avio_arbitrate(int32_t changed) {
     int32_t best = -1;
     uint8_t best_pri = 0u;
     for (uint32_t i = 0u; i < S1_AVIO_MAX_LAYERS; ++i) {
-        if (!s_layers[i].in_use || !s_layers[i].active || !avio_table_valid(s_layers[i].beef_src))
+        if (!avio_layer_available(&s_layers[i]))
             continue;
         if (best < 0 || s_layers[i].priority > best_pri) {
             best     = (int32_t)i;
@@ -244,13 +315,18 @@ static void avio_arbitrate(void) {
         }
     }
 
-    if (best < 0) {
+    if (best < 0 || s_layers[best].active == S1_AVIO_ACTIVE_NEUTRAL) {
         s_active_idx = -1;
         s_hw_valid   = 0u;
         avio_sync_hw();
         return;
     }
 
+    /* Hidden sources remain available for restoration. If the owner of
+     * the current table does not subscribe to them, its bytes cannot
+     * have changed with this update. Leave the scanout banks alone. */
+    if (best == s_active_idx && changed != best && s_hw_valid && !s_layers[best].on_lower_change)
+        return;
     uint8_t next_idx = (uint8_t)(s_hw_idx ^ 1u);
     uint16_t *dst = s_hw_beef[next_idx];
     const uint16_t *src = s_layers[best].beef_src;
@@ -295,8 +371,10 @@ static void hook_avio_lut_apply(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en
     if (!avio_is_playback()) {
         if (avio_want_enable()) {
             avio_bind_slot1();
+            int forced = 0;
             if (avio_is_suppressed() == 0u) {
                 if (s_pending_dirty || s_boot_sync) {
+                    forced = 1;
                     avio_mark_force_dirty();
                     s_pending_dirty = 0u;
                     s_boot_sync     = 0u;
@@ -306,7 +384,8 @@ static void hook_avio_lut_apply(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en
             }
             s_pending_disable = 0u;
             s_applied = 1u;
-            if (s_next_apply) s_next_apply(1u, 1u, 1u);
+            if (forced) avio_issue(s_next_apply, 1u, 0);
+            else if (s_next_apply) s_next_apply(1u, 1u, 1u);
             return;
         }
         if (s_applied || s_pending_disable) {
@@ -336,7 +415,8 @@ static void hook_avio_lut_apply(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en
 static uint32_t hook_avio_hw_push(uint32_t output, uint32_t layer, const void *cfg68) {
     uint32_t cfg_type = cfg68 ? *(const uint32_t *)cfg68 : 0u;
     if (cfg_type == 1u) {
-        if (s_active_idx >= 0 && avio_is_playback()) {
+        int32_t idx = s_active_idx;
+        if (idx >= 0 && avio_is_playback()) {
             uint32_t off_cfg[17];
             for (uint32_t i = 0u; i < 17u; ++i) off_cfg[i] = 0u;
             avio_restore_slot1();
@@ -345,11 +425,18 @@ static uint32_t hook_avio_hw_push(uint32_t output, uint32_t layer, const void *c
             s_pending_dirty = 1u;
             return s_next_push ? s_next_push(output, layer, off_cfg) : 0u;
         }
-        if (output <= 1u) s_hw_lut_on = 1u;
-    } else if (cfg_type == 0u) {
-        if (output <= 1u) s_hw_lut_on = 0u;
     }
-    return s_next_push ? s_next_push(output, layer, cfg68) : 0u;
+    uint32_t rc = s_next_push ? s_next_push(output, layer, cfg68) : 2u;
+    /* 0x0056C460 selects layer 1 or 2 from the current plane mask. */
+    if (!output && (layer == 1u || layer == 2u) && cfg_type <= 1u &&
+        s_lcd.collecting == cfg_type + 1u)
+        s_lcd.result = rc;
+    if (!rc && output <= 1u && cfg_type <= 1u) {
+        uint8_t bit = (uint8_t)(1u << output);
+        if (cfg_type) s_hw_lut_on |= bit;
+        else s_hw_lut_on &= (uint8_t)~bit;
+    }
+    return rc;
 }
 
 static void hook_avio_pb_enter(uint32_t arg) {
@@ -361,7 +448,7 @@ static void hook_avio_pb_enter(uint32_t arg) {
         s_pending_dirty = (s_active_idx >= 0) ? 1u : 0u;
         avio_mark_force_dirty();
         if (avio_is_suppressed() == 0u) {
-            avio_call_fw_apply(0u, 0u, 0u);
+            avio_call_fw_apply(0u);
         } else {
 #ifndef S1_HOST_TEST
             avio_va_set_fn va_set = (avio_va_set_fn)(uintptr_t)(S1_FW_AVIO_VA_SET | 1u);
@@ -373,6 +460,20 @@ static void hook_avio_pb_enter(uint32_t arg) {
         }
     }
     if (s_next_pb) s_next_pb(arg);
+}
+
+static void avio_retry_lcd(void) {
+    if (!s_lcd.failures || s_lcd.failures > AVIO_LCD_RETRIES) return;
+    if (*(const volatile uint32_t *)(uintptr_t)S1_VA_LOW_BATT_FLAG_U32 ||
+        *(const volatile uint32_t *)(uintptr_t)S1_VA_POFF_REASON_U32) return;
+    uint32_t now = *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_TICK_MS;
+    if ((int32_t)(now - s_lcd.due) < 0 || avio_is_suppressed()) return;
+    if (s_lcd.enable != !!avio_want_enable()) return;
+    if (s_lcd.enable) avio_bind_slot1();
+    else avio_restore_slot1();
+    /* Do not force a second upload to an output that already accepted. */
+    avio_mark_lcd_dirty();
+    avio_issue((avio_apply_fn)(uintptr_t)(S1_FW_LV_LUT_APPLY | 1u), s_lcd.enable, 1);
 }
 
 static void avio_sched_tick(void *ctx) {
@@ -387,14 +488,14 @@ static void avio_sched_tick(void *ctx) {
                 s_applied   = 0u;
                 s_hw_lut_on = 0u;
                 avio_mark_force_dirty();
-                avio_call_fw_apply(0u, 0u, 0u);
+                avio_call_fw_apply(0u);
             }
         } else if (s_active_idx < 0 && s_pending_disable && avio_is_suppressed() == 0u) {
             s_pending_disable = 0u;
             s_applied         = 0u;
             s_hw_lut_on       = 0u;
             avio_mark_force_dirty();
-            avio_call_fw_apply(0u, 0u, 0u);
+            avio_call_fw_apply(0u);
         }
         return;
     }
@@ -412,7 +513,7 @@ static void avio_sched_tick(void *ctx) {
             s_pending_disable = 0u;
             s_boot_sync       = 0u;
             s_applied         = 1u;
-            avio_call_fw_apply(1u, 1u, 1u);
+            avio_call_fw_apply(1u);
         }
     } else if (!avio_want_enable() && s_pending_disable) {
         if (avio_is_suppressed() == 0u) {
@@ -421,8 +522,10 @@ static void avio_sched_tick(void *ctx) {
             s_pending_disable = 0u;
             s_applied         = 0u;
             s_hw_lut_on       = 0u;
-            avio_call_fw_apply(0u, 0u, 0u);
+            avio_call_fw_apply(0u);
         }
+    } else {
+        avio_retry_lcd();
     }
 }
 #endif /* !S1_HOST_TEST */
@@ -451,6 +554,7 @@ int s1_avio_init(void) {
     s_pending_disable = 0u;
     s_boot_sync       = 1u;
     s_pb_entering     = 0u;
+    avio_clear_receipts();
     s_hid_style = s_hid_apply = s_hid_push = s_hid_pb = S1_HOOK_INVALID_ID;
     s_next_style = 0;
     s_next_apply = 0;
@@ -475,6 +579,7 @@ int s1_avio_init(void) {
 }
 
 void s1_avio_shutdown(void) {
+    avio_clear_receipts();
     for (uint32_t i = 0u; i < S1_AVIO_MAX_LAYERS; ++i) {
         s_layers[i].in_use = 0u;
         s_layers[i].active = 0u;
@@ -513,7 +618,7 @@ void s1_avio_remove_owner(int32_t owner_slot) {
     }
     if (changed) {
         avio_notify_higher(min_pri);
-        avio_arbitrate();
+        avio_arbitrate(-1);
     }
 }
 
@@ -544,19 +649,22 @@ int s1_avio_unregister(S1AvioHandle h) {
     s_layers[h].on_lower_change = 0;
     s_layers[h].ctx             = 0;
     avio_notify_higher(pri);
-    avio_arbitrate();
+    avio_arbitrate(h);
     return 0;
 }
 
 int s1_avio_set_layer(S1AvioHandle h, int active, const uint16_t *beef_buf) {
     if (h < 0 || h >= (int32_t)S1_AVIO_MAX_LAYERS || !s_layers[h].in_use)
         return -1;
-    if (active && !avio_table_valid(beef_buf))
-        return -2;
-    s_layers[h].active   = active ? 1u : 0u;
+    if (active == S1_AVIO_ACTIVE_NEUTRAL) {
+        if (beef_buf || s_layers[h].priority != S1_AVIO_PRI_MONITOR) return -2;
+    } else if (active && !avio_table_valid(beef_buf)) return -2;
+    if (!active && !s_layers[h].active) return 0;
+    s_layers[h].active = active == S1_AVIO_ACTIVE_NEUTRAL
+                       ? (uint8_t)active : (active != 0);
     s_layers[h].beef_src = active ? beef_buf : 0;
     avio_notify_higher(s_layers[h].priority);
-    avio_arbitrate();
+    avio_arbitrate(h);
     return 0;
 }
 
@@ -567,7 +675,7 @@ const uint16_t *s1_avio_get_lower_table(S1AvioHandle h) {
     int32_t best = -1;
     uint8_t best_pri = 0u;
     for (uint32_t i = 0u; i < S1_AVIO_MAX_LAYERS; ++i) {
-        if (!s_layers[i].in_use || !s_layers[i].active || !avio_table_valid(s_layers[i].beef_src))
+        if (!avio_layer_available(&s_layers[i]))
             continue;
         if (s_layers[i].priority >= my_pri)
             continue;

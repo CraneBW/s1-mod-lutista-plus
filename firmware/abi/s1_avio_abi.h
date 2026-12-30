@@ -17,6 +17,9 @@
 #define S1_AVIO_BEEF9_BYTES    (S1_AVIO_BEEF9_WORDS * 2u)
 #define S1_AVIO_MAX_LAYERS     8u
 #define S1_AVIO_INVALID_HANDLE (-1)
+/* Exposure monitor at zero stops. Select the stock signal without uploading
+ * a quantized identity cube or exposing a lower creative layer. */
+#define S1_AVIO_ACTIVE_NEUTRAL 3
 
 typedef int32_t S1AvioHandle;
 
@@ -33,6 +36,15 @@ typedef struct S1AvioLayerSpec {
     s1_avio_lower_cb_fn on_lower_change; /* Optional: invoked when a lower-priority layer updates */
     void               *ctx;
 } S1AvioLayerSpec;
+
+/* LCD queue receipt for Core-rendered overlays. The receipt only
+ * describes transport acceptance. Physical panel timing is external. */
+enum { S1_AVIO_LCD_IDLE, S1_AVIO_LCD_WAIT, S1_AVIO_LCD_STALLED };
+typedef struct {
+    uint32_t requests, unconfirmed, retries, recovered, last_error;
+} S1AvioLcdStats;
+int             s1_avio_lcd_status(void);
+void            s1_avio_lcd_stats(S1AvioLcdStats *out);
 
 /* Core lifecycle & public API */
 int             s1_avio_init(void);

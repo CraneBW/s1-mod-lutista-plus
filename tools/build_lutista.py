@@ -140,6 +140,7 @@ def run_unlock_host_tests() -> None:
         str(CORE_DIR / "s1_ui_mgr.c"),
         str(CORE_DIR / "s1_photo.c"),
         str(CORE_DIR / "s1_sched.c"),
+        str(CORE_DIR / "s1_avio.c"),
         str(TEST_DIR / "test_unlock_plugin_host.c"),
         "-o", str(bin_path),
     ]
