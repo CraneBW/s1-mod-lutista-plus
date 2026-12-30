@@ -40,6 +40,18 @@ static fw_vfs_close64_fn FW_VFS_CLOSE64;
 
 static S1UiSkinSdk g_sdk;
 #define g_sdk_api (g_sdk.base)
+/* One retry on actual pressure. The UI surrenders only an idle PB3
+ * allocation, outside the allocator lock. No change to the plugin ABI. */
+static void *core_heap_alloc(uint32_t size, uint32_t align) {
+    void *p = s1_heap_alloc(size, align);
+#ifndef S1_HOST_TEST
+    if (!p && size && size <= S1_PB3_HEAP_SIZE &&
+        (align <= S1_HEAP_MIN_ALIGN || !(align & (align - 1u))) &&
+        s1_ui_reclaim_menu_photo())
+        p = s1_heap_alloc(size, align);
+#endif
+    return p;
+}
 static volatile S1BootstrapEnv *g_boot_env = 0;
 static uint8_t s_list_buf[512];
 
@@ -415,7 +427,7 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk_api.fs_unlink            = s1_fs_unlink;
     g_sdk_api.vfs_seek64           = s1_fs_vfs_seek64;
     g_sdk_api.vfs_size64           = s1_fs_vfs_size64;
-    g_sdk_api.heap_alloc           = s1_heap_alloc;
+    g_sdk_api.heap_alloc           = core_heap_alloc;
     g_sdk_api.heap_free            = s1_heap_free;
     g_sdk_api.heap_get_stats       = s1_heap_get_stats;
     g_sdk_api.style_get_fw_raw     = s1_style_get_fw_raw;

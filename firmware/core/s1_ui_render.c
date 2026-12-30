@@ -3,7 +3,7 @@
  * Implements .docs/lutista-ui-design-spec.md visual language:
  *   - Brand mark: 3 vertical color bars (#FF4D4F / #2DD4BF / #3B82F6) + LUTISTA+
  *   - Palette: Movie Orange #FF6B2B primary, Spectral Cyan #2DD4BF accent, Red #EF4444 confirm
- *   - Zero bitmap icons, zero external textures, zero embedded font blob!
+ *   - No embedded texture or font blobs; optional external UI_STOCK LCD photo
  *   - Pure integer IEEE-754 float32 bit-packing (100% Zero-FPU compatible with -mfloat-abi=soft!)
  *   - Full 18-state OpenVG save/restore + (dpy, ctx, epoch) sleep-resume lifecycle safety
  *   - ZERO SD card I/O inside eglSwapBuffers!
@@ -100,6 +100,8 @@ typedef void     (*fn_v_uui)(uint32_t, uint32_t, int32_t);
 typedef void     (*fn_v_uuicpu)(uint32_t, uint32_t, int32_t, const uint32_t *);
 typedef void     (*fn_vg_clear)(int32_t, int32_t, int32_t, int32_t);
 typedef void     (*fn_vg_path_dmp)(uint32_t, uint32_t, uint32_t, uint32_t, int32_t, const uint8_t *, const void *, uint32_t);
+typedef uint32_t (*fn_vg_create_image)(int32_t, int32_t, int32_t, uint32_t);
+typedef void     (*fn_vg_image_sub_data)(uint32_t, const void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
 typedef uint32_t (*fn_txt_create)(const uint8_t *, const char *);
 typedef int32_t  (*fn_txt_draw)(const uint8_t *, uint32_t, uint32_t);
 
@@ -131,6 +133,10 @@ typedef int32_t  (*fn_txt_draw)(const uint8_t *, uint32_t, uint32_t);
 #define FW_VG_SET_PAINT    ((fn_v_uu)(uintptr_t)(S1_FW_VG_SET_PAINT | 1u))
 #define FW_VG_GET_PAINT    ((fn_u32_u)(uintptr_t)(S1_FW_VG_GET_PAINT | 1u))
 #define FW_VG_PATH_DMP     ((fn_vg_path_dmp)(uintptr_t)(S1_FW_VG_DRAW_PATH_DMP | 1u))
+#define FW_VG_CREATE_IMAGE ((fn_vg_create_image)(uintptr_t)(S1_FW_VG_CREATE_IMAGE | 1u))
+#define FW_VG_IMAGE_SUB_DATA ((fn_vg_image_sub_data)(uintptr_t)(S1_FW_VG_IMAGE_SUB_DATA | 1u))
+#define FW_VG_DRAW_IMAGE   ((fn_v_u)(uintptr_t)(S1_FW_VG_DRAW_IMAGE | 1u))
+#define FW_VG_DESTROY_IMAGE ((fn_v_u)(uintptr_t)(S1_FW_VG_DESTROY_IMAGE | 1u))
 #define FW_TXT_CREATE_LEFT ((fn_txt_create)(uintptr_t)(S1_FW_TEXT_CREATE_LEFT | 1u))
 #define FW_TXT_CREATE_CTR  ((fn_txt_create)(uintptr_t)(S1_FW_TEXT_CREATE_CENTER | 1u))
 #define FW_TXT_RELEASE     ((fn_v_u)(uintptr_t)(S1_FW_TEXT_RELEASE_PATH | 1u))
@@ -180,6 +186,125 @@ static uint32_t i32_to_f32(int32_t v) {
     uint32_t mant = (msb > 23) ? ((u >> (msb - 23)) & 0x7FFFFFu) : ((u << (23 - msb)) & 0x7FFFFFu);
     return sign | (exp << 23) | mant;
 }
+
+#ifndef S1_HOST_TEST
+#include "s1_ui_menu_photo.h"
+
+static int photo_camera_busy(void) {
+    return UI_WORD(S1_VA_LOW_BATT_FLAG_U32) || UI_WORD(S1_VA_POFF_REASON_U32) ||
+           UI_WORD(S1_RAM_REC_STATE) || UI_WORD(S1_RAM_REC_FLAG_A) ||
+           UI_WORD(S1_RAM_REC_FLAG_B) || (UI_WORD(S1_VA_SHUTTER_STATE_U32) & 0x300u) ||
+           s1_key_is_phys_held(S1_KEY_ID_SHUTTER_HALF) ||
+           s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL);
+}
+
+static int photo_idle_ready(void) {
+    const S1UiRuntimeState *st = s1_ui_get_state();
+    return st && st->mode == S1_UI_MODE_CLOSED && !st->disp_peek &&
+        !s1_ui_get_progress(0) && s1_key_get_screen_state() == S1_KEY_SCOPE_LIVEVIEW &&
+        UI_WORD(S1_DOMAIN_PB1_BASE) == S1_DOMAIN_PB1_MAGIC &&
+        !UI_WORD(S1_PB1_GUI_OUT_MODE_VA) && !photo_camera_busy();
+}
+
+unsigned s1_ui_menu_photo_cache(unsigned op, uint32_t ticket) {
+    if (op == S1_PHOTO_CANCEL) {
+        if (!ticket) __atomic_store_n(&s_photo_hint, 0u, __ATOMIC_RELEASE);
+        if (!ticket || __atomic_load_n(&s_photo_warm, __ATOMIC_ACQUIRE) == ticket)
+            photo_retire_if(ticket, 0, ticket != 0);
+        return 0;
+    }
+    if (!ui_active_skin()) return 0;
+    if (op == S1_PHOTO_PREPARE) {
+        if (!photo_idle_ready() || !ui_background_style() ||
+            s1_ui_menu_photo_ticket() || s_photo_parked || s_photo_paused) return 0;
+        photo_retire(0, 1);
+        ticket = photo_generation();
+        s_photo_park_ms = PHOTO_TICK();
+        s_photo_warm_requests = 0;
+        __atomic_store_n(&s_photo_warm, ticket, __ATOMIC_RELEASE);
+        return ticket;
+    }
+    uint32_t irq = photo_lock();
+    unsigned kind = 0;
+    if (ticket && ticket == photo_generation() && s_photo_open && !s_photo_lost) {
+        if ((op == S1_PHOTO_DIM || op == S1_PHOTO_BRIGHT) && s_photo_pixels)
+            s_photo_kind = op;
+        kind = s_photo_kind;
+    }
+    photo_unlock(irq);
+    /* An unchanged native HUD can stay resident without another swap.
+     * Request the first upload once, only after successful validation. */
+    if (kind && op != S1_PHOTO_QUERY &&
+        ticket == __atomic_load_n(&s_photo_warm, __ATOMIC_ACQUIRE))
+        photo_request_redraw(ticket);
+    return kind;
+}
+
+static int photo_rear_surface(uint32_t surf, int32_t w, int32_t h) {
+    if (!((w == 1600 && h == 1200) || (w == 1024 && h == 682))) return 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t desc = S1_PB1_OSD_DESC_VA + i*S1_PB1_OSD_DESC_STRIDE;
+        uint32_t rec = UI_WORD(desc + 0x2cu);
+        if (rec >= 0x04790000u && rec <= 0x04fffff8u && !(rec & 3u) &&
+            UI_WORD(rec+4) == surf && UI_WORD(desc+0x18) == 1024 &&
+            UI_WORD(desc+0x1c) == 682 && UI_WORD(desc+0x0c) == F32_1_0) return 1;
+    }
+    return 0;
+}
+
+/* Never create a context or draw a background in live view. Only a
+ * confirmed rear swap is allowed to transfer the validated bands. */
+static void photo_warm_swap(uint32_t ticket, uint32_t dpy, uint32_t ctx) {
+    if (!ticket || !s_photo_kind || !photo_idle_ready() ||
+        ticket != __atomic_load_n(&s_photo_warm, __ATOMIC_ACQUIRE)) return;
+    s_photo_frame.dpy = dpy;
+    s_photo_frame.ctx = ctx;
+    s_photo_frame.allowed = 1;
+    unsigned rows = s_photo_rows;
+    int complete = photo_transfer(1);
+    if (ticket == __atomic_load_n(&s_photo_warm, __ATOMIC_ACQUIRE)) {
+        /* Expire stalled work, not a progressing transfer on slow media. */
+        if (complete) (void)photo_park(ticket);
+        else if (s_photo_rows != rows) s_photo_park_ms = PHOTO_TICK();
+    }
+    s_photo_frame.allowed = 0;
+}
+
+static void photo_idle_expire(void) {
+    uint32_t parked = __atomic_load_n(&s_photo_parked, __ATOMIC_ACQUIRE);
+    uint32_t warm = __atomic_load_n(&s_photo_warm, __ATOMIC_ACQUIRE);
+    uint32_t paused = __atomic_load_n(&s_photo_paused, __ATOMIC_ACQUIRE);
+    if (!(parked || warm || paused)) return;
+    uint32_t ticket = parked ? parked : warm ? warm : paused;
+    if (UI_WORD(S1_VA_POFF_REASON_U32) || UI_WORD(S1_VA_LOW_BATT_FLAG_U32) ||
+        UI_WORD(S1_RAM_REC_STATE) || UI_WORD(S1_RAM_REC_FLAG_A) ||
+        UI_WORD(S1_RAM_REC_FLAG_B) ||
+        (warm && PHOTO_TICK() - s_photo_park_ms >= 4500u)) {
+        photo_retire_if(ticket, 0, 1);
+        return;
+    }
+    if ((UI_WORD(S1_VA_SHUTTER_STATE_U32) & 0x200u) ||
+        s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL)) {
+        /* A completed <=44 KiB texture stays in place. Otherwise leave the
+         * graphics pool to capture, without copying pixels on a shutter. */
+        if (!paused && (warm || s_photo_shift < 2u + !!s_photo_detail_bytes) &&
+            !photo_pause_for_still(ticket))
+            photo_retire_if(ticket, 0, 1);
+        return;
+    }
+    if (!paused || !photo_idle_ready() || !s1_photo_config_idle()) return;
+    /* Existing idle swaps and the bounded upload scheduler are enough.
+     * A menu opened first can claim the same source directly. */
+    uint32_t irq = photo_lock();
+    if (photo_restore_locked(paused)) {
+        s_photo_park_ms = PHOTO_TICK();
+        s_photo_warm_requests = 0;
+        __atomic_store_n(&s_photo_warm, paused, __ATOMIC_RELEASE);
+    }
+    photo_unlock(irq);
+}
+
+#endif
 
 static uint32_t u8_to_f32(uint8_t c) {
     if (c == 0u) return 0u;
@@ -376,6 +501,16 @@ static void draw_text_ex(int32_t surf_h, int32_t x, int32_t y_pos, uint8_t sz,
     char lbuf[128];
     const char *txt = resolve_bilingual(utf8, lbuf, sizeof(lbuf));
     if (!txt[0]) return;
+#ifndef S1_HOST_TEST
+    if (s_photo_frame.cine) {
+        int w = estimate_text_px(txt, sz);
+        int bright = s1_ui_menu_photo_light(centered ? x - w / 2 : x,
+                                           centered ? y_pos : y_pos + sz / 2, w);
+        if (rgba == COL_CYAN) rgba = bright ? 0x003D46FFu : 0x91FFF3FFu;
+        else if (rgba == COL_ORANGE) rgba = bright ? 0x822403FFu : 0xFFCA66FFu;
+        else rgba = bright ? 0x071221FFu : COL_WHITE;
+    }
+#endif
     uint8_t desc[12];
     for (uint32_t i = 0u; i < 12u; ++i) desc[i] = 0u;
     desc[0] = sz;
@@ -512,17 +647,18 @@ static void draw_brand_mark_centered(int32_t surf_h, int32_t box_x, int32_t box_
 }
 
 static void draw_menu_footer(int32_t surf_h, int32_t px, int32_t py, int32_t pw, int32_t ph,
-                             int32_t ftr_h, int hi, uint8_t f_sub, uint8_t f_file,
+                             int32_t ftr_h, int glass, int hi, uint8_t f_sub, uint8_t f_file,
                              uint32_t badge_col, const char *badge,
                              const char *hint, const char *tab_file) {
+    uint32_t muted = glass ? 0xDCE6F2FFu : COL_TEXT_MUTED;
     int32_t fy = py + ph - ftr_h;
 
-    draw_rect(surf_h, px + 1, fy, pw - 2, ftr_h - 1, COL_BG_HDR, VG_FILL_PATH);
-    draw_rect(surf_h, px, fy, pw, 1, COL_BORDER, VG_FILL_PATH);
+    if (!glass) draw_rect(surf_h, px + 1, fy, pw - 2, ftr_h - 1, COL_BG_HDR, VG_FILL_PATH);
+    draw_rect(surf_h, px, fy, pw, 1, glass ? 0x9098A370u : COL_BORDER, VG_FILL_PATH);
     draw_text(surf_h, px + 18, fy + (ftr_h - (int32_t)f_sub) / 2, f_sub, badge_col, badge);
 
     if (hint && hint[0]) {
-        draw_text_center(surf_h, px + pw / 2, fy + ftr_h / 2, f_sub, COL_TEXT_MUTED, hint);
+        draw_text_center(surf_h, px + pw / 2, fy + ftr_h / 2, f_sub, muted, hint);
     }
 
     if (tab_file && tab_file[0]) {
@@ -531,20 +667,28 @@ static void draw_menu_footer(int32_t surf_h, int32_t px, int32_t py, int32_t pw,
         int32_t fx = px + pw - r_pad - est_w;
         int32_t min_fx = px + pw - (hi ? 240 : 176);
         if (fx < min_fx) fx = min_fx;
-        draw_text(surf_h, fx, fy + (ftr_h - (int32_t)f_file) / 2, f_file, COL_TEXT_MUTED, tab_file);
+        draw_text(surf_h, fx, fy + (ftr_h - (int32_t)f_file) / 2, f_file, muted, tab_file);
     }
 }
 
 /* Keep built-in panel frames off the stack during skin callbacks. */
 __attribute__((noinline))
 static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiRuntimeState *st) {
-    /* Opaque clear strictly inside active raw framebuffer viewport (OpenVG Y=0 is bottom!).
-     * On EVF 120fps (s_evf_half_y=1), logical vp_h=1200 maps onto top 600 framebuffer rows. */
-    uint32_t clr[4];
-    int32_t clr_h = s_evf_half_y ? (vp_h / 2) : vp_h;
-    rgba8_to_f32v(COL_BG_DARK, clr);
-    FW_VG_SETFV(VG_CLEAR_COLOR, 4, clr);
-    FW_VG_CLEAR(0, surf_h - clr_h, vp_w, clr_h);
+    /* Only a successfully submitted, matched rear LCD image permits a
+     * transparent foreground. Partial uploads and failures stay opaque. */
+    int glass = 0;
+#ifndef S1_HOST_TEST
+    glass = s_photo_frame.painted;
+    s_photo_frame.cine = glass;
+#endif
+    uint32_t muted = glass ? 0xD4DFEDFFu : COL_TEXT_MUTED;
+    if (!glass) {
+        uint32_t clr[4];
+        int32_t clr_h = s_evf_half_y ? (vp_h / 2) : vp_h;
+        rgba8_to_f32v(COL_BG_DARK, clr);
+        FW_VG_SETFV(VG_CLEAR_COLOR, 4, clr);
+        FW_VG_CLEAR(0, surf_h - clr_h, vp_w, clr_h);
+    }
 
     int hi = (vp_h >= 900);
     /* Full-bleed edge-to-edge layout: zero wasted outer border margin */
@@ -556,17 +700,17 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
     uint8_t f_tab_i = hi ? 35u : 26u;
     uint8_t f_file  = hi ? 28u : 21u;
 
-    draw_rect(surf_h, px, py, pw, ph, COL_BG_PANEL, VG_FILL_PATH);
-    draw_rect(surf_h, px, py, pw, ph, COL_BORDER, VG_STROKE_PATH);
+    if (!glass) draw_rect(surf_h, px, py, pw, ph, COL_BG_PANEL, VG_FILL_PATH);
+    if (!glass) draw_rect(surf_h, px, py, pw, ph, COL_BORDER, VG_STROKE_PATH);
 
     /* Top Header: Centered Brand Cell + Flush Equal-Width Tabs */
     int32_t hdr_h = hi ? 112 : 82;
     int32_t ftr_h = hi ? 64 : 48;
     int32_t brand_w = hi ? 304 : 218;
-    draw_rect(surf_h, px + 1, py + 1, pw - 2, hdr_h - 1, COL_BG_HDR, VG_FILL_PATH);
-    draw_rect(surf_h, px, py + hdr_h - 1, pw, 1, COL_BORDER, VG_FILL_PATH);
+    if (!glass) draw_rect(surf_h, px + 1, py + 1, pw - 2, hdr_h - 1, COL_BG_HDR, VG_FILL_PATH);
+    draw_rect(surf_h, px, py + hdr_h - 1, pw, 1, glass ? 0x9098A370u : COL_BORDER, VG_FILL_PATH);
     draw_brand_mark_centered(surf_h, px, brand_w, py, hdr_h, f_brand);
-    draw_rect(surf_h, px + brand_w, py + 1, 1, hdr_h - 1, COL_BORDER, VG_FILL_PATH);
+    draw_rect(surf_h, px + brand_w, py + 1, 1, hdr_h - 1, glass ? 0x9098A370u : COL_BORDER, VG_FILL_PATH);
 
     /* Pure-ASCII English 4x10 Grid Text Input Modal */
     const char *txt_title = 0, *txt_buf = 0;
@@ -581,7 +725,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         draw_text(surf_h, px + brand_w + 24, py + (hdr_h - (int32_t)f_tab_a) / 2,
                   f_tab_a, COL_ORANGE, txt_title);
         draw_text_center(surf_h, px + pw - (hi ? 126 : 90), py + hdr_h / 2,
-                         f_sub, COL_TEXT_MUTED, "ASCII ONLY");
+                         f_sub, muted, "ASCII ONLY");
 
         /* Live text box (shortened on right for Aa case-toggle button) */
         int txt_lower = s1_ui_get_text_input_lower();
@@ -638,7 +782,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             }
         }
 
-        draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, hi, f_sub, f_file,
+        draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, glass, hi, f_sub, f_file,
                          COL_ORANGE, "INPUT",
                          "方向键:选字  SET:输入/OK  DISP:大小写  Fn1:退格  BACK:取消|Dir:Move  SET:Type  DISP:Case  BACK:Cancel",
                          s1_ui_get_tab_file(st->active_tab));
@@ -688,10 +832,10 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             int is_act = ((int32_t)idx == active_val);
             int32_t ry = list_y + (int32_t)r * row_h;
 
-            if (r > 0u)
+            if (r > 0u && !glass)
                 draw_rect(surf_h, lx + 18, ry, lw - 36, 1, COL_BORDER, VG_FILL_PATH);
             if (sel) {
-                draw_rect(surf_h, lx, ry + 1, lw, row_h - 2, COL_BG_ROW_SEL, VG_FILL_PATH);
+                draw_rect(surf_h, lx, ry + 1, lw, row_h - 2, glass ? COL_ORANGE : COL_BG_ROW_SEL, glass ? VG_STROKE_PATH : VG_FILL_PATH);
                 draw_rect(surf_h, lx, ry + 8, 5, row_h - 16, COL_ORANGE, VG_FILL_PATH);
             }
 
@@ -701,7 +845,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             idx_buf[0] = (char)('0' + (d / 10u) % 10u);
             idx_buf[1] = (char)('0' + (d % 10u));
             idx_buf[2] = '\0';
-            draw_text(surf_h, lx + 26, ty + 2, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, idx_buf);
+            draw_text(surf_h, lx + 26, ty + 2, f_sub, sel ? COL_ORANGE : muted, idx_buf);
 
             char lbuf[64];
             s1_ui_picker_label(picker, idx, lbuf, sizeof(lbuf));
@@ -711,7 +855,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             if (is_act) {
                 int32_t bw = hi ? 156 : 112;
                 int32_t bx = lx + lw - bw - 22;
-                draw_rect(surf_h, bx, ry + 12, bw, row_h - 24, COL_CYAN_TINT, VG_FILL_PATH);
+                if (!glass) draw_rect(surf_h, bx, ry + 12, bw, row_h - 24, COL_CYAN_TINT, VG_FILL_PATH);
                 draw_rect(surf_h, bx, ry + 12, bw, row_h - 24, COL_CYAN, VG_STROKE_PATH);
                 draw_text_center(surf_h, bx + bw / 2, ry + row_h / 2, f_sub, COL_CYAN, "当前|ACTIVE");
             }
@@ -720,7 +864,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         /* Vertical Scrollbar Rail when list > 7 items */
         if (pcnt > S1_UI_ROWS_PER_PAGE) {
             int32_t sx = px + pw - 16;
-            draw_rect(surf_h, sx, list_y + 4, 5, list_h - 8, COL_BORDER, VG_FILL_PATH);
+            draw_rect(surf_h, sx, list_y + 4, 5, list_h - 8, glass ? 0x9098A370u : COL_BORDER, VG_FILL_PATH);
             int32_t th = ((list_h - 8) * (int32_t)S1_UI_ROWS_PER_PAGE) / (int32_t)pcnt;
             if (th < 24) th = 24;
             int32_t ty_s = list_y + 4 + (((list_h - 8 - th) * (int32_t)win_start) / (int32_t)(pcnt - S1_UI_ROWS_PER_PAGE));
@@ -728,7 +872,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         }
 
         /* Picker Footer */
-        draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, hi, f_sub, f_file,
+        draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, glass, hi, f_sub, f_file,
                          COL_ORANGE, "LIST",
                          "上下:选择  SET:应用  BACK:取消|UP/DN:Select  SET:Apply  BACK:Cancel",
                          s1_ui_get_tab_file(st->active_tab));
@@ -752,19 +896,19 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             int active = (t == st->active_tab);
             if (active && tab_foc) {
                 /* Focused Tab style: flush full-height solid Movie Orange + centered white text */
-                draw_rect(surf_h, tx, py + 1, tab_w, hdr_h - 1, COL_ORANGE, VG_FILL_PATH);
+                draw_rect(surf_h, tx, py + 1, tab_w, glass ? 6 : hdr_h - 1, COL_ORANGE, VG_FILL_PATH);
                 draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2, f_tab_a, COL_WHITE, s1_ui_get_tab_title(t));
             } else if (active) {
                 /* Current Page Tab style: top orange accent bar + seamless body fill extending into list! */
-                draw_rect(surf_h, tx, py + 1, tab_w, hdr_h + 1, COL_BG_PANEL, VG_FILL_PATH);
+                if (!glass) draw_rect(surf_h, tx, py + 1, tab_w, hdr_h + 1, COL_BG_PANEL, VG_FILL_PATH);
                 draw_rect(surf_h, tx, py + 1, tab_w, 5, COL_ORANGE, VG_FILL_PATH);
-                draw_rect(surf_h, tx, py + 6, 1, hdr_h - 6, COL_BORDER, VG_FILL_PATH);
-                draw_rect(surf_h, tx + tab_w - 1, py + 6, 1, hdr_h - 6, COL_BORDER, VG_FILL_PATH);
+                draw_rect(surf_h, tx, py + 6, 1, hdr_h - 6, glass ? 0x9098A370u : COL_BORDER, VG_FILL_PATH);
+                draw_rect(surf_h, tx + tab_w - 1, py + 6, 1, hdr_h - 6, glass ? 0x9098A370u : COL_BORDER, VG_FILL_PATH);
                 draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2 + 2, f_tab_a, COL_WHITE, s1_ui_get_tab_title(t));
             } else {
                 /* Inactive Tab: flush header bg + right vertical hairline divider + centered muted text */
-                draw_rect(surf_h, tx + tab_w - 1, py + 1, 1, hdr_h - 1, COL_BORDER, VG_FILL_PATH);
-                draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2, f_tab_i, COL_TEXT_MUTED, s1_ui_get_tab_title(t));
+                draw_rect(surf_h, tx + tab_w - 1, py + 1, 1, hdr_h - 1, glass ? 0x9098A370u : COL_BORDER, VG_FILL_PATH);
+                draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2, f_tab_i, muted, s1_ui_get_tab_title(t));
             }
             tx += tab_w;
         }
@@ -794,18 +938,18 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         int32_t ry = list_y + (int32_t)r * row_h;
 
         /* Single thin hairline separator between items */
-        if (r > 0u)
+        if (r > 0u && !glass)
             draw_rect(surf_h, lx + 18, ry, lw - 36, 1, COL_BORDER, VG_FILL_PATH);
 
         if (sel) {
-            draw_rect(surf_h, lx, ry + 1, lw, row_h - 2, COL_BG_ROW_SEL, VG_FILL_PATH);
+            draw_rect(surf_h, lx, ry + 1, lw, row_h - 2, glass ? COL_ORANGE : COL_BG_ROW_SEL, glass ? VG_STROKE_PATH : VG_FILL_PATH);
             draw_rect(surf_h, lx, ry + 8, 5, row_h - 16, COL_ORANGE, VG_FILL_PATH);
         }
 
         int32_t ty = ry + (row_h - (int32_t)f_main) / 2;
         int32_t ty_sub = ry + (row_h - (int32_t)f_sub) / 2;
         draw_text(surf_h, lx + 26, ty, f_main,
-                  (it->type == S1_UI_INFO) ? COL_TEXT_MUTED : (sel ? COL_WHITE : COL_TEXT_DIM),
+                  (it->type == S1_UI_INFO) ? muted : (sel ? COL_WHITE : COL_TEXT_DIM),
                   it->label);
 
         /* Right-aligned value widget */
@@ -819,21 +963,21 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             int on = (*it->u.toggle.val != 0);
             int32_t bw = hi ? 170 : 120;
             int32_t bx = lx + lw - bw - 24;
-            draw_rect(surf_h, bx, ry + 11, bw, row_h - 22, on ? COL_CYAN_TINT : COL_BG_DARK, VG_FILL_PATH);
+            if (!glass) draw_rect(surf_h, bx, ry + 11, bw, row_h - 22, on ? COL_CYAN_TINT : COL_BG_DARK, VG_FILL_PATH);
             draw_rect(surf_h, bx, ry + 11, bw, row_h - 22, on ? COL_CYAN : COL_BORDER, VG_STROKE_PATH);
-            draw_text_center(surf_h, bx + bw / 2, ry + row_h / 2, f_sub, on ? COL_CYAN : COL_TEXT_MUTED, on ? "ON" : "OFF");
+            draw_text_center(surf_h, bx + bw / 2, ry + row_h / 2, f_sub, on ? COL_CYAN : muted, on ? "开启|ON" : "关闭|OFF");
         } else if (it->type == S1_UI_ENUM && it->u.enm.val && it->u.enm.opts && it->u.enm.count > 0u) {
             int32_t vi = *it->u.enm.val;
             if (vi < 0 || vi >= (int32_t)it->u.enm.count) vi = 0;
             if (it->u.enm.count > 2u) {
                 fit_cell_text(it->u.enm.opts[vi], fit_v, sizeof(fit_v), (lx + lw - 52) - vx, f_sub);
                 draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, fit_v);
-                draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, ">");
+                draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : muted, ">");
             } else {
                 int32_t ind_x = lx + lw - (hi ? 58 : 48);
                 fit_cell_text(it->u.enm.opts[vi], fit_v, sizeof(fit_v), (ind_x - 10) - vx, f_sub);
                 draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, fit_v);
-                draw_text(surf_h, ind_x, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, "<>");
+                draw_text(surf_h, ind_x, ty_sub, f_sub, sel ? COL_ORANGE : muted, "<>");
             }
         } else if (it->type == S1_UI_PICKER && it->u.picker.val) {
             uint16_t pcnt = s1_ui_picker_count(it);
@@ -842,7 +986,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             s1_ui_picker_label(it, (uint16_t)vi, vbuf, sizeof(vbuf));
             fit_cell_text(vbuf, fit_v, sizeof(fit_v), (lx + lw - 52) - vx, f_sub);
             draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, fit_v);
-            draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, ">");
+            draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : muted, ">");
         } else if (it->type == S1_UI_INT && it->u.num.val) {
             int32_t bar_w = hi ? 224 : 150;
             int32_t bar_x = vx - (hi ? 20 : 10);
@@ -851,7 +995,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             int32_t fill = (span > 0) ? (((*it->u.num.val - it->u.num.min) * bar_w) / span) : 0;
             if (fill < 0) fill = 0;
             if (fill > bar_w) fill = bar_w;
-            draw_rect(surf_h, bar_x, bar_y - 3, bar_w, 6, COL_BORDER, VG_FILL_PATH);
+            draw_rect(surf_h, bar_x, bar_y - 3, bar_w, 6, glass ? 0x9098A370u : COL_BORDER, VG_FILL_PATH);
             draw_rect(surf_h, bar_x, bar_y - 3, fill, 6, COL_CYAN, VG_FILL_PATH);
             draw_rect(surf_h, bar_x + fill - 5, bar_y - 13, 10, 26, sel ? COL_ORANGE : COL_WHITE, VG_FILL_PATH);
             fmt_int_item(it, vbuf, sizeof(vbuf));
@@ -861,15 +1005,15 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             int32_t bw = hi ? 216 : 148;
             int32_t bx = lx + lw - bw - 24;
             draw_rect(surf_h, bx, ry + 11, bw, row_h - 22,
-                      cfm ? COL_RED : (sel ? COL_ORANGE : COL_BG_HDR), VG_FILL_PATH);
+                      cfm ? COL_RED : (sel ? COL_ORANGE : glass ? muted : COL_BG_HDR), glass && !cfm ? VG_STROKE_PATH : VG_FILL_PATH);
             draw_text_center(surf_h, bx + bw / 2, ry + row_h / 2, f_sub,
-                             cfm ? COL_WHITE : (sel ? COL_BLACK : COL_TEXT_DIM),
+                             cfm ? COL_WHITE : (sel && !glass ? COL_BLACK : COL_TEXT_DIM),
                              cfm ? "确认|CONFIRM" : (it->u.action.btn_text ? it->u.action.btn_text : "RUN"));
         } else if (it->type == S1_UI_SUBPAGE) {
             if (it->u.subpage.fmt_summary) it->u.subpage.fmt_summary(vbuf, sizeof(vbuf));
             fit_cell_text(vbuf[0] ? vbuf : "SUB", fit_v, sizeof(fit_v), (lx + lw - 52) - vx, f_sub);
-            draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, fit_v);
-            draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, ">");
+            draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : muted, fit_v);
+            draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : muted, ">");
         } else if (it->type == S1_UI_INFO) {
             if (it->u.info.fmt_value) it->u.info.fmt_value(vbuf, sizeof(vbuf));
             int32_t lbl_end = lx + 26 + estimate_text_px(it->label, f_main) + (hi ? 36 : 24);
@@ -894,7 +1038,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         ? "上下:选择  左右:调值  SET:展开  BACK:返回|UP/DN:Item  L/R:Val  SET:Open  BACK:Back"
         : (tab_foc ? "左右:切Tab  下/SET:进列表  BACK:退|L/R:Switch Tab  DN/SET:Items  BACK:Exit"
                    : "上到顶:切Tab  左右:调值  SET:展开  BACK:退|UP:Tabs  L/R:Val  SET:Open  BACK:Exit");
-    draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, hi, f_sub, f_file,
+    draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, glass, hi, f_sub, f_file,
                      ftr_col, ftr_tag, ftr_hint, s1_ui_get_tab_file(st->active_tab));
 }
 
@@ -1039,10 +1183,10 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
         int32_t bx = mx + R2_SIDE_PAD, bw = R2_PILL_W;
         draw_rect(surf_h, bx, r2_y + 10, bw, r2_h - 20, !on ? pill_act_bg : COL_BG_DARK, VG_FILL_PATH);
         draw_rect(surf_h, bx, r2_y + 10, bw, r2_h - 20, !on ? pill_act_bd : COL_BORDER, VG_STROKE_PATH);
-        draw_text_center(surf_h, bx + bw / 2, r2_y + r2_h / 2, f_sub, !on ? pill_act_tc : COL_TEXT_MUTED, "OFF 关闭|OFF");
+        draw_text_center(surf_h, bx + bw / 2, r2_y + r2_h / 2, f_sub, !on ? pill_act_tc : COL_TEXT_MUTED, "关闭|OFF");
         draw_rect(surf_h, bx + bw + R2_PILL_GAP, r2_y + 10, bw, r2_h - 20, on ? pill_act_bg : COL_BG_DARK, VG_FILL_PATH);
         draw_rect(surf_h, bx + bw + R2_PILL_GAP, r2_y + 10, bw, r2_h - 20, on ? pill_act_bd : COL_BORDER, VG_STROKE_PATH);
-        draw_text_center(surf_h, bx + bw + R2_PILL_GAP + bw / 2, r2_y + r2_h / 2, f_sub, on ? pill_act_tc : COL_TEXT_MUTED, "ON 开启|ON");
+        draw_text_center(surf_h, bx + bw + R2_PILL_GAP + bw / 2, r2_y + r2_h / 2, f_sub, on ? pill_act_tc : COL_TEXT_MUTED, "开启|ON");
         draw_text(surf_h, mx + fw - (hi ? 180 : 135), ty2, f_sub, on ? COL_CYAN : COL_TEXT_MUTED, on ? "ACTIVE" : "BYPASS");
     } else if ((act->type == S1_UI_ENUM && act->u.enm.val && act->u.enm.opts && act->u.enm.count > 0u) ||
                (act->type == S1_UI_PICKER && act->u.picker.val)) {
@@ -1461,6 +1605,10 @@ static void render_lv_monitor_bar(int32_t surf_h, int32_t vp_w, int32_t vp_h,
 }
 
 static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
+#ifndef S1_HOST_TEST
+    photo_idle_expire();
+    uint32_t warm = __atomic_load_n(&s_photo_warm, __ATOMIC_ACQUIRE);
+#endif
     const S1UiRuntimeState *st = s1_ui_get_state();
     S1UiLvHudBox lv_hud;
     S1UiLvGuides lv_guides;
@@ -1472,9 +1620,16 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
                      ? s1_ui_query_lv_monitor_bar(&lv_mon) : 0;
     int has_hud    = (st && st->mode == S1_UI_MODE_CLOSED && !has_prog)
                      ? s1_ui_query_lv_hud(&lv_hud) : 0;
-    if (!st || (st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_toast(0) &&
-                !has_prog && !has_hud && !has_guides && !has_mon))
+    int overlay = st && (st->mode != S1_UI_MODE_CLOSED || s1_ui_get_toast(0) ||
+                         has_prog || has_hud || has_guides || has_mon);
+    if (!overlay) {
+#ifdef S1_HOST_TEST
         return;
+#else
+        if (!warm && (!__atomic_load_n(&s_photo_owned, __ATOMIC_ACQUIRE) ||
+                      __atomic_load_n(&s_photo_parked, __ATOMIC_ACQUIRE))) return;
+#endif
+    }
     if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u)
         return;
 
@@ -1488,6 +1643,11 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
         !FW_EGL_QUERY_SURF(dpy, surf, EGL_HEIGHT, &surf_h) ||
         surf_w < 320 || surf_h < 240)
         goto done;
+#ifndef S1_HOST_TEST
+    photo_collect(dpy, cur_ctx);
+    if (warm && photo_rear_surface(surf, surf_w, surf_h)) photo_warm_swap(warm, dpy, cur_ctx);
+    if (!overlay) goto done;
+#endif
     s_last_surf_w = surf_w;
     s_last_surf_h = surf_h;
 
@@ -1537,12 +1697,19 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     int32_t vp_w = surf_w;
     int32_t vp_h = surf_h;
     uint8_t half_y = 0u;
-    int matched_desc = 0;
-
+    int matched_desc = 0, rear_pending = 0;
+    uint32_t output_mode = 0xffffffffu;
     if (UI_WORD(S1_DOMAIN_PB1_BASE) == S1_DOMAIN_PB1_MAGIC) {
+        output_mode = UI_WORD(S1_PB1_GUI_OUT_MODE_VA);
         for (uint32_t k = 0u; k < 2u; ++k) {
             uint32_t desc = S1_PB1_OSD_DESC_VA + k * S1_PB1_OSD_DESC_STRIDE;
             uint32_t srec_va = UI_WORD(desc + 0x2Cu);
+            /* PB1 can publish the rear dimensions before the surface
+             * record. Require its own 1:1 LCD rectangle and active output,
+             * in addition to the current EGL draw surface and size gates. */
+            if (!srec_va && !output_mode && UI_WORD(desc + 0x18u) == 1024u &&
+                UI_WORD(desc + 0x1cu) == 682u && UI_WORD(desc + 0x0cu) == F32_1_0)
+                rear_pending = 1;
             if (srec_va >= 0x04790000u && srec_va < 0x05000000u && (srec_va & 3u) == 0u) {
                 uint32_t rec_surf = UI_WORD(srec_va + 4u);
                 if (rec_surf == surf) {
@@ -1563,7 +1730,7 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
             }
         }
         if (!matched_desc && surf_w == 1600 && surf_h == 1200) {
-            uint32_t gmode = UI_WORD(S1_PB1_GUI_OUT_MODE_VA);
+            uint32_t gmode = output_mode;
             if (gmode == 1u) {
                 vp_w = 1600; vp_h = 1200; half_y = 0u;
             } else if (gmode == 12u) {
@@ -1591,6 +1758,9 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
         vp_h = 640;
     }
     s_evf_half_y = half_y;
+#ifdef S1_HOST_TEST
+    (void)rear_pending;  /* Host draws a panel without an EGL image. */
+#endif
     s_last_vp_w  = vp_w;
     s_last_vp_h  = vp_h;
     load_base_path_matrix(surf_h);
@@ -1598,9 +1768,27 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     if (has_prog) {
         render_progress_modal(surf_h, vp_w, vp_h);
     } else {
-        const S1UiSkinOps *skin = ui_layout_skin();
+        const S1UiSkinOps *skin = ui_active_skin();
         if (st->mode == S1_UI_MODE_MENU) {
+#ifndef S1_HOST_TEST
+            s_photo_frame.painted = s_photo_frame.cine = 0;
+            s_photo_frame.shade = skin && ui_background_style() == S1_BG_SHADE;
+            int route = matched_desc ? 1 : rear_pending ? 2 : 0;
+            int y0 = skin ? photo_lcd_origin(route, half_y, output_mode,
+                                             surf_w, surf_h, vp_w, vp_h) : -1;
+            if (skin) photo_route(route, output_mode, surf_w, surf_h, vp_w, vp_h);
+            if (y0 >= 0) {
+                s_photo_frame.dpy = dpy;
+                s_photo_frame.ctx = cur_ctx;
+                s_photo_frame.y0 = y0;
+                s_photo_frame.allowed = 1;
+            }
+#endif
             if (!skin || !skin->render_menu(&s_draw)) render_menu_panel(surf_h, vp_w, vp_h, st);
+#ifndef S1_HOST_TEST
+            s_photo_frame.allowed = 0;
+            s_photo_frame.painted = s_photo_frame.cine = 0;
+#endif
         } else {
             /* Guides render underneath Quick Float (instant live preview!) and Trap Focus HUD */
             if (has_guides) render_lv_guides(surf_h, vp_w, vp_h, &lv_guides);
@@ -1657,7 +1845,11 @@ static uint32_t hook_swap_alt(uint32_t dpy, uint32_t surf) {
 static uint32_t hook_egl_term(uint32_t dpy) {
     s_egl_epoch++;
     reset_gpu_handles();
-    return s_next_egl_term(dpy);
+    uint32_t rc = s_next_egl_term(dpy);
+#ifndef S1_HOST_TEST
+    if (rc) photo_context_lost(dpy, 0u);
+#endif
+    return rc;
 }
 
 static uint32_t hook_egl_dctx0(uint32_t dpy, uint32_t ctx) {
@@ -1665,7 +1857,11 @@ static uint32_t hook_egl_dctx0(uint32_t dpy, uint32_t ctx) {
         s_egl_epoch++;
         reset_gpu_handles();
     }
-    return s_next_egl_dctx0(dpy, ctx);
+    uint32_t rc = s_next_egl_dctx0(dpy, ctx);
+#ifndef S1_HOST_TEST
+    if (rc && ctx) photo_context_lost(dpy, ctx);
+#endif
+    return rc;
 }
 
 static uint32_t hook_egl_dctx1(uint32_t dpy, uint32_t ctx) {
@@ -1673,7 +1869,11 @@ static uint32_t hook_egl_dctx1(uint32_t dpy, uint32_t ctx) {
         s_egl_epoch++;
         reset_gpu_handles();
     }
-    return s_next_egl_dctx1(dpy, ctx);
+    uint32_t rc = s_next_egl_dctx1(dpy, ctx);
+#ifndef S1_HOST_TEST
+    if (rc && ctx) photo_context_lost(dpy, ctx);
+#endif
+    return rc;
 }
 
 int s1_ui_render_init(void) {

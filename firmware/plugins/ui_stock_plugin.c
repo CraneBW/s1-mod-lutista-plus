@@ -1,11 +1,13 @@
 /* UI_STOCK.S1P: MC892 V2.40 three-tier menu and Live View quick bar.
- * Only skin-local navigation, touch capture and palette reside in this slot. */
+ * Skin-local navigation, touch capture, palette and optional menu wallpaper. */
 #include <stddef.h>
 #include "s1_ui_skin_abi.h"
 #include "s1_ui_layout.h"
 
 #define STOCK_SLOT 6
 static const S1UiSkinHost *host;
+static const S1UiAppearance *appearance;
+static unsigned cine;
 static const S1UiSkinDraw *paint;
 static uint8_t s_focus, s_group[S1_UI_MAX_PLUGINS + 1], s_help;
 static const S1UiItem *s_anchor[S1_UI_MAX_PLUGINS + 1];
@@ -13,6 +15,13 @@ static const S1UiItem *parents[S1_UI_NAV_DEPTH], *children[S1_UI_NAV_DEPTH];
 static uint16_t s_picker_count;
 static int stock_area, stock_active, stock_dragged, stock_last_y;
 static const S1UiItem *s_slider;
+
+#include "ui_stock_wallpaper.h"
+
+static int photo_light(int x, int y, int w) {
+    return host->struct_size >= offsetof(S1UiSkinHost, menu_light) + sizeof(host->menu_light) &&
+           host->menu_light && host->menu_light(x, y, w);
+}
 
 static int has_menu_path(void) {
     return host->struct_size >= offsetof(S1UiSkinHost, menu_path) + sizeof(host->menu_path) &&
@@ -51,7 +60,7 @@ static const char *ui_group_title(uint8_t id) {
                                         "预设|Presets", "胶片|Film Sim",   "输出|Output",
                                         "目录与状态|Catalog & Status",
                                         "视频|Video",   "卡槽|Card Slots", "帘幕|Curtain",
-                                        "对焦|Focus",   "构图|Guides",     "曝光|EI",
+                                        "对焦/拍摄|Focus / Shoot", "构图|Guides", "曝光|Exposure",
                                         "伪色|False Color", "导出|Export", "配置|Configuration",
                                         "系统|System",  "快捷|Quick Bar"};
     return names[id];
@@ -388,6 +397,7 @@ static void picker_key(uint16_t k) {
 }
 
 static int stock_key(uint16_t k) {
+    if (cine) return S1_SKIN_DELEGATE;
     int center = k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER;
     if (stock_active) reset_touch();
     if (host->state->mode == S1_UI_MODE_FLOAT) {
@@ -426,7 +436,11 @@ static void restore_group(uint8_t tab, unsigned cursor) {
 }
 
 static void stock_mode(uint8_t mode) {
+    /* Never change geometry while handling the previous layout's event. */
+    cine = appearance && appearance->cine;
+    wall_mode(!appearance || appearance->background[cine] ? mode : S1_UI_MODE_CLOSED);
     reset_touch();
+    if (cine) return;
     if (mode == S1_UI_MODE_MENU) {
         uint8_t tab = host->state->active_tab, depth = host->state->nav_depth;
         if (!has_menu_path()) {
@@ -602,6 +616,7 @@ static void touch_quick(int area, int x, int y, int dir, int down) {
 }
 
 static int stock_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t state2) {
+    if (cine) return -1;
     (void)state2;
     int menu = host->state->mode == S1_UI_MODE_MENU;
     /* Draw scales from LCD space; invert the normalized touch directly. */
@@ -876,10 +891,11 @@ static void slider(const S1UiItem *it, int x, int y, int width, uint32_t color, 
 
 static void choice(const S1UiItem *it, int idx, char *out, unsigned cap) {
     if (it->type == S1_UI_TOGGLE) {
-        out[0] = 'O';
-        out[1] = idx ? 'N' : 'F';
-        out[2] = idx ? 0 : 'F';
-        out[3] = 0;
+        const char *text = idx ? "开启|ON" : "关闭|OFF";
+        if (!cap) return;
+        unsigned i = 0;
+        while (i + 1 < cap && text[i]) { out[i] = text[i]; ++i; }
+        out[i] = 0;
     } else
         host->choice(it, idx, out, cap);
 }
@@ -914,6 +930,12 @@ static void menu_text(int x, int cy, int width, int size, uint32_t color, const 
     int units = menu_units(s);
     if (!units) return;
     if (size * units > width * 100) size = width * 100 / units;
+    int w = size * units / 100;
+    if (photo_light(center ? x + (width - w)/2 : x, cy, w)) {
+        if (color == MENU_TEXT) color = 0x071221FFu;
+        else if (color == MENU_FOCUS) color = 0x8B3004FFu;
+        else if (color == 0xA0A0A0FFu) color = 0x374354FFu;
+    }
     paint->text(x, cy, width, size, color, s, center);
 }
 
@@ -989,7 +1011,8 @@ static void keyboard(int tab, const char *title, const char *text, int row, int 
     paint->clip_text(782, 656, 222, 17, MUTED, host->tab_file(tab), 1);
 }
 
-static void rails(const UiMenu *m, const S1UiRuntimeState *st) {
+static void rails(const UiMenu *m, const S1UiRuntimeState *st, int daylight) {
+    uint32_t muted = daylight ? 0xC0CAD6FFu : MENU_MUTED;
     int tab = st->active_tab, total = st->plugin_count + 1;
     int first = ui_first(tab, total, UI_TABS);
     MenuColor category = module_color[ui_module(tab)];
@@ -1001,13 +1024,16 @@ static void rails(const UiMenu *m, const S1UiRuntimeState *st) {
     paint->rect(UI_X, gap.top, 6, gap.end - gap.top, edge);
     paint->rect(UI_X, gap.end, UI_SEAM - UI_X, 5, edge);
     paint->rect(UI_SEAM - 6, gap.end + 5, 6, UI_H - gap.end - 5, edge);
-    for (int i = 0; i < UI_TABS && first + i < total; ++i)
-        module_icon(ui_module(first + i), (ui_tabs[i].top + ui_tabs[i].end) / 2,
-                    first + i == tab ? category.icon : MENU_MUTED);
+    for (int i = 0; i < UI_TABS && first + i < total; ++i) {
+        int y = (ui_tabs[i].top + ui_tabs[i].end) / 2;
+        uint32_t icon = daylight && photo_light(36, y, 72) ? 0x102135FFu : muted;
+        module_icon(ui_module(first + i), y, first + i == tab ? category.icon : icon);
+    }
 
     for (int i = 0; i < m->group_count; ++i) {
         UiBand band = ui_groups[i];
-        uint32_t c = MENU_MUTED, bg = MENU_BG;
+        int bright = daylight && photo_light(UI_GROUP_X, (band.top+band.end)/2, UI_GROUP_W);
+        uint32_t c = bright ? 0x102135FFu : muted, bg = bright ? 0xF2F5F9FFu : MENU_BG;
         if (i == m->group) {
             if (m->focus == UI_GROUP) {
                 bg = MENU_FOCUS;
@@ -1025,13 +1051,22 @@ static void rails(const UiMenu *m, const S1UiRuntimeState *st) {
 }
 
 /* The preview cursor changes only the ink; item focus inverts the entire row. */
-static uint32_t row_ink(int row, int current, int focused, int disabled) {
+static uint32_t row_ink(int row, int current, int focused, int disabled, int photo) {
     int solid = current && focused;
     uint32_t bg = row % 2 ? MENU_ALT : MENU_BG;
+    if (photo == WALL_DAYLIGHT) {
+        bg = MENU_BG; /* No paint under idle labels. */
+    } else if (photo) {
+        if (disabled) bg = 0x111111A0u;
+        else if (bg == MENU_ALT) bg = 0x11111154u;
+    }
     if (solid) bg = disabled ? 0x332304FFu : MENU_FOCUS;
-    if (bg != MENU_BG)
-        paint->rect(UI_LIST, ui_rows[row], UI_END - UI_LIST, ui_rows[row + 1] - ui_rows[row], bg);
-    if (disabled) return solid ? 0x828282FFu : MENU_DIM;
+    if (bg != MENU_BG) {
+        int left = photo == WALL_DAYLIGHT ? UI_PARAMS + 6 : UI_LIST;
+        int right = photo == WALL_DAYLIGHT ? UI_W : UI_END;
+        paint->rect(left, ui_rows[row], right - left, ui_rows[row + 1] - ui_rows[row], bg);
+    }
+    if (disabled) return solid ? 0x828282FFu : photo ? 0xA0A0A0FFu : MENU_DIM;
     return solid ? MENU_BG : current ? MENU_FOCUS : MENU_TEXT;
 }
 
@@ -1127,11 +1162,24 @@ static void quick_options(const S1UiItem *it) {
     divider_scroll(x + w + 5, UI_CHOICES + 4, UI_CHOICE_H * UI_VISIBLE - 8, first, UI_VISIBLE, count);
 }
 
+/* A single optional tint above the texture and below all controls.
+ * No extra fill is issued for a clear photo, even on the first frame. */
+static int menu_background(const S1UiSkinDraw *draw) {
+    int style = appearance ? appearance->background[cine] : S1_BG_CLEAR;
+    if (!style) return 0;
+    int photo = wall_draw_photo();
+    if (photo == WALL_DAYLIGHT && style == S1_BG_SHADE)
+        draw->rect(0, 0, UI_W, UI_H, 0x06132790u);
+    return photo;
+}
+
 static void stock_menu(const S1UiRuntimeState *st) {
     const char *title, *text;
     uint8_t row, col;
     int typing = host->text_input(&title, &text, 0, &row, &col);
-    paint->clear(typing ? 0x101216FFu : MENU_BG);
+    int photo = typing ? 0 : menu_background(paint);
+    if (typing || (!photo && ((appearance && !appearance->background[cine]) || !wall_draw(paint))))
+        paint->clear(typing ? 0x101216FFu : MENU_BG);
     if (typing) {
         keyboard(st->active_tab, title, text, row, col);
         return;
@@ -1142,16 +1190,17 @@ static void stock_menu(const S1UiRuntimeState *st) {
     const S1UiItem *picker = host->picker(&cursor);
     int count = picker ? ui_choices(picker) : m.group_count;
     menu_header(&m, st->active_tab, picker, count ? 1 + (picker ? cursor : m.group) : 0, count);
-    rails(&m, st);
+    rails(&m, st, photo == WALL_DAYLIGHT);
     int n = picker ? count : m.count;
     int pos = picker ? cursor : m.row;
     int first = ui_first(pos, n, UI_ROWS);
     for (int i = 0; i < UI_ROWS; ++i) {
         int idx = first + i;
+        if (photo == WALL_DAYLIGHT && idx >= n) break;
         int cy = (ui_rows[i] + ui_rows[i + 1]) / 2;
         const S1UiItem *it = !picker && idx < n ? m.items[idx] : 0;
         uint32_t fg = row_ink(i, idx < n && idx == pos, m.focus == UI_ITEM,
-                              it && (it->flags & S1_UI_FLAG_DISABLED));
+                             it && (it->flags & S1_UI_FLAG_DISABLED), photo);
         if (it) parameter(it, cy, fg);
         else if (picker && idx < n) menu_option(picker, idx, cy, fg);
     }
@@ -1251,6 +1300,10 @@ static int draw_ready(const S1UiSkinDraw *d) {
 }
 
 static int render_stock_menu(const S1UiSkinDraw *draw) {
+    if (cine) {
+        if (!typing_now() && draw_ready(draw)) (void)menu_background(draw);
+        return 0; /* The built-in renderer owns the entire foreground. */
+    }
     if (!draw_ready(draw)) return 0;
     paint = draw;
     stock_menu(host->state);
@@ -1259,6 +1312,7 @@ static int render_stock_menu(const S1UiSkinDraw *draw) {
 }
 
 static int render_stock_bar(const S1UiSkinDraw *draw) {
+    if (cine) return 0;
     if (!draw_ready(draw)) return 0;
     paint = draw;
     render_quick_bar(host->state);
@@ -1292,6 +1346,9 @@ int plugin_init(const S1SdkApi *api) {
     host = h;
     int rc = sdk->ui_register_skin(STOCK_SLOT, &stock_ops);
     if (!rc) {
+        appearance = h->struct_size >= offsetof(S1UiSkinHost, bind_appearance) +
+                     sizeof(h->bind_appearance) && h->bind_appearance ? h->bind_appearance() : 0;
+        wall_init(api);
         s_focus = UI_MODULE;
         for (unsigned i = 0; i <= S1_UI_MAX_PLUGINS; ++i) {
             s_group[i] = 0;

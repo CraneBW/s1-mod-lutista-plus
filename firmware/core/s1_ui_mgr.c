@@ -152,35 +152,50 @@ static uint32_t         s_last_tick = 0u;
  * slot loader; a frame acquires a single snapshot before calling the skin. */
 static S1UiSkinOps s_skin_ops;
 static int32_t s_skin_owner = -1;
-/* Registration and the active layout have different lifetimes.
- * Latch the renderer and its input handlers together on the next open. */
-static int32_t s_layout_cine;
-static uint8_t s_cine_session;
-static uint8_t s_stock_registered;
+static uint32_t s_skin_options;
+static S1UiAppearance s_appearance;
+static int32_t s_background_option;
+static unsigned s_cine_session;
 
-static uint16_t core_item_count(void) {
-    return __atomic_load_n(&s_stock_registered, __ATOMIC_ACQUIRE) ? 6u : 5u;
+int ui_background_style(void) {
+    return __atomic_load_n(&s_skin_options, __ATOMIC_ACQUIRE)
+         ? s_appearance.background[s_cine_session] : S1_BG_OFF;
 }
 
+static const S1UiAppearance *ui_bind_appearance(void) {
+    if (s_loading_slot != 6 || s_loading_slot != __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE))
+        return 0;
+    int32_t flags = -1;
+    if (s_core_kv >= 0) (void)s1_kv_get_i32(s_core_kv, "_ui_look", &flags);
+    if (flags < 0 || flags > 31 || ((flags >> 1) & 3) > S1_BG_SHADE ||
+        (flags >> 3) > S1_BG_SHADE)
+        flags = (S1_BG_CLEAR << 1) | (S1_BG_SHADE << 3);
+    s_appearance.cine = flags & 1;
+    s_appearance.background[0] = (flags >> 1) & 3;
+    s_appearance.background[1] = flags >> 3;
+    s_cine_session = s_appearance.cine;
+    s_background_option = s_appearance.background[s_cine_session];
+    __atomic_store_n(&s_skin_options, 1u, __ATOMIC_RELEASE);
+    return &s_appearance;
+}
+
+static uint16_t core_item_count(void) {
+    if (!__atomic_load_n(&s_skin_options, __ATOMIC_ACQUIRE)) return 5u;
+    return 7u;
+}
 static uint32_t s_skin_image_size;
 /* Consume only the repeat/release following a SET close. */
 static uint16_t s_set_tail;
 static uint8_t s_save_pending, s_save_queued, s_save_full_seen;
 static uint32_t s_save_epoch;
 static void ui_close(int from_shutter);
-static int ui_flush_all_kv(void);
+static int ui_flush_all_kv(int explicit_save);
 static int shutter_held(void);
 
 void ui_skin_set_image_size(uint32_t bytes) { s_skin_image_size = bytes; }
 
 const S1UiSkinOps *ui_active_skin(void) {
     return __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE) >= 0 ? &s_skin_ops : 0;
-}
-
-/* A registered plugin remains discoverable when the built-in layout
- * handles menu rendering, keys and touch for this session. */
-const S1UiSkinOps *ui_layout_skin(void) {
-    return __atomic_load_n(&s_cine_session, __ATOMIC_ACQUIRE) ? 0 : ui_active_skin();
 }
 
 #ifndef S1_HOST_TEST
@@ -216,14 +231,6 @@ int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
         !skin_code((uintptr_t)ops->menu_touch_hit) || !skin_code((uintptr_t)ops->quick_bar_touch_hit))
         return -2;
 #endif
-    int stock = owner_slot == 6 && len == sizeof("UI_STOCK") - 1u;
-    for (unsigned i = 0; stock && i < len; ++i)
-        if (ops->skin_name[i] != "UI_STOCK"[i]) stock = 0;
-    int32_t flags = 0;
-    if (stock && s_core_kv >= 0) (void)s1_kv_get_i32(s_core_kv, "_ui_look", &flags);
-    s_layout_cine = (flags >= 0 && flags <= 31) ? (flags & 1) : 0;
-    __atomic_store_n(&s_stock_registered, (uint8_t)stock, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_cine_session, (uint8_t)s_layout_cine, __ATOMIC_RELEASE);
     s_skin_ops = *ops;
     __atomic_store_n(&s_skin_owner, owner_slot, __ATOMIC_RELEASE);
     return 0;
@@ -231,10 +238,20 @@ int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
 
 void ui_unregister_skin(int32_t owner_slot) {
     if (owner_slot < 0 || owner_slot != __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE)) return;
+    if (s_core_cursor >= 5u) {
+        s_core_cursor = 0;
+        if (s_ui.active_tab == s_ui.plugin_count && !s_ui.nav_depth) {
+            s_picker_item = 0;
+            s_picker_cursor = 0;
+            s_tab_focus = 1;
+        }
+    }
+    __atomic_store_n(&s_skin_options, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s_skin_owner, -1, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_stock_registered, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_cine_session, 0u, __ATOMIC_RELEASE);
-    s_layout_cine = 0;
+#ifndef S1_HOST_TEST
+    s1_ui_menu_photo_cache(S1_PHOTO_CANCEL, 0);
+    s1_ui_menu_photo_session(0);
+#endif
     ui_reset_touch_state();
     s_ui.dirty = 1;
 }
@@ -244,9 +261,11 @@ void ui_skin_shutdown(void) {
 }
 
 static void skin_mode_changed(void) {
-    if (s_ui.mode != S1_UI_MODE_CLOSED)
-        __atomic_store_n(&s_cine_session, (uint8_t)!!s_layout_cine, __ATOMIC_RELEASE);
-    const S1UiSkinOps *ops = ui_layout_skin();
+    const S1UiSkinOps *ops = ui_active_skin();
+    if (ops) s_cine_session = !!s_appearance.cine;
+#ifndef S1_HOST_TEST
+    if (ops) s1_ui_menu_photo_session(s_ui.mode == S1_UI_MODE_MENU);
+#endif
     if (ops && ops->mode_changed) ops->mode_changed(s_ui.mode);
 }
 
@@ -257,23 +276,41 @@ static void fmt_core_tick(char *buf, uint32_t cap);
 static int  act_core_save(void *ctx);
 static void on_global_float_chg(int32_t v);
 
+static void save_appearance(int reopen) {
+    int flags = s_appearance.cine | (s_appearance.background[0] << 1) |
+                (s_appearance.background[1] << 3);
+    if (s_core_kv < 0 || s1_kv_set_i32(s_core_kv, "_ui_look", flags) != S1_KV_OK)
+        s1_ui_show_toast("仅本次有效|Session only", S1_UI_TOAST_WARN);
+    else if (reopen)
+        s1_ui_show_toast("重开菜单生效|Reopen menu to apply", S1_UI_TOAST_INFO);
+}
+
+static void appearance_changed(int32_t value) {
+    s_background_option = s_appearance.background[value != 0];
+    save_appearance(1);
+}
+
+static void background_changed(int32_t value) {
+    int idx = !!s_appearance.cine;
+    int reenter = idx != (int)s_cine_session || s_appearance.background[idx] == S1_BG_OFF;
+    if ((uint32_t)value > S1_BG_SHADE) return;
+    s_appearance.background[idx] = value;
+#ifndef S1_HOST_TEST
+    if (value == S1_BG_OFF && idx == (int)s_cine_session)
+        s1_ui_menu_photo_cache(S1_PHOTO_CANCEL, 0);
+#endif
+    save_appearance(reenter);
+}
+
+static const char *const ui_background_choices[] = {
+    "关闭|Off", "全透|Clear", "轻遮罩|Soft tint"
+};
+
 static const char *const ui_layout_choices[] = {
     "原厂风格|Stock style", "默认布局|Cine Rail"
 };
 
-static void layout_changed(int32_t value) {
-    int32_t flags = 0;
-    if (s_core_kv >= 0) (void)s1_kv_get_i32(s_core_kv, "_ui_look", &flags);
-    if (flags < 0 || flags > 31) flags = 0;
-    s_layout_cine = !!value;
-    /* Preserve any other layout preferences stored by a newer version. */
-    if (s_core_kv < 0 || s1_kv_set_i32(s_core_kv, "_ui_look", (flags & ~1) | s_layout_cine) != S1_KV_OK)
-        s1_ui_show_toast("仅本次有效|Session only", S1_UI_TOAST_WARN);
-    else
-        s1_ui_show_toast("重开菜单生效|Reopen menu to apply", S1_UI_TOAST_INFO);
-}
-
-static const S1UiItem S_CORE_ITEMS[6] = {
+static const S1UiItem S_CORE_ITEMS[7] = {
     {
         .type = S1_UI_TOGGLE,
         .flags = S1_UI_FLAG_PERSIST,
@@ -311,7 +348,11 @@ static const S1UiItem S_CORE_ITEMS[6] = {
     },
     {
         .type = S1_UI_ENUM, .label = "界面布局|Menu layout",
-        .u.enm = { &s_layout_cine, ui_layout_choices, 2, layout_changed }
+        .u.enm = { &s_appearance.cine, ui_layout_choices, 2, appearance_changed }
+    },
+    {
+        .type = S1_UI_ENUM, .label = "菜单背景|Menu background",
+        .u.enm = { &s_background_option, ui_background_choices, 3, background_changed }
     }
 };
 
@@ -391,7 +432,7 @@ static void fmt_core_tick(char *buf, uint32_t cap) {
 
 static int act_core_save(void *ctx) {
     (void)ctx;
-    int rc = shutter_held() ? S1_KV_ERR_IO : ui_flush_all_kv();
+    int rc = shutter_held() ? S1_KV_ERR_IO : ui_flush_all_kv(1);
     s1_ui_show_toast(rc == S1_KV_OK ? "全部配置已写入 S1_UD_A/B.BIN" : "KV 写入失败",
                      rc == S1_KV_OK ? S1_UI_TOAST_OK : S1_UI_TOAST_WARN);
     return rc;
@@ -709,10 +750,41 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
     ui_persist_items_list(rec->kv, rec->desc->main_items, rec->desc->main_count, save, 0u);
 }
 
-static int ui_flush_all_kv(void) {
+static int ui_flush_all_kv(int explicit_save) {
+    (void)explicit_save;
     if (s_core_kv >= 0) (void)s1_kv_set_i32(s_core_kv, "_g_flt", s_global_float_en ? 1 : 0);
     for (uint8_t i = 0u; i < s_ui.plugin_count; ++i)
         ui_persist_plugin_items(&s_plugins[i], 1);
+#ifndef S1_HOST_TEST
+    /* Add a small, stable receipt to a user save. A diagnostic by itself
+     * must never cause a write on a shutter edge or fill the settings file. */
+    if (s_core_kv >= 0 && ui_active_skin()) {
+        const S1KvRuntimeState *kv = s1_kv_get_state();
+        S1MenuPhotoLog bg;
+        uint32_t bound = 24u + kv->pool_used_bytes + 2u*sizeof(bg) +
+                         (kv->entry_count+3u) * (S1_KV_KEY_MAX+3u) +
+                         kv->mod_count * (S1_KV_NAME_MAX+3u);
+        if ((explicit_save || kv->dirty) && bound <= S1_KV_WIRE_BUF_BYTES &&
+            s1_ui_menu_photo_log(&bg))
+            (void)s1_kv_set_blob(s_core_kv, "_bg_last", &bg, sizeof(bg));
+    }
+#endif
+#ifndef S1_HOST_TEST
+    /* Cache telemetry is optional and ranks below user settings and flash
+     * history. Never trigger a card transaction to save a cache hit. */
+    if (s_core_kv >= 0 && ui_active_skin()) {
+        const S1KvRuntimeState *kv = s1_kv_get_state();
+        S1BgCacheLog cache;
+        uint32_t bound = 24u + kv->pool_used_bytes + sizeof(cache) +
+            (kv->entry_count+1u) * (S1_KV_KEY_MAX+3u) + kv->mod_count * (S1_KV_NAME_MAX+3u);
+        if ((explicit_save || kv->dirty) && bound <= S1_KV_WIRE_BUF_BYTES &&
+            kv->pool_used_bytes + sizeof(cache) <= S1_KV_POOL_BYTES &&
+            s1_ui_bg_cache_log(&cache)) {
+            cache.generation = kv->generation + 1u;
+            (void)s1_kv_set_blob(s_core_kv, "_bg_cache", &cache, sizeof(cache));
+        }
+    }
+#endif
     int rc = s1_kv_flush();
     if (rc == S1_KV_OK) {
         s_save_pending = 0u;
@@ -753,7 +825,7 @@ static void save_after_release(void *ctx) {
     /* RPC ready is not an exposure, media-drain or flash-ready signal.
      * No automatic write for a pending save touched by FULL; slow-sync,
      * bulb and card activity cannot be inferred from elapsed time. */
-    if (shutter_save_window()) (void)ui_flush_all_kv();
+    if (shutter_save_window()) (void)ui_flush_all_kv(0);
 }
 
 static void queue_shutter_save(void) {
@@ -933,7 +1005,8 @@ static uint16_t menu_items(uint8_t depth, const S1UiItem **out_ptrs, uint16_t ma
     /* Built-in CORE tab is always last (index == s_ui.plugin_count) */
     if (s_ui.active_tab >= s_ui.plugin_count) {
         uint16_t n = 0u;
-        for (uint16_t i = 0u; i < core_item_count() && n < max_ptrs; ++i)
+        uint16_t count = core_item_count();
+        for (uint16_t i = 0u; i < count && n < max_ptrs; ++i)
             out_ptrs[n++] = &S_CORE_ITEMS[i];
         return n;
     }
@@ -1168,7 +1241,7 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     if (k != S1_KEY_ID_CENTER && k != S1_KEY_ID_JOY_CENTER)
         s_confirm_item = 0;
 
-    const S1UiSkinOps *skin = ui_layout_skin();
+    const S1UiSkinOps *skin = ui_active_skin();
     if (skin && skin->menu_key_override) {
         int center = k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER;
         if (center && ev->ev_type != S1_KEY_EV_PRESS) return S1_KEY_CONSUME_ALL;
@@ -1416,7 +1489,7 @@ int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t sta
         return 0;
     }
 
-    const S1UiSkinOps *skin = ui_layout_skin();
+    const S1UiSkinOps *skin = ui_active_skin();
     if (skin) {
         S1UiSkinTouch hit = s_ui.mode == S1_UI_MODE_MENU ? skin->menu_touch_hit : skin->quick_bar_touch_hit;
         if (hit) {
@@ -2291,7 +2364,7 @@ static void ui_close(int from_shutter) {
         /* A non-shutter close can also start a save while FULL is held. */
         if (s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL)) s_save_full_seen = 1u;
     } else {
-        (void)ui_flush_all_kv();
+        (void)ui_flush_all_kv(0);
     }
     s1_ui_invalidate();
 }
@@ -2745,12 +2818,19 @@ int s1_ui_remote_text_submit(int ok, const char *text) {
 }
 
 static const S1UiPluginDesc *skin_module(uint8_t tab, int merged_only) {
-    static const S1UiPluginDesc core[] = {
-        { .tab_title = "CORE", .main_items = S_CORE_ITEMS, .main_count = 5u },
-        { .tab_title = "CORE", .main_items = S_CORE_ITEMS, .main_count = 6u },
+    static const S1UiPluginDesc core = {
+        .tab_title = "CORE", .main_items = S_CORE_ITEMS,
+        .main_count = 5u
     };
-    if (tab >= s_ui.plugin_count)
-        return !merged_only && tab == s_ui.plugin_count ? &core[core_item_count() - 5u] : 0;
+    static const S1UiPluginDesc styled = {
+        .tab_title = "CORE", .main_items = S_CORE_ITEMS,
+        .main_count = 7u
+    };
+    if (tab >= s_ui.plugin_count) {
+        if (merged_only || tab != s_ui.plugin_count) return 0;
+        unsigned count = core_item_count();
+        return count == 7u ? &styled : &core;
+    }
     const S1UiPluginRec *r = &s_plugins[tab];
     if (merged_only && (!r->float_en || r->float_hotkey != s_active_float_hk)) return 0;
     return r->desc;
@@ -2799,7 +2879,15 @@ const S1UiSkinHost *ui_skin_host(void) {
         .peek = skin_peek, .cancel_confirm = skin_cancel, .set_picker = skin_picker,
         .text_key = skin_text_key, .trigger = trigger_item, .adjust = adjust_item,
         .commit = skin_commit, .slider = touch_set_int_from_x,
-        .invalidate = s1_ui_invalidate, .close = s1_ui_close, .menu_path = skin_menu_path
+        .invalidate = s1_ui_invalidate, .close = s1_ui_close, .menu_path = skin_menu_path,
+        .bind_appearance = ui_bind_appearance,
+#ifndef S1_HOST_TEST
+        .menu_photo_ticket = s1_ui_menu_photo_ticket, .menu_photo_publish = s1_ui_menu_photo_publish,
+        .menu_photo_draw = s1_ui_menu_photo_draw,
+        .menu_light = s1_ui_menu_photo_light, .menu_photo_note = s1_ui_menu_photo_note,
+        .menu_photo_cache = s1_ui_menu_photo_cache,
+        .menu_detail_publish = s1_ui_menu_detail_publish,
+#endif
     };
     return &host;
 }
