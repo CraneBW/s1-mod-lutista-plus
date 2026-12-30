@@ -970,7 +970,7 @@ static void test_guides_layout_kv_and_float_toggle(void) {
     s1_ui_open_menu();
     const S1UiItem *m_items[16];
     uint16_t m_cnt = s1_ui_get_active_items(m_items, 16u);
-    assert(m_cnt == 9u); /* 7 TOOLS main items + 2 injected float items */
+    assert(m_cnt == 10u); /* visible TOOLS main items + 2 injected float items */
     *m_items[m_cnt - 2u]->u.toggle.val = 1; /* Enable TOOLS float */
     s1_ui_close();
 
@@ -1300,7 +1300,7 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     s1_ui_open_menu();
     const S1UiItem *m_items[16];
     uint16_t m_cnt = s1_ui_get_active_items(m_items, 16u);
-    assert(m_cnt == 9u);
+    assert(m_cnt == 10u);
     uint32_t nav_pkt[22] = { 0 };
     uint32_t tk = 20u;
     for (uint32_t step = 0u; step < (uint32_t)m_cnt - 1u; ++step) {

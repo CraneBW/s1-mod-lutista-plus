@@ -459,6 +459,7 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk.avio_unregister           = s1_avio_unregister;
     g_sdk.avio_set_layer            = s1_avio_set_layer;
     g_sdk.avio_get_lower_table      = s1_avio_get_lower_table;
+    g_sdk.ui_preview_shortcut        = ui_preview_shortcut;
 
     core_log_str("LUTISTA_CORE_2_5");
 

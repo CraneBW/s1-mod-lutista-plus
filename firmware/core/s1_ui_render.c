@@ -423,11 +423,8 @@ static void fmt_int_item(const S1UiItem *it, char *buf, uint32_t cap) {
 
     if (dp > 0 && p + 2u < cap) {
         buf[p++] = '.';
-        if (dp == 1) buf[p++] = (char)('0' + (frac % 10));
-        else {
-            buf[p++] = (char)('0' + ((frac / 10) % 10));
-            if (p + 1u < cap) buf[p++] = (char)('0' + (frac % 10));
-        }
+        for (int32_t place = div / 10; place && p + 1u < cap; place /= 10)
+            buf[p++] = (char)('0' + (frac/place) % 10);
     }
     if (it->u.num.unit && it->u.num.unit[0]) {
         if (p + 1u < cap) buf[p++] = ' ';
@@ -1425,8 +1422,7 @@ static void render_lv_monitor_bar(int32_t surf_h, int32_t vp_w, int32_t vp_h,
     if (!bar || !bar->visible || (!bar->ei_iso && !bar->fc_mode && !bar->reserved) || !fdl_ready())
         return;
 
-    int32_t label_w = bar->reserved ? sx(272) :
-                      bar->ei_iso ? sx(248) : 0;
+    int32_t label_w = bar->reserved ? sx(272) : bar->ei_iso ? sx(248) : 0;
     int32_t fc_w = bar->fc_mode ? sx(534) : 0;
     int32_t total_w = label_w + fc_w + sx(16);
     if (total_w > vp_w - sx(24)) total_w = vp_w - sx(24);

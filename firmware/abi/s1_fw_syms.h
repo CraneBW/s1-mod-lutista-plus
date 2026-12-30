@@ -319,6 +319,19 @@
 /* --- Stock Camera ISO Getter / Setter (03_program.bin 100% verified!) ---
  * ISO code table (0x00308828 TBB & 0x00C403xx):
  *   0=AUTO, 1=i.ISO, 5=100, 8=200, 11=400, 13=640, 14=800, 17=1600, 20=3200, 21=4000 */
+/* MC892 V2.40 stills. Signed APEX targets in 1/256 EV. These inputs
+ * and the Constant Preview request are read-only in TOOLS. */
+#define S1_RAM_STILL_AV_Q8         0x02904484u
+#define S1_RAM_STILL_TV_Q8         0x02904488u /* 0x4000 = Bulb */
+#define S1_RAM_STILL_FLASH_CMD     0x02900384u /* effective command, not physical presence */
+#define S1_RAM_STILL_CP_WORK       0x029041D4u /* word, bit 13 */
+#define S1_RAM_STILL_RX            0x02C1E728u /* mode @0, flash @4, CP @127 */
+#define S1_FW_STILL_METER          0x00314234u /* signed thirds returned to the original caller */
+#define S1_FP_STILL_METER_0        0x461EB57Cu
+#define S1_FP_STILL_METER_1        0x46134D31u
+#define S1_FP_STILL_METER_CLAMP    0xFCFCF7FFu /* call at +0x50 */
+#define S1_FP_STILL_METER_STORE    0x8028FDD3u /* strh at +0x2e */
+#define S1_RAM_STILL_METER_Q8      0x026C9098u /* signed result before scale clipping */
 #define S1_RAM_ISO_CODE            0x02903A16u /* u8: active camera ISO code (0x02903950 + 0xC6) */
 #define S1_RAM_ISO_DB_MODE         0x0290092Eu /* u8: 0=ISO mode, 1=Movie dB Gain mode (0x028FF950 + 0xFDE) */
 #define S1_FW_IS_DB_MODE           0x004B092Cu /* int(void): returns 1 if dB Gain mode, 0 if ISO mode */

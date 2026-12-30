@@ -224,8 +224,9 @@ def build_blob(
     out_file: Path,
     allow_neon: bool = False,
     max_stack: int = 1024,
+    extra_flags: tuple[str, ...] = (),
 ) -> None:
-    cflags = CFLAGS_NEON if allow_neon else CFLAGS_SOFT
+    cflags = [*(CFLAGS_NEON if allow_neon else CFLAGS_SOFT), *extra_flags]
     ld_path = BUILD_DIR / f"{name}.ld"
     elf_path = BUILD_DIR / f"{name}.elf"
     raw_path = BUILD_DIR / f"{name}.raw"
@@ -439,7 +440,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Build Lutista+ ARM core, plug-ins and companion.")
     parser.add_argument("--build-only", action="store_true",
                         help="omit host test suites for focused QEMU work, retaining all binary audits")
+    parser.add_argument("--preview-trim-steps", type=int, default=0, metavar="STEPS",
+                        help="initial monitor trim in 1/48 EV steps (-48..48), overridden by saved settings")
     args = parser.parse_args()
+    if not -48 <= args.preview_trim_steps <= 48:
+        parser.error("--preview-trim-steps must be -48..48")
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     SD_OUT.mkdir(parents=True, exist_ok=True)
 
@@ -513,6 +518,7 @@ def main() -> None:
     build_blob(
         name="TOOLS",
         sources=[PLUG_DIR / "tools_plugin.c"],
+        extra_flags=(f"-DS1_PREVIEW_TRIM_STEPS={args.preview_trim_steps}",),
         base_va=S1_PLUGIN_ARENA_VA + 2 * S1_PLUGIN_SLOT_SIZE,
         max_size=S1_PLUGIN_SLOT_SIZE,
         entry_section=".text.plugin_init",

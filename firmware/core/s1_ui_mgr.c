@@ -91,6 +91,44 @@ static s1_ui_lv_hud_cb_fn s_lv_hud_cb = 0;
 static void              *s_lv_hud_ctx = 0;
 static S1UiLvGuides       s_lv_guides;
 static S1UiLvMonitorBar   s_lv_mon_bar;
+#ifndef S1_HOST_TEST
+_Static_assert(sizeof(S1UiConstantReceipt) == 16, "CP01 record size");
+static struct {
+    uint32_t magic, count, generation;
+    S1UiConstantReceipt last[4];
+} s_constant_log;
+
+_Static_assert(sizeof(S1UiMeterReceipt) == 16, "AM01 entry");
+enum { UI_METER_HISTORY = 16 };
+static struct {
+    uint32_t magic, count, generation;
+    S1UiMeterReceipt last[UI_METER_HISTORY];
+} s_meter_log;
+
+/* UI-task observations only. Do not let a stationary scene, meter
+ * noise or a later switch to Relative displace the last dial changes. */
+static void ui_meter_receipt(const S1UiMeterReceipt *r) {
+    if (!r) return;
+    unsigned count = s_meter_log.count;
+    if (count) {
+        S1UiMeterReceipt *last = &s_meter_log.last[(count-1)%UI_METER_HISTORY];
+        if (r->tv == last->tv && r->av == last->av && r->iso == last->iso &&
+            r->flash == last->flash && r->style == last->style && r->trim_steps == last->trim_steps) {
+            *last = *r;
+            return;
+        }
+    }
+    s_meter_log.magic = 0x31304d41u; /* AM01 */
+    s_meter_log.last[count%UI_METER_HISTORY] = *r;
+    s_meter_log.count = count+1;
+}
+
+static void ui_constant_receipt(const S1UiConstantReceipt *event) {
+    if (!event) return;
+    s_constant_log.magic = 0x31305043u; /* CP01 */
+    s_constant_log.last[s_constant_log.count++ % 4] = *event;
+}
+#endif
 static S1KvHandle       s_core_kv = S1_KV_INVALID_HANDLE;
 static int32_t          s_global_float_en = 1;
 static uint16_t         s_core_cursor = 0u;
@@ -159,7 +197,7 @@ static uint16_t s_set_tail;
 static uint8_t s_save_pending, s_save_queued, s_save_full_seen;
 static uint32_t s_save_epoch;
 static void ui_close(int from_shutter);
-static int ui_flush_all_kv(void);
+static int ui_flush_all_kv(int explicit_save);
 static int shutter_held(void);
 
 void ui_skin_set_image_size(uint32_t bytes) { s_skin_image_size = bytes; }
@@ -343,7 +381,7 @@ static void fmt_core_tick(char *buf, uint32_t cap) {
 
 static int act_core_save(void *ctx) {
     (void)ctx;
-    int rc = shutter_held() ? S1_KV_ERR_IO : ui_flush_all_kv();
+    int rc = shutter_held() ? S1_KV_ERR_IO : ui_flush_all_kv(1);
     s1_ui_show_toast(rc == S1_KV_OK ? "全部配置已写入 S1_UD_A/B.BIN" : "KV 写入失败",
                      rc == S1_KV_OK ? S1_UI_TOAST_OK : S1_UI_TOAST_WARN);
     return rc;
@@ -661,10 +699,32 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
     ui_persist_items_list(rec->kv, rec->desc->main_items, rec->desc->main_count, save, 0u);
 }
 
-static int ui_flush_all_kv(void) {
+static int ui_flush_all_kv(int explicit_save) {
+    (void)explicit_save;
     if (s_core_kv >= 0) (void)s1_kv_set_i32(s_core_kv, "_g_flt", s_global_float_en ? 1 : 0);
     for (uint8_t i = 0u; i < s_ui.plugin_count; ++i)
         ui_persist_plugin_items(&s_plugins[i], 1);
+#ifndef S1_HOST_TEST
+    if (s_core_kv >= 0 && s_meter_log.count) {
+        const S1KvRuntimeState *kv = s1_kv_get_state();
+        uint32_t bound = 24u + kv->pool_used_bytes + sizeof(s_meter_log) +
+            sizeof(s_constant_log) +
+            (kv->entry_count+3u) * (S1_KV_KEY_MAX+3u) + kv->mod_count * (S1_KV_NAME_MAX+3u);
+        if ((explicit_save || kv->dirty) && bound <= S1_KV_WIRE_BUF_BYTES) {
+            s_meter_log.generation = kv->generation + 1u;
+            (void)s1_kv_set_blob(s_core_kv, "_lv_meter", &s_meter_log, sizeof(s_meter_log));
+        }
+    }
+    if (s_core_kv >= 0 && s_constant_log.count) {
+        const S1KvRuntimeState *kv = s1_kv_get_state();
+        uint32_t bound = 24u + kv->pool_used_bytes + sizeof(s_constant_log) +
+            (kv->entry_count+2u) * (S1_KV_KEY_MAX+3u) + kv->mod_count * (S1_KV_NAME_MAX+3u);
+        if ((explicit_save || kv->dirty) && bound <= S1_KV_WIRE_BUF_BYTES) {
+            s_constant_log.generation = kv->generation + 1u;
+            (void)s1_kv_set_blob(s_core_kv, "_cp_last", &s_constant_log, sizeof(s_constant_log));
+        }
+    }
+#endif
     int rc = s1_kv_flush();
     if (rc == S1_KV_OK) {
         s_save_pending = 0u;
@@ -705,7 +765,7 @@ static void save_after_release(void *ctx) {
     /* RPC ready is not an exposure, media-drain or flash-ready signal.
      * No automatic write for a pending save touched by FULL; slow-sync,
      * bulb and card activity cannot be inferred from elapsed time. */
-    if (shutter_save_window()) (void)ui_flush_all_kv();
+    if (shutter_save_window()) (void)ui_flush_all_kv(0);
 }
 
 static void queue_shutter_save(void) {
@@ -810,12 +870,52 @@ static void restore_float(int32_t hk_idx, const S1UiItem *const *items, uint16_t
     s_float_row2_focus = r2;
 }
 
+/* A direct action shares the same key detector as the quick bars. A bar
+ * bound after the preview key always wins, even if it has no visible rows. */
+static int32_t s_preview_hk = -1;
+static void (*s_preview_request)(int);
+static int ui_float_owns_key(int32_t hk) {
+    for (uint8_t i = 0; i < s_ui.plugin_count; ++i) {
+        const S1UiPluginRec *r = &s_plugins[i];
+        if (r->in_use && r->desc && r->desc->float_items && r->desc->float_count &&
+            r->float_en && r->float_hotkey == hk) return 1;
+    }
+    return 0;
+}
+
+int ui_preview_shortcut(int key, void (*request)(int)) {
+    if (key < -1 || key > (int32_t)S1_UI_HOTKEY_OPT_COUNT || (key > 0 && !request)) return -1;
+    if (key >= 0) {
+        if (key && ui_float_owns_key(key - 1)) return -2;
+        int32_t old = s_preview_hk;
+        void (*prior)(int) = s_preview_request;
+        s_preview_hk = key - 1;
+        s_preview_request = key ? request : 0;
+        ui_sync_long_press_bindings();
+        if (key && s_global_float_en && s_lp_handles[key - 1] == S1_KEY_INVALID_HANDLE) {
+            s_preview_hk = old;
+            s_preview_request = prior;
+            ui_sync_long_press_bindings();
+            return -1;
+        }
+        return 0;
+    }
+    if (s_preview_hk < 0 || !s_preview_request) return 0;
+    if (!s_global_float_en) return -3;
+    if (ui_float_owns_key(s_preview_hk)) return -2;
+    return s_lp_handles[s_preview_hk] == S1_KEY_INVALID_HANDLE ? -1 : 1;
+}
+
 static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
     int32_t hk_idx = (int32_t)(intptr_t)ctx;
     if (ev->key_id == s_set_tail) return S1_KEY_CONSUME;
     if (s_ui.mode != S1_UI_MODE_CLOSED) return S1_KEY_PASS;
     if (!s_global_float_en) return S1_KEY_PASS;
     if (hk_idx < 0 || hk_idx >= (int32_t)S1_UI_HOTKEY_OPT_COUNT) return S1_KEY_PASS;
+    if (hk_idx == s_preview_hk && s_preview_request && !ui_float_owns_key(hk_idx)) {
+        if (!s_prog.active && !shutter_held()) s_preview_request(1);
+        return S1_KEY_CONSUME;
+    }
 
     const S1UiItem *items[S1_UI_MAX_MERGED_ITEMS];
     uint16_t cnt = ui_collect_merged_float(hk_idx, items, 0, S1_UI_MAX_MERGED_ITEMS);
@@ -842,6 +942,7 @@ static void ui_sync_long_press_bindings(void) {
     uint8_t need[S1_UI_HOTKEY_OPT_COUNT];
     for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) need[k] = 0u;
     if (s_global_float_en) {
+        if (s_preview_hk >= 0 && s_preview_request) need[s_preview_hk] = 1u;
         for (uint8_t i = 0u; i < s_ui.plugin_count; ++i) {
             const S1UiPluginRec *r = &s_plugins[i];
             if (r->in_use && r->desc && r->desc->float_items && r->desc->float_count > 0u &&
@@ -1082,6 +1183,9 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     (void)ctx;
     uint16_t k = ev->key_id;
     int shutter = k == S1_KEY_ID_SHUTTER_HALF || k == S1_KEY_ID_SHUTTER_FULL;
+    if (s_preview_request && ev->ev_type == S1_KEY_EV_PRESS &&
+        (shutter || k == S1_KEY_ID_PLAY || k == S1_KEY_ID_MOVIE))
+        s_preview_request(0);
     /* Observe FULL before the closed-mode early return, but only for a
      * pending save or an overlay this press is about to close. */
     if (k == S1_KEY_ID_SHUTTER_FULL && ev->ev_type == S1_KEY_EV_PRESS &&
@@ -1821,6 +1925,8 @@ int s1_ui_init(void) {
     s_ui.global_float_en = 1u;
     s_ui.dirty = 0u;
     s_ui.open_menu_cnt = 0u;
+    s_preview_hk = -1;
+    s_preview_request = 0;
     s_ui.open_float_cnt = 0u;
     s_ui.render_cnt = 0u;
     s_ui.egl_epoch = 0u;
@@ -1858,6 +1964,9 @@ int s1_ui_init(void) {
     s_lv_guides.grid = 0u;
     s_lv_guides.safe = 0u;
     s_lv_guides.reserved = 0u;
+#ifndef S1_HOST_TEST
+    s_constant_log.count = s_meter_log.count = 0;
+#endif
     s_lv_mon_bar.visible    = 0u;
     s_lv_mon_bar.fc_mode    = 0u;
     s_lv_mon_bar.ei_ev      = 0;
@@ -2196,6 +2305,7 @@ static void restore_menu(void) {
 }
 
 void s1_ui_open_menu(void) {
+    if (s_preview_request) s_preview_request(0);
     if (s_ui.mode == S1_UI_MODE_MENU || (s_ui.mode != S1_UI_MODE_CLOSED && ui_active_skin())) return;
     s_ui.mode = S1_UI_MODE_MENU;
     s_ui.disp_peek = 0u;
@@ -2243,7 +2353,7 @@ static void ui_close(int from_shutter) {
         /* A non-shutter close can also start a save while FULL is held. */
         if (s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL)) s_save_full_seen = 1u;
     } else {
-        (void)ui_flush_all_kv();
+        (void)ui_flush_all_kv(0);
     }
     s1_ui_invalidate();
 }
@@ -2400,7 +2510,10 @@ int s1_ui_set_lv_monitor_bar(const S1UiLvMonitorBar *bar) {
         s_lv_mon_bar.ei_ev      = bar->ei_ev;
         s_lv_mon_bar.iso_locked = bar->iso_locked ? 1u : 0u;
         s_lv_mon_bar.ei_iso     = bar->ei_iso;
-        s_lv_mon_bar.reserved   = 0u;
+        uint16_t tag = bar->reserved;
+        s_lv_mon_bar.reserved = !bar->ei_iso &&
+            (s1_lv_amb_valid(tag) || tag == S1_LV_AMB_CP || tag == S1_LV_AMB_WAIT ||
+             tag == S1_LV_AMB_LOST) ? tag : 0u;
     }
 #ifndef S1_HOST_TEST
     __asm__ volatile("dmb sy" ::: "memory");
@@ -2417,7 +2530,12 @@ int s1_ui_query_lv_monitor_bar(S1UiLvMonitorBar *out) {
          * failed disable also needs a warning after the monitor closes. */
         snap = (S1UiLvMonitorBar){1,0,0,0,0,
             lcd == S1_AVIO_LCD_STALLED ? S1_LV_QUEUE_ERROR : S1_LV_QUEUE_WAIT};
-    } else if (!snap.visible || (!snap.ei_iso && !snap.fc_mode && !snap.reserved)) return 0;
+    } else {
+        /* Keep exposure in the diagnostic snapshot only. The camera already
+         * draws its own meter. Only EI and false colour need a live legend. */
+        if (!snap.visible || (!snap.ei_iso && !snap.fc_mode)) return 0;
+        snap.reserved = 0;
+    }
     if (s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW) return 0;
 #ifndef S1_HOST_TEST
     if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE != 1u) return 0;
@@ -2756,7 +2874,10 @@ const S1UiSkinHost *ui_skin_host(void) {
         .peek = skin_peek, .cancel_confirm = skin_cancel, .set_picker = skin_picker,
         .text_key = skin_text_key, .trigger = trigger_item, .adjust = adjust_item,
         .commit = skin_commit, .slider = touch_set_int_from_x,
-        .invalidate = s1_ui_invalidate, .close = s1_ui_close, .menu_path = skin_menu_path
+        .invalidate = s1_ui_invalidate, .close = s1_ui_close, .menu_path = skin_menu_path,
+#ifndef S1_HOST_TEST
+        .constant_receipt = ui_constant_receipt, .meter_receipt = ui_meter_receipt,
+#endif
     };
     return &host;
 }

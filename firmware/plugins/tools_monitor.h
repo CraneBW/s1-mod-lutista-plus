@@ -4,7 +4,7 @@
  * Registers a S1_AVIO_PRI_MONITOR (100) layer on Core Unified AVIO 9^3 (0xBEEF) arbiter:
  *   - EI and false color share the stock signal. They mask the creative
  *     preview, without changing its recipe or its still-photo activation.
- *   - Exact 1.00 EV stops (-2, -1, 0, +1, +2 EV) using precomputed IEEE-754 Q8 OETF/EOTF tables
+ *   - Whole EI stops (-2..+2 EV) and metered thirds (-3..+3 EV) use transfer curves
  *     automatically selected by the camera's active Photo Style:
  *       * V-Log (0x0A / 0x24)          -> Panasonic V-Log OETF/EOTF (Low 640 / High 4000)
  *       * Like2100 HLG (0x0B)          -> ITU-R BT.2100 HLG OETF/EOTF (Low 400 / High 3200)
@@ -71,31 +71,72 @@ static const char *const k_mon_fc_short_opts[MON_FC_MODE_COUNT] = {
     "完整|Full",
 };
 
-/* Exact IEEE-754 precomputed Q8 9^3 input coordinates [0..2048] (8.0 == 2048) for EV in [-2..+2]:
- *   - Curve 0: Gamma 2.2 linear light * 2^EV + smooth rolloff above 92% on +EV
- *   - Curve 1: Official Panasonic V-Log OETF/EOTF (black floor cleanly anchored at 12.5%)
- *   - Curve 2: Official ITU-R BT.2100 HLG OETF/EOTF */
-static const uint16_t k_mon_ei_q8[3][5][9] = {
+/* Nine 8-bit input levels per third of a stop. Integer EI stops keep
+ * the original Q8 -> 8 bit rounding, including shoulder and log toe.
+ * Fractional entries use the same transfer functions. No per-pixel math. */
+static const uint8_t k_mon_levels[3][19][9] = {
     [MON_CURVE_G22] = {
-        {    0u, 136u, 273u,  409u,  545u,  682u,  818u,  954u, 1091u }, /* -2 EV */
-        {    0u, 187u, 374u,  560u,  747u,  934u, 1121u, 1308u, 1495u }, /* -1 EV */
-        {    0u, 256u, 512u,  768u, 1024u, 1280u, 1536u, 1792u, 2048u }, /*  0 EV */
-        {    0u, 351u, 702u, 1052u, 1403u, 1754u, 2016u, 2048u, 2048u }, /* +1 EV */
-        {    0u, 481u, 961u, 1442u, 1919u, 2048u, 2048u, 2048u, 2048u }, /* +2 EV */
+        {  0,  12,  25,  37,  50,  62,  74,  87,  99 }, /* -3 EV */
+        {  0,  14,  28,  41,  55,  69,  83,  96, 110 },
+        {  0,  15,  31,  46,  61,  76,  92, 107, 122 },
+        {  0,  17,  34,  51,  68,  85, 102, 119, 136 }, /* -2 EV */
+        {  0,  19,  38,  57,  75,  94, 113, 132, 151 },
+        {  0,  21,  42,  63,  84, 105, 126, 147, 168 },
+        {  0,  23,  47,  70,  93, 116, 140, 163, 186 }, /* -1 EV */
+        {  0,  26,  52,  78, 103, 129, 155, 181, 207 },
+        {  0,  29,  57,  86, 115, 143, 172, 201, 230 },
+        {  0,  32,  64,  96, 128, 159, 191, 223, 255 }, /* 0 EV */
+        {  0,  35,  71, 106, 142, 177, 212, 244, 255 },
+        {  0,  39,  79, 118, 157, 197, 236, 252, 255 },
+        {  0,  44,  87, 131, 175, 218, 251, 255, 255 }, /* 1 EV */
+        {  0,  49,  97, 146, 194, 241, 254, 255, 255 },
+        {  0,  54, 108, 162, 216, 251, 255, 255, 255 },
+        {  0,  60, 120, 180, 239, 255, 255, 255, 255 }, /* 2 EV */
+        {  0,  66, 133, 199, 251, 255, 255, 255, 255 },
+        {  0,  74, 148, 222, 254, 255, 255, 255, 255 },
+        {  0,  82, 164, 243, 255, 255, 255, 255, 255 }, /* 3 EV */
     },
     [MON_CURVE_VLOG] = {
-        {    0u, 256u, 335u,  513u,  740u,  987u, 1240u, 1495u, 1750u }, /* -2 EV */
-        {    0u, 256u, 410u,  634u,  880u, 1133u, 1388u, 1643u, 1899u }, /* -1 EV */
-        {    0u, 256u, 512u,  768u, 1024u, 1280u, 1536u, 1792u, 2048u }, /*  0 EV */
-        {    0u, 256u, 633u,  909u, 1170u, 1428u, 1685u, 1941u, 2048u }, /* +1 EV */
-        {    0u, 256u, 767u, 1054u, 1318u, 1577u, 1833u, 2048u, 2048u }, /* +2 EV */
+        {  0,  32,  37,  51,  76, 105, 136, 168, 199 }, /* -3 EV */
+        {  0,  32,  38,  55,  81, 111, 142, 174, 206 },
+        {  0,  32,  40,  59,  87, 117, 148, 180, 212 },
+        {  0,  32,  42,  64,  92, 123, 154, 186, 218 }, /* -2 EV */
+        {  0,  32,  44,  69,  98, 129, 160, 192, 224 },
+        {  0,  32,  47,  74, 104, 135, 167, 198, 230 },
+        {  0,  32,  51,  79, 110, 141, 173, 205, 236 }, /* -1 EV */
+        {  0,  32,  55,  84, 115, 147, 179, 211, 243 },
+        {  0,  32,  59,  90, 121, 153, 185, 217, 249 },
+        {  0,  32,  64,  96, 128, 159, 191, 223, 255 }, /* 0 EV */
+        {  0,  32,  69, 101, 134, 166, 197, 229, 255 },
+        {  0,  32,  74, 107, 140, 172, 204, 235, 255 },
+        {  0,  32,  79, 113, 146, 178, 210, 242, 255 }, /* 1 EV */
+        {  0,  32,  84, 119, 152, 184, 216, 248, 255 },
+        {  0,  32,  90, 125, 158, 190, 222, 254, 255 },
+        {  0,  32,  96, 131, 164, 196, 228, 255, 255 }, /* 2 EV */
+        {  0,  32, 101, 137, 170, 202, 234, 255, 255 },
+        {  0,  32, 107, 143, 176, 209, 241, 255, 255 },
+        {  0,  32, 113, 149, 183, 215, 247, 255, 255 }, /* 3 EV */
     },
     [MON_CURVE_HLG] = {
-        {    0u, 128u, 256u,  384u,  512u,  672u,  913u, 1226u, 1513u }, /* -2 EV */
-        {    0u, 181u, 362u,  543u,  724u,  951u, 1244u, 1520u, 1785u }, /* -1 EV */
-        {    0u, 256u, 512u,  768u, 1024u, 1280u, 1536u, 1792u, 2048u }, /*  0 EV */
-        {    0u, 362u, 724u, 1083u, 1344u, 1568u, 1807u, 2048u, 2048u }, /* +1 EV */
-        {    0u, 512u,1024u, 1394u, 1627u, 1838u, 2048u, 2048u, 2048u }, /* +2 EV */
+        {  0,  11,  23,  34,  45,  59,  80, 111, 152 }, /* -3 EV */
+        {  0,  13,  25,  38,  51,  66,  90, 125, 164 },
+        {  0,  14,  28,  43,  57,  75, 101, 139, 177 },
+        {  0,  16,  32,  48,  64,  84, 114, 153, 188 }, /* -2 EV */
+        {  0,  18,  36,  54,  72,  94, 128, 165, 200 },
+        {  0,  20,  40,  60,  80, 105, 142, 177, 211 },
+        {  0,  23,  45,  68,  90, 118, 155, 189, 222 }, /* -1 EV */
+        {  0,  25,  51,  76, 101, 133, 167, 201, 233 },
+        {  0,  28,  57,  85, 114, 146, 180, 212, 244 },
+        {  0,  32,  64,  96, 128, 159, 191, 223, 255 }, /* 0 EV */
+        {  0,  36,  72, 107, 142, 172, 203, 234, 255 },
+        {  0,  40,  80, 120, 155, 184, 214, 245, 255 },
+        {  0,  45,  90, 135, 167, 195, 225, 255, 255 }, /* 1 EV */
+        {  0,  51, 101, 148, 179, 207, 236, 255, 255 },
+        {  0,  57, 114, 161, 191, 218, 247, 255, 255 },
+        {  0,  64, 128, 174, 203, 229, 255, 255, 255 }, /* 2 EV */
+        {  0,  72, 142, 185, 214, 240, 255, 255, 255 },
+        {  0,  80, 155, 197, 225, 251, 255, 255, 255 },
+        {  0,  90, 167, 208, 236, 255, 255, 255, 255 }, /* 3 EV */
     },
 };
 
@@ -130,6 +171,7 @@ static uint8_t      s_mon_iso_locked = 0u;
 static uint8_t      s_mon_saved_valid;
 static uint8_t      s_mon_iso_sent, s_mon_iso_seen;
 static int32_t      s_mon_table_key;
+static uint16_t     s_amb_tag; /* display correction, never a separate legend */
 static uint8_t      s_mon_saved_iso  = MON_ISO_CODE_AUTO;
 static uint8_t      s_mon_iso_pending = 0u;
 static uint8_t      s_mon_last_style = 0xFFu;
@@ -245,62 +287,132 @@ static void mon_clamp_state(void) {
 
 /* Quantize nine input levels once. No sampling of another plugin's
  * preview, including when EI and false color are enabled together. */
-static void mon_build_beef9(uint16_t *dst, int32_t ei_ev, uint8_t curve, int32_t fc_mode) {
-    int32_t ev_idx = ei_ev + 2;
-    if (ev_idx < 0) ev_idx = 0;
-    if (ev_idx > 4) ev_idx = 4;
-    if (curve > MON_CURVE_HLG) curve = MON_CURVE_G22;
-    const uint16_t *ei_lut = k_mon_ei_q8[curve][ev_idx];
-    uint8_t levels[9];
-    for (unsigned i = 0; i < 9; ++i)
-        levels[i] = (uint8_t)((ei_lut[i] * 255u + 1024u) >> 11);
+typedef uint32_t MonWord __attribute__((may_alias));
+#define MON_CH6(x) (((x) * 63u + 127u) / 255u)
+#define MON_RGB6(r,g,b) (MON_CH6(r) | (MON_CH6(b) << 6) | (MON_CH6(g) << 12))
 
-    int32_t black = (fc_mode == 1) ? 16 : 0;
-    int32_t span  = (fc_mode == 1) ? 219 : 255;
+static uint32_t mon_false_color(int y, int black, int span) {
+    int level = (y - black) * 100;
+    if (level < 5 * span)       return MON_RGB6(0x8B, 0x45, 0xFF);
+    if (level < 15 * span)      return MON_RGB6(0x25, 0x80, 0xFF);
+    if (level >= 98 * span)     return MON_RGB6(0xFF, 0x30, 0x30);
+    if (level >= 86 * span)     return MON_RGB6(0xFF, 0xDA, 0x28);
+    if (level >= 36 * span && level < 46 * span) return MON_RGB6(0x28, 0xD6, 0x6B);
+    if (level >= 55 * span && level < 70 * span) return MON_RGB6(0xFF, 0x80, 0xB8);
+    return MON_CH6((unsigned)y) * 0x1041u;
+}
 
+/* Nine input knots, recomputed only for a new display request. The
+ * layer holds the pointer for composition with LUT/film after this call,
+ * so leave its current buffer untouched until publication succeeds. */
+static uint8_t s_amb_knots[2][9], s_amb_bank;
+
+static void mon_ambient_levels(uint8_t out[9], uint8_t curve, int q8) {
+    /* round(8192 * 2^((i-24)/(4*2.2))) on quarter-stop boundaries.
+     * Interpolate the gain, then clip each knot. The EI shoulder and
+     * shutter/photo pipeline are intentionally left alone. */
+    static const uint16_t gain[49] = {
+        1237, 1338, 1448, 1567, 1695, 1834, 1984,
+        2147, 2323, 2513, 2719, 2942, 3183, 3444,
+        3727, 4032, 4362, 4720, 5107, 5525, 5978,
+        6468, 6998, 7572, 8192, 8863, 9590, 10376,
+        11226, 12146, 13141, 14218, 15383, 16644, 18008,
+        19484, 21081, 22808, 24678, 26700, 28888, 31255,
+        33817, 36588, 39587, 42831, 46341, 50139, 54248
+    };
+    if (curve == MON_CURVE_G22) {
+        unsigned x = (unsigned)(q8 + S1_LV_AMB_LIMIT_Q8), i = x >> 6, u = x & 63u;
+        unsigned g = i == 48u ? gain[48] : (gain[i]*(64-u) + gain[i+1]*u + 32u) >> 6;
+        for (unsigned k=0; k<9; ++k) {
+            /* The LCD grid has 32-code intervals and ends at 255.
+             * A clipped segment bends below the intended highlight knee.
+             * Fit only its last unsaturated knot, holding the adjacent
+             * nodes fixed. For a crossing t, the least-squares increment
+             * is (white-y) * (1-t) * (2-t) / 4. Do not adjust FC bins. */
+            unsigned y = g * (k == 8 ? 255u : 32u*k);
+            unsigned white = 255u << 13;
+            if (k && k < 8 && y < white && !s_mon_fc_mode) {
+                unsigned span = g * (k == 7 ? 31u : 32u);
+                unsigned rem = white - y;
+                if (rem < span) {
+                    unsigned t = (rem << 8) / span;
+                    unsigned inc = (rem * (256u-t) + 512u) >> 10;
+                    y += (inc * (512u-t) + 128u) >> 8;
+                }
+            }
+            out[k] = y >= white ? 255u : (y + 4096u) >> 13;
+        }
+        return;
+    }
+    /* V-Log and HLG: interpolate the existing camera-space curves. For
+     * wider offsets apply the residual to the signed three-stop curve. */
+    const uint8_t *edge = 0;
+    if (q8 < -768) { edge = k_mon_levels[curve][0]; q8 += 768; }
+    if (q8 >  768) { edge = k_mon_levels[curve][18]; q8 -= 768; }
+    unsigned x = 3u*(unsigned)(q8+768), i = x >> 8, u = x & 255u;
+    const uint8_t *lo = k_mon_levels[curve][i], *hi = k_mon_levels[curve][i+(u != 0)];
+    for (unsigned k=0; k<9; ++k) {
+        unsigned v = (lo[k]*(256-u) + hi[k]*u + 128u) >> 8;
+        if (edge && v < 255u) {
+            unsigned idx = 8u*v/255u, mix = 8u*v - 255u*idx;
+            v = (edge[idx]*(255u-mix) + edge[idx+1]*mix + 127u)/255u;
+        } else if (edge) v = edge[8];
+        out[k] = v;
+    }
+}
+
+/* Stream little-endian R6 B6 G6 words in the hardware octant order.
+ * Within an octant the 4^3 interior precedes the three faces, three
+ * edges and corner at index 8. Only even coordinates have that endpoint.
+ * This is the inverse traversal of s1_avio_beef9_slot_off(). */
+static void mon_build_beef9(uint16_t *dst, const uint8_t l[9], int32_t fc_mode) {
+    static const uint8_t boundary[8] = { 0, 4, 2, 1, 6, 5, 3, 7 };
+    uint16_t q[9];
+    for (unsigned i=0; i<9; ++i) q[i] = MON_CH6(l[i]);
+    /* One 1 KiB palette per active range, shared by all exposure levels. */
+    static uint32_t palette[256];
+    static int cached_range;
+    if (fc_mode && fc_mode != cached_range) {
+        int black = fc_mode == 1 ? 16 : 0;
+        int span = fc_mode == 1 ? 219 : 255;
+        for (int y=0; y<256; ++y) palette[y] = mon_false_color(y, black, span);
+        cached_range = fc_mode;
+    }
     dst[0] = 0xBEEFu;
     dst[1] = 1u;
-
-    for (uint32_t bi = 0u; bi < 9u; ++bi) {
-        for (uint32_t gi = 0u; gi < 9u; ++gi) {
-            for (uint32_t ri = 0u; ri < 9u; ++ri) {
-                int32_t r = levels[ri], g = levels[gi], b = levels[bi];
-                if (fc_mode != 0) {
-                    int32_t y = (54 * r + 183 * g + 19 * b + 128) >> 8;
-                    if (y < 0) y = 0;
-                    if (y > 255) y = 255;
-                    int32_t yn = y - black;
-                    if (yn < 0) yn = 0;
-                    int32_t level = yn * 100;
-                    if (level < 5 * span) {
-                        r = 0x8B; g = 0x45; b = 0xFF; /* <5%: Purple */
-                    } else if (level < 15 * span) {
-                        r = 0x25; g = 0x80; b = 0xFF; /* 5-15%: Blue */
-                    } else if (level >= 36 * span && level < 46 * span) {
-                        r = 0x28; g = 0xD6; b = 0x6B; /* 36-46%: Green (18% gray) */
-                    } else if (level >= 55 * span && level < 70 * span) {
-                        r = 0xFF; g = 0x80; b = 0xB8; /* 55-70%: Pink (skin) */
-                    } else if (level >= 98 * span) {
-                        r = 0xFF; g = 0x30; b = 0x30; /* 98+%: Red (clip) */
-                    } else if (level >= 86 * span) {
-                        r = 0xFF; g = 0xDA; b = 0x28; /* 86-98%: Yellow */
+    MonWord *out = (MonWord *)(void *)(dst + 2);
+    for (unsigned oct=0; oct<8; ++oct) {
+        unsigned ro = oct & 1;
+        for (unsigned k=0; k<8; ++k) {
+            unsigned face = boundary[k];
+            if (oct & face) continue;
+            unsigned g0 = (face & 4) ? 8 : (oct >> 2);
+            unsigned b0 = (face & 2) ? 8 : ((oct >> 1) & 1);
+            for (unsigned g=g0; g<(g0==8 ? 9u : 8u); g+=2) {
+                for (unsigned b=b0; b<(b0==8 ? 9u : 8u); b+=2) {
+                    if (fc_mode) {
+                        int gb = 183*l[g] + 19*l[b] + 128;
+                        unsigned r0 = (face & 1) ? 8 : ro;
+                        for (unsigned r=r0; r<(r0==8 ? 9u : 8u); r+=2)
+                            *out++ = palette[(gb + 54*l[r]) >> 8];
                     } else {
-                        r = y; g = y; b = y;          /* Grayscale context */
+                        unsigned gb = (q[g] << 12) | (q[b] << 6);
+                        if (face & 1) *out++ = gb | q[8];
+                        else {
+                            *out++ = gb | q[ro];
+                            *out++ = gb | q[ro+2];
+                            *out++ = gb | q[ro+4];
+                            *out++ = gb | q[ro+6];
+                        }
                     }
                 }
-
-                uint32_t slot = s1_avio_beef9_slot_off(ri, gi, bi);
-                uint32_t r6 = ((uint32_t)r * 63u + 127u) / 255u;
-                uint32_t g6 = ((uint32_t)g * 63u + 127u) / 255u;
-                uint32_t b6 = ((uint32_t)b * 63u + 127u) / 255u;
-                dst[2u + slot * 2u] = (uint16_t)(r6 | (b6 << 6) | ((g6 & 15u) << 12));
-                dst[3u + slot * 2u] = (uint16_t)(g6 >> 4);
             }
         }
     }
-    for (uint32_t i = 2u + 729u * 2u; i < S1_AVIO_BEEF9_WORDS; ++i)
-        dst[i] = 0u;
+    for (unsigned i=2u+729u*2u; i<S1_AVIO_BEEF9_WORDS; ++i) dst[i] = 0u;
 }
+#undef MON_RGB6
+#undef MON_CH6
 
 static void mon_sync_native_iso(uint8_t fw_style) {
     int want = s_mon_enabled && s_mon_lock_iso;
@@ -350,6 +462,7 @@ static void mon_schedule(void) {
     }
 }
 
+static uint16_t amb_present(void);
 static void mon_push_core(void) {
     if (s_mon_in_sync) return;
     s_mon_in_sync = 1u;
@@ -366,28 +479,49 @@ static void mon_push_core(void) {
 
     /* 2. Bottom status / legend bar (default ON; EI and False Color are completely independent) */
     uint16_t eff_iso = s_mon_enabled ? mon_effective_ei_iso(fw_style) : 0u;
+    /* EI has its own base ISO. Never apply two exposure offsets. */
+    uint16_t ambient = s_mon_enabled ? 0u : amb_present();
+    int correcting = s1_lv_amb_valid(ambient);
     S1UiLvMonitorBar bar;
-    bar.visible    = (uint8_t)((s_mon_bar_en && (s_mon_enabled || s_mon_fc_mode != 0)) ? 1u : 0u);
+    bar.visible    = (uint8_t)(s_mon_bar_en && (s_mon_enabled || s_mon_fc_mode));
     bar.fc_mode    = (uint8_t)s_mon_fc_mode;
     bar.ei_ev      = s_mon_enabled ? (int8_t)s_mon_ei_ev : 0;
     bar.iso_locked = s_mon_iso_locked;
     bar.ei_iso     = eff_iso;
-    bar.reserved   = 0u;
-    (void)s1_sdk_set_lv_monitor_bar(s_tools_api, &bar);
+    bar.reserved   = ambient;
 
-    /* A 0 EV monitor also owns the screen, with no table quantization.
-     * Changing only ISO or the legend must not trigger an AVIO upload. */
-    int ev = s_mon_enabled ? s_mon_ei_ev : 0;
-    if (!ev) curve = MON_CURVE_G22;
-    int mode = (ev || s_mon_fc_mode) ? 1 : s_mon_enabled ? S1_AVIO_ACTIVE_NEUTRAL : 0;
-    int key = mode == 1 ? 1 + (ev + 2) + 5 * (curve + 3 * s_mon_fc_mode) : -mode;
+    /* Only EI owns neutral. Zero or unavailable ambient leaves the
+     * original LUT untouched. Keep zero distinct from an explicit OFF
+     * for LCD clear recovery, and ambient distinct from EI at equal EV. */
+    int ei = s_mon_enabled ? s_mon_ei_ev : 0;
+    if (ei < MON_EI_MIN) ei = MON_EI_MIN;
+    if (ei > MON_EI_MAX) ei = MON_EI_MAX;
+    int q8 = correcting ? s1_lv_amb_q8(ambient) : ei * 256;
+    if (!q8 || curve > MON_CURVE_HLG) curve = MON_CURVE_G22;
+    int mode = (q8 || s_mon_fc_mode) ? 1 : s_mon_enabled ? S1_AVIO_ACTIVE_NEUTRAL : 0;
+    /* Ambient has a different response even at an EI stop with false
+     * colour enabled. Never reuse EI's table on that transition. */
+    int kind = s_mon_fc_mode + (correcting && q8 ? MON_FC_MODE_COUNT : 0);
+    int key = mode == 1 ? 1 + (q8+S1_LV_AMB_LIMIT_Q8) + 4096*(curve + 3*kind) :
+              correcting ? -2 : -mode;
     if (s_mon_avio_h != S1_AVIO_INVALID_HANDLE && key != s_mon_table_key) {
-        if (mode == 1) mon_build_beef9(s_mon_beef, ev, curve, s_mon_fc_mode);
+        if (mode == 1) {
+            const uint8_t *l = k_mon_levels[curve][9 + 3*ei];
+            if (correcting && q8) {
+                uint8_t *next = s_amb_knots[s_amb_bank ^ 1u];
+                mon_ambient_levels(next, curve, q8);
+                l = next;
+            }
+            mon_build_beef9(s_mon_beef, l, s_mon_fc_mode);
+        }
         int rc = s1_sdk_avio_set_layer(s_tools_api, s_mon_avio_h, mode, mode == 1 ? s_mon_beef : 0);
-        if (rc == 0) s_mon_table_key = key;
-        else if (s_tools_api->ui_show_toast)
+        if (!rc && correcting && q8) s_amb_bank ^= 1u;
+        s_mon_table_key = rc == 0 ? key : -1;
+        if (rc && s_tools_api->ui_show_toast)
             s_tools_api->ui_show_toast("监看未应用，请检查核心版本|Check Monitor Core", S1_UI_TOAST_WARN);
     }
+    if (key != s_mon_table_key) bar.visible = 0u;
+    (void)s1_sdk_set_lv_monitor_bar(s_tools_api, &bar);
     s_mon_in_sync = 0u;
 }
 

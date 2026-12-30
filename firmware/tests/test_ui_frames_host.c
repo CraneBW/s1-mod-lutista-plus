@@ -413,7 +413,7 @@ static void group(int tab, int rank, int id, const char *indices, const char *id
         if (expected->type == S1_UI_SUBPAGE) {
             const S1UiPage *pg = expected->u.subpage.page;
             const char *sub = tab == 0 ? (id == OUTPUT ? "000000000" : "000000") : tab == 1 ? "6780"
-                            : id == MONITOR ? "BDCHFGI0" : id == GUIDES ? "6789A" : "3400050";
+                            : id == MONITOR ? (idx == 2 ? "0U0000Q0" : "BDCHFGI0") : id == GUIDES ? "6789A" : "3400050";
             key(2);
             UiMenu child;
             ui_project(&child);
@@ -474,10 +474,10 @@ static void inventory(void) {
     assert(s_work_mode == LUT_WORK_PRESET);
     group(1, 0, VIDEO, "017", "400");
     group(1, 1, CARDS, "23456", "23000");
-    group(2, 0, MONITOR, "01", "0E");
-    group(2, 1, GUIDES, "2", "0");
-    group(2, 2, FOCUS, "34", "20");
-    group(2, 3, CURTAIN, "56", "10");
+    group(2, 0, MONITOR, "012", "0E0");
+    group(2, 1, GUIDES, "3", "0");
+    group(2, 2, FOCUS, "45", "20");
+    group(2, 3, CURTAIN, "67", "10");
     group(2, 4, QUICK, "01", "00");
     group(3, 0, EXPORT, "012", "000");
     key(0x10);
@@ -493,8 +493,8 @@ static void inventory(void) {
     group(4, 0, CONFIG, "01", "10");
     group(4, 1, SYSTEM, "234", "000");
     /* Keep the control kinds and persistence IDs in sync with the descriptors. */
-    static const int totals[] = {22, 13, 9, 11, 6, 13, 13};
-    assert(rows == 87 && pages == 6 && confirmations == 3 && persist == 25);
+    static const int totals[] = {23, 14, 10, 13, 7, 16, 13};
+    assert(rows == 96 && pages == 7 && confirmations == 3 && persist == 27);
     assert(!memcmp(totals, types, sizeof(types)));
     key(0x40);
     frame("help");

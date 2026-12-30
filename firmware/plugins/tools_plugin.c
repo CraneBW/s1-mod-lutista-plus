@@ -11,11 +11,12 @@
  *        and Live View Indicator (stock focus box + right-side sharpness meter)
  *      - Active only in Live View photo + effective MF + Drive Dial 1..3 (Single / Burst I / II)
  *   3. Live View Composition Guides (tools_guides.h)
- *      - Master toggle and settings on one page
+ *      - Master toggle (KV-persisted) + dedicated Settings subpage
  *      - 7 Frame Ratios, 7 Composition Grids, 2 Independent Safe Areas (Zero-FPU OSD overlay)
  *      - Optional "Show in Quick Float" toggle dynamically adds/removes Guides in TOOLS float
  *   4. Live View Exposure Monitor (tools_monitor.h)
- *      - EI and false colour take priority over creative preview layers.
+ *      - Cine EI and ambient estimate share the monitor with false colour.
+ *        Only the foreground monitor owns the display. Stills stay separate.
  *      - Optional Bottom Legend Bar (default ON) + optional "Show in Quick Float" toggle
  *   5. Quick Float Exposure:
  *      - Exposes Shutter Off, Trap Focus, Focus Thresh, Focus Meter (+ optional Guides / Monitor)
@@ -35,6 +36,7 @@ static const S1SdkApi *s_tools_api = 0;
 #include "tools_trapfocus.h"
 #include "tools_guides.h"
 #include "tools_monitor.h"
+#include "tools_ambient.h"
 
 /* ========================= Menu, Subpage & Quick Float Descriptors ========================= */
 
@@ -243,6 +245,10 @@ static const S1UiItem s_tools_menu_items[] = {
         .u.enm      = { &s_mon_fc_mode, k_mon_fc_opts, MON_FC_MODE_COUNT, on_mon_param_chg },
     },
     {
+        .label = "流畅取景|Smooth Live View", .type = S1_UI_SUBPAGE,
+        .u.subpage = { .page = &k_amb_page, .fmt_summary = amb_summary },
+    },
+    {
         .label = "构图辅助|Composition Guides", .type = S1_UI_SUBPAGE,
         .u.subpage = { .page = &s_gd_settings_page, .fmt_summary = gd_fmt_settings_summary },
     },
@@ -288,6 +294,8 @@ enum {
     TOOLS_FI_MON_EN,
     TOOLS_FI_MON_EI,
     TOOLS_FI_MON_FC,
+    TOOLS_FI_AMB,
+    TOOLS_FI_AMB_TRIM,
     TOOLS_FI_COUNT
 };
 
@@ -320,6 +328,15 @@ static S1UiItem s_tools_float_items[TOOLS_FI_COUNT] = {
         .flags      = 0u,
         .persist_id = 0u,
         .u.toggle   = { &s_tf_hud_en, on_tf_hud_chg },
+    },
+    [TOOLS_FI_AMB] = {
+        .label = "流畅取景|Smooth LV", .type = S1_UI_ENUM,
+        .flags = S1_UI_FLAG_HIDDEN,
+        .u.enm = { &s_amb_mode, k_amb_opts, AMB_COUNT, amb_select },
+    },
+    [TOOLS_FI_AMB_TRIM] = {
+        .label = "取景校准|Preview Trim", .type = S1_UI_INT, .flags = S1_UI_FLAG_HIDDEN,
+        .u.num = { &s_amb_trim, -1000, 1000, 21, 8, 3, "EV", amb_trim_change },
     },
     [TOOLS_FI_GD_EN] = {
         .label      = "构图辅助|Guides",
@@ -389,6 +406,9 @@ static void tools_sync_guides_float_visibility(void) {
 
 static void tools_sync_mon_float_visibility(void) {
     /* EI Monitor and False Color each have their own opt-in Quick Float switch (both default OFF). */
+    s_tools_float_items[TOOLS_FI_AMB].flags = s_amb_float ? 0u : S1_UI_FLAG_HIDDEN;
+    s_tools_float_items[TOOLS_FI_AMB_TRIM].flags =
+        s_amb_float && s_amb_mode == AMB_METER && !s_mon_enabled && !s_mon_fc_mode ? 0u : S1_UI_FLAG_HIDDEN;
     if (s_mon_float_en)
         s_tools_float_items[TOOLS_FI_MON_EN].flags &= (uint8_t)~S1_UI_FLAG_HIDDEN;
     else
@@ -417,6 +437,7 @@ static const S1UiPluginDesc s_tools_ui_desc = {
 
 static void tools_on_deinit(void *ctx, uint32_t reason) {
     (void)ctx;
+    amb_deinit();
     mon_on_deinit(reason);
     gd_on_deinit(reason);
     tf_on_deinit(reason);
@@ -433,6 +454,8 @@ int plugin_init(const S1SdkApi *api) {
     tf_reset_defaults();
     gd_reset_defaults();
     mon_reset_defaults();
+    s_amb_float = 0;
+    s_amb_trim = amb_milli(S1_PREVIEW_TRIM_STEPS);
     tf_load_presets_kv();
     if (!api->ui_register_plugin || api->ui_register_plugin(&s_tools_ui_desc) < 0)
         return -2;
@@ -440,9 +463,9 @@ int plugin_init(const S1SdkApi *api) {
     tools_sync_guides_float_visibility();
     tools_sync_mon_float_visibility();
 
-    if (api->deinit_register)
-        (void)api->deinit_register(tools_on_deinit, 0);
+    int deinit_ok = api->deinit_register && api->deinit_register(tools_on_deinit, 0) >= 0;
 
+    amb_init(deinit_ok);
     shto_init();
     shto_boot_sync_from_kv();
     tf_init();

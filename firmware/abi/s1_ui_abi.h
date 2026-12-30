@@ -200,9 +200,34 @@ typedef struct S1UiLvGuides {
     uint8_t reserved;
 } S1UiLvGuides;
 
+/* Optional display-only ambient tag in the existing 16-bit reserved
+ * field. Old plugins pass zero, old cores ignore the tag. 0..18 encodes
+ * -9..9 thirds. A relative baseline must never look like a meter sample. */
+#define S1_LV_AMB_METER  0x5100u
+#define S1_LV_AMB_REF    0x5200u
+#define S1_LV_AMB_CP     0x5301u
+#define S1_LV_AMB_WAIT   0x5302u
+#define S1_LV_AMB_LOST   0x5303u
+/* Keep the legacy values on whole thirds. Two disjoint 12-bit
+ * payloads carry finer meter and dial estimates in 1/256 EV. */
+#define S1_LV_AMB_FINE       0x6000u
+#define S1_LV_AMB_FINE_REF   0x7000u
+#define S1_LV_AMB_LIMIT_Q8   (6 * 256)
 /* Core-only warnings. Never accepted as a plugin's requested status. */
 #define S1_LV_QUEUE_WAIT  0x5401u
 #define S1_LV_QUEUE_ERROR 0x5402u
+static inline int s1_lv_amb_valid(uint16_t tag) {
+    return (tag >= S1_LV_AMB_METER && tag <= S1_LV_AMB_METER+18) ||
+           (tag >= S1_LV_AMB_REF && tag <= S1_LV_AMB_REF+18) ||
+           (tag >= S1_LV_AMB_FINE && tag <= S1_LV_AMB_FINE+2*S1_LV_AMB_LIMIT_Q8) ||
+           (tag >= S1_LV_AMB_FINE_REF && tag <= S1_LV_AMB_FINE_REF+2*S1_LV_AMB_LIMIT_Q8);
+}
+static inline int s1_lv_amb_q8(uint16_t tag) {
+    if (tag >= S1_LV_AMB_FINE)
+        return (int)(tag & 0xfffu) - S1_LV_AMB_LIMIT_Q8;
+    int step = (int)(tag & 255u) - 9;
+    return (step * 256 + (step < 0 ? -1 : 1)) / 3;
+}
 
 /* Live View bottom status/legend bar for EI & False Color (Zero-FPU safe!) */
 typedef struct S1UiLvMonitorBar {
