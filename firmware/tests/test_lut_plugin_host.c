@@ -1968,7 +1968,7 @@ static void test_optics_and_film_packs(const char *tmp_root) {
     recs[0].ycbcr_bytes = (uint32_t)sizeof(ycb17);
     recs[0].data_crc32 = data_crc;
 
-    strcpy(recs[1].title, "Velvia 100");
+    strcpy(recs[1].title, "Portra 400"); /* Same title, different input style. */
     recs[1].style_id = S1_STYLE_STD; recs[1].strength = 100u; recs[1].ycbcr_grid = 17u; recs[1].flags = 3u;
     s1_optics_set_defaults(&recs[1].optics);
     recs[1].optics.grain_mode = OPT_GRAIN_FINE; recs[1].optics.grain_str = 20u;
@@ -2016,8 +2016,12 @@ static void test_optics_and_film_packs(const char *tmp_root) {
     /* 4. Rescan & verify BOTH .S1F (2 stocks) AND .INI (1 stock) loaded, while BADPACK.S1F was rejected! */
     lut_scan_catalog();
     assert(s_film_cnt == 3u);
-    int idx_p400 = find_film_by_title("Portra 400");
-    int idx_g200 = find_film_by_title("Gold 200 INI");
+    int idx_p400 = find_film_by_title("Portra 400", S1_STYLE_VLOG);
+    int idx_std = find_film_by_title("Portra 400", S1_STYLE_STD);
+    int idx_g200 = find_film_by_title("Gold 200 INI", -1);
+    assert(idx_std > 0 && idx_p400 != idx_std);
+    assert(!find_film_by_title("Portra 400", -1)); /* ambiguous legacy binding */
+    assert(!find_film_by_title("Gold 200 INI", S1_STYLE_STD));
     assert(idx_p400 > 0 && idx_g200 > 0);
 
     /* Switch to Film Sim mode & activate Portra 400 -> loads LUT + optics + V-Log linkage! */
@@ -2033,6 +2037,17 @@ static void test_optics_and_film_packs(const char *tmp_root) {
     S1PhotoStats pstats;
     s1_photo_get_stats(&pstats);
     assert(pstats.active_count == 2u);
+
+    /* Exercise the KV path and a fresh catalog scan for both same-name records. */
+    for (int style = 0; style < 2; ++style) {
+        int idx = style ? idx_p400 : idx_std;
+        on_film_sel_chg(idx);
+        s_film_style = -1;
+        s_film_title[0] = 0;
+        lut_load_kv();
+        lut_scan_catalog();
+        assert(s_film_idx == idx && s_film_style == (style ? S1_STYLE_VLOG : S1_STYLE_STD));
+    }
 
     /* Switch to Gold 200 INI -> loads sibling .S1L + custom 9-point grain_luma! */
     on_film_sel_chg(idx_g200);

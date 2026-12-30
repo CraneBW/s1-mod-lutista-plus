@@ -188,6 +188,7 @@ static S1OpticsParams  s_film_optics;
 static int32_t         s_film_idx      = 0;   /* 0=OFF, 1..s_film_cnt */
 static int32_t         s_film_str      = 100; /* 0..100% */
 static char            s_film_title[24];
+static int32_t         s_film_style = -1; /* Old settings saved only the title. */
 static int32_t         s_opt_float_en  = 1;   /* Default ON: expose Glow & Grain in Quick Float */
 
 /* Mirror variables for Edit-Preset subpage, Optics subpage & Float sliders */
@@ -334,13 +335,20 @@ static uint8_t *get_dfs_io_buf(uint32_t *out_cap) {
 #endif
 }
 
-static int find_film_by_title(const char *title) {
+/* STD and V-Log packs may use the same title for every pair. Never use
+ * directory order to infer the input style of an old or missing selection. */
+static int find_film_by_title(const char *title, int32_t style) {
     if (!s_mem || !title || !title[0]) return 0;
+    int found = 0;
     for (uint32_t i = 0u; i < s_film_cnt; ++i) {
-        if (film_streq_ci(s_mem->films[i].title, title))
-            return (int)(i + 1u);
+        const S1FilmEntry *fe = &s_mem->films[i];
+        if ((style >= 0 && style != fe->style_id) || !film_streq_ci(fe->title, title))
+            continue;
+        if (found && s_mem->films[found - 1].style_id != fe->style_id)
+            return 0;
+        if (!found) found = (int)(i + 1u);
     }
-    return 0;
+    return found;
 }
 
 static S1OpticsParams *get_active_optics_mut(void) {
@@ -559,7 +567,8 @@ static void lut_scan_catalog(void) {
     s_film_cnt = s1_film_scan_all(s_api, s_mem->film_ini_buf, (uint32_t)sizeof(s_mem->film_ini_buf),
                                   probe_io, probe_cap, s_mem->films);
     s_loaded_film_id = 0u;
-    s_film_idx = find_film_by_title(s_film_title);
+    s_film_idx = find_film_by_title(s_film_title, s_film_style);
+    if (s_film_idx > 0) s_film_style = s_mem->films[s_film_idx - 1].style_id;
 }
 
 /* Lazy rescan if card mounted after early boot plugin_init() */
@@ -1299,6 +1308,7 @@ static void lut_save_kv(int do_flush) {
     (void)s_api->kv_set_blob(s_kv, "f_op", &s_free_optics, (uint32_t)sizeof(S1OpticsParams));
 
     (void)s_api->kv_set_str(s_kv, "fm_nm", s_film_title);
+    if (s_film_title[0]) (void)s_api->kv_set_i32(s_kv, "fm_src", s_film_style);
     (void)s_api->kv_set_i32(s_kv, "fm_st", s_film_str);
     (void)s_api->kv_set_blob(s_kv, "fm_op", &s_film_optics, (uint32_t)sizeof(S1OpticsParams));
     (void)s_api->kv_set_i32(s_kv, "op_fl", s_opt_float_en ? 1 : 0);
@@ -1327,6 +1337,7 @@ static void lut_load_kv(void) {
             s1_optics_set_defaults(&s_preset_optics[i]);
     }
     s_film_title[0] = '\0';
+    s_film_style = -1;
     s_film_str = 100;
     s_opt_float_en = 1;
 
@@ -1362,6 +1373,8 @@ static void lut_load_kv(void) {
 
     if (s_api->kv_get_str(s_kv, "fm_nm", s_film_title, sizeof(s_film_title), 0) != S1_KV_OK)
         s_film_title[0] = '\0';
+    if (s_film_title[0] && s_api->kv_get_i32(s_kv, "fm_src", &v) == S1_KV_OK && v >= 0 && v < S1_STYLE_COUNT)
+        s_film_style = v;
     if (s_api->kv_get_i32(s_kv, "fm_st", &v) == S1_KV_OK && v >= 0 && v <= 100) s_film_str = v;
     blen = 0u;
     if (s_api->kv_get_blob(s_kv, "fm_op", &s_film_optics, (uint32_t)sizeof(S1OpticsParams), &blen) == S1_KV_OK &&
@@ -1606,12 +1619,14 @@ static void on_preset_sel_chg(int32_t idx) {
 }
 
 static void on_film_sel_chg(int32_t idx) {
+    s_film_style = -1;
     if (s_film_cnt == 0u || !s_mem) { s_film_idx = 0; s_film_title[0] = '\0'; return; }
     if (idx < 0 || (uint32_t)idx > s_film_cnt) idx = 0;
     s_film_idx = idx;
     if (idx > 0) {
         const S1FilmEntry *fe = &s_mem->films[idx - 1];
         lut_str_copy(s_film_title, sizeof(s_film_title), fe->title);
+        s_film_style = fe->style_id;
         s_film_str = (int32_t)fe->strength;
         s_film_optics = fe->optics;
         s1_optics_clamp(&s_film_optics);
