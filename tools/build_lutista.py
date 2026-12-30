@@ -438,6 +438,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Build Lutista+ ARM core, plug-ins and companion.")
     parser.add_argument("--build-only", action="store_true",
                         help="omit host test suites for focused QEMU work, retaining all binary audits")
+    parser.add_argument("--with-flash", action="store_true",
+                        help="include optional Slot 7 digital flash tools, settings default off")
     args = parser.parse_args()
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     SD_OUT.mkdir(parents=True, exist_ok=True)
@@ -481,7 +483,7 @@ def main() -> None:
     LUTISTA_OUT.mkdir(parents=True, exist_ok=True)
     # Remove any legacy root plugin files so out/sd_card/ root only keeps S1_DK.BIN + LUTISTA/ + LUT/
     for legacy_fn in ("S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P",
-                      "REMOTE.S1P", "BACKUP.S1P", "UI_STOCK.S1P", "S1_WEB.ELF", "SHA256SUMS.txt"):
+                      "REMOTE.S1P", "BACKUP.S1P", "UI_STOCK.S1P", "FLASH.S1P", "S1_WEB.ELF", "SHA256SUMS.txt"):
         (SD_OUT / legacy_fn).unlink(missing_ok=True)
 
     build_blob(
@@ -563,6 +565,20 @@ def main() -> None:
         max_stack=512,
     )
 
+    if args.with_flash:
+        build_blob(
+            name="FLASH",
+            sources=[PLUG_DIR / "flash_plugin.c"],
+            base_va=S1_PLUGIN_ARENA_VA + 7 * S1_PLUGIN_SLOT_SIZE,
+            max_size=S1_PLUGIN_SLOT_SIZE,
+            entry_section=".text.plugin_init",
+            entry_sym="plugin_init",
+            hdr_magic=S1_PLUGIN_HDR_MAGIC,
+            abi_minor=5,
+            out_file=LUTISTA_OUT / "FLASH.S1P",
+            max_stack=384,
+        )
+
     (LUTISTA_OUT / "S1_PLUG.LST").write_bytes(
         b"# Lutista+ Plugin List (DC-S1 V2.40)\r\n"
         b"LUT.S1P\r\n"
@@ -571,6 +587,7 @@ def main() -> None:
         b"REMOTE.S1P\r\n"
         b"BACKUP.S1P\r\n"
         b"#UI_STOCK.S1P\r\n"  # Uncomment to select the optional skin.
+        + (b"FLASH.S1P\r\n" if args.with_flash else b"")
     )
 
     # Generate sample LUTs under out/sd_card/LUT/ for immediate QEMU & first-boot testing
@@ -588,6 +605,8 @@ def main() -> None:
         "LUTISTA/UI_STOCK.S1P",
         "LUTISTA/S1_WEB.ELF",
     ]
+    if args.with_flash:
+        manifest_files.append("LUTISTA/FLASH.S1P")
     for rel in manifest_files:
         h = hashlib.sha256((SD_OUT / rel).read_bytes()).hexdigest()
         sums.append(f"{h}  {rel}")

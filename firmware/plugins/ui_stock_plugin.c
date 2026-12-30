@@ -107,8 +107,7 @@ static uint8_t tools_group(const S1UiPluginDesc *d, unsigned i) {
     unsigned id = tools_source_id(it);
     /* Only a page with no key of its own or in its children can be the
      * optional Flash row. Never absorb Guides if the slot is omitted. */
-    if (!id && prev && it->type == S1_UI_SUBPAGE && prev->type == S1_UI_SUBPAGE &&
-        is_ambient_setting(tools_source_id(prev))) return MONITOR;
+    if (!id && it->type == S1_UI_SUBPAGE) return MONITOR;
     if (id == 28 && it->type == S1_UI_PICKER) return QUICK;
     if (id == 1 || (prev && it->type == S1_UI_INFO && prev->persist_id == 1)) return CURTAIN;
     if ((id >= 2 && id <= 5) || (id >= 40 && id <= 43) || (id >= 50 && id <= 57)) return FOCUS;

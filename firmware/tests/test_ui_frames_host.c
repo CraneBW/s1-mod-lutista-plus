@@ -475,9 +475,9 @@ static void inventory(void) {
     group(1, 0, VIDEO, "017", "400");
     group(1, 1, CARDS, "23456", "23000");
     group(2, 0, MONITOR, "01", "0E");
-    group(2, 1, GUIDES, "2", "0");
-    group(2, 2, FOCUS, "34", "20");
-    group(2, 3, CURTAIN, "56", "10");
+    group(2, 1, GUIDES, "3", "0");
+    group(2, 2, FOCUS, "45", "20");
+    group(2, 3, CURTAIN, "67", "10");
     group(2, 4, QUICK, "01", "00");
     group(3, 0, EXPORT, "012", "000");
     key(0x10);

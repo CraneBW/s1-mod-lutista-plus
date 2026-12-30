@@ -11,7 +11,7 @@
  *        and Live View Indicator (stock focus box + right-side sharpness meter)
  *      - Active only in Live View photo + effective MF + Drive Dial 1..3 (Single / Burst I / II)
  *   3. Live View Composition Guides (tools_guides.h)
- *      - Master toggle and settings on one page
+ *      - Master toggle (KV-persisted) + dedicated Settings subpage
  *      - 7 Frame Ratios, 7 Composition Grids, 2 Independent Safe Areas (Zero-FPU OSD overlay)
  *      - Optional "Show in Quick Float" toggle dynamically adds/removes Guides in TOOLS float
  *   4. Live View Exposure Monitor (tools_monitor.h)
@@ -232,7 +232,7 @@ static const S1UiPage s_mon_settings_page = {
 
 /* Subpage entries have no KV key. The first child owns the original
  * persisted switch; both layouts and Remote see the same static page. */
-static const S1UiItem s_tools_menu_items[] = {
+static S1UiItem s_tools_menu_items[] = {
     {
         .label = "EI 曝光监看|EI Monitor", .type = S1_UI_SUBPAGE,
         .u.subpage = { .page = &s_mon_settings_page, .fmt_summary = mon_fmt_settings_summary },
@@ -243,6 +243,10 @@ static const S1UiItem s_tools_menu_items[] = {
         .flags      = S1_UI_FLAG_PERSIST,
         .persist_id = 14u,
         .u.enm      = { &s_mon_fc_mode, k_mon_fc_opts, MON_FC_MODE_COUNT, on_mon_param_chg },
+    },
+    {
+        .label = "闪光灯设置|Flash Settings", .type = S1_UI_SUBPAGE,
+        .flags = S1_UI_FLAG_HIDDEN | S1_UI_FLAG_DISABLED,
     },
     {
         .label = "构图辅助|Composition Guides", .type = S1_UI_SUBPAGE,
@@ -445,6 +449,15 @@ int plugin_init(const S1SdkApi *api) {
     if (api->deinit_register)
         (void)api->deinit_register(tools_on_deinit, 0);
 
+    if (S1_SKIN_SDK_HAS(api, ui_link_flash) && ((const S1UiSkinSdk *)api)->ui_link_flash) {
+        for (unsigned i=0; i<s_tools_ui_desc.main_count; ++i) {
+            S1UiItem *it = &s_tools_menu_items[i];
+            if (it->type == S1_UI_SUBPAGE && !it->u.subpage.page) {
+                (void)((const S1UiSkinSdk *)api)->ui_link_flash(it, 0);
+                break;
+            }
+        }
+    }
     shto_init();
     shto_boot_sync_from_kv();
     tf_init();

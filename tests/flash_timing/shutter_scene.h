@@ -29,10 +29,15 @@ static void flash_edit(unsigned value)
         unsigned count=host->items(items,64), cursor=host->cursor();
         REQUIRE(count && count<=64 && cursor<count);
         const S1UiItem *it=items[cursor];
-        if (eq(it->label,"构图辅助|Composition Guides")) {
+        if (it->type == S1_UI_SUBPAGE && eq(it->label,"构图辅助|Composition Guides")) {
+            flash_tap(FLASH_SET);
+            continue;
+        }
+        if (it->persist_id == 6) { /* Same switch in the baseline root and the new page. */
             REQUIRE(it->type == S1_UI_TOGGLE);
             if ((unsigned)*it->u.toggle.val != value) flash_tap(FLASH_SET);
             REQUIRE((unsigned)*it->u.toggle.val == value);
+            if (host->state->nav_depth) flash_tap(FLASH_BACK);
             return;
         }
         flash_tap(FLASH_DOWN);

@@ -970,7 +970,7 @@ static void test_guides_layout_kv_and_float_toggle(void) {
     s1_ui_open_menu();
     const S1UiItem *m_items[16];
     uint16_t m_cnt = s1_ui_get_active_items(m_items, 16u);
-    assert(m_cnt == 9u); /* 7 TOOLS main items + 2 injected float items */
+    assert(m_cnt == 9u); /* visible TOOLS main items + 2 injected float items */
     *m_items[m_cnt - 2u]->u.toggle.val = 1; /* Enable TOOLS float */
     s1_ui_close();
 
