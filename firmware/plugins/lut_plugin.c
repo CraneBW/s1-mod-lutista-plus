@@ -155,6 +155,7 @@ static uint32_t        s_comp_grid     = 17u;
 static uint8_t         s_comp_ready    = 0u;
 static uint8_t         s_comp_is_mono  = 0u;
 static uint8_t         s_beef_ready    = 0u;
+static uint8_t         s_vlog_active   = 0u; /* Published film, not the pending picker row. */
 static int32_t         s_last_apply_rc = 0;
 static char            s_loaded_l1[64];
 static char            s_loaded_l2[64];
@@ -663,11 +664,34 @@ static void sync_edit_and_float_mirrors(void) {
     s_opt_grain_chroma = (int32_t)op->grain_chroma;
 }
 
-/* --- Photo Style Linkage (strictly per user spec: OFF/Unset -> STD) --- */
+static int lut_raw_is_vlog(uint8_t raw) {
+    return raw == 0x0Au || raw == 0x24u;
+}
+
+static int lut_vlog_confirmed(void) {
+    return s_api && s_api->style_get_fw_raw && lut_raw_is_vlog(s_api->style_get_fw_raw());
+}
+
+/* A manual V-Log selection (including the alias) needs no write. Never
+ * enqueue a deferred change in playback or trust a setter without readback. */
+static int lut_confirm_film_vlog(int allow_switch) {
+    if (lut_vlog_confirmed()) return 1;
+    if (!allow_switch || !s_style_link || !s_api || !s_api->style_get_fw_raw ||
+        !s_api->style_apply_safe || s1_lv_is_playback(&s_lv) ||
+        (s_api->key_get_screen_state && s_api->key_get_screen_state() == S1_KEY_SCOPE_PLAYBACK))
+        return 0;
+    return s_api->style_apply_safe(S1_STYLE_VLOG) == 0 && lut_vlog_confirmed();
+}
+
+/* --- Photo Style Linkage --- */
 static void lut_apply_style_linkage(void) {
     if (!s_api || !s_api->style_apply_safe || !s_style_link)
         return;
 
+    /* Browsing a disabled film must not reset a manual selection to STD.
+     * V-Log film has already been confirmed before publishing its table. */
+    if (s_work_mode == LUT_WORK_FILM && (!s_enabled || !s_comp_ready || s_vlog_active))
+        return;
     uint8_t target = S1_STYLE_STD;
     if (s_enabled && s_comp_ready && has_active_lut_recipe()) {
         const char *l1, *l2;
@@ -726,6 +750,7 @@ static int lut_ensure_slot_loaded(const char *fname, char loaded_name[64],
 static int lv_want_enable(void) {
     uint16_t *cur_beef = lut_beef_ptr(s_beef_idx);
     return (s_enabled && s_comp_ready && s_beef_ready && cur_beef &&
+            (!s_vlog_active || lut_vlog_confirmed()) &&
             (s_avio_h != S1_AVIO_INVALID_HANDLE
                  ? (cur_beef[0] == 0xBEEFu && cur_beef[1] == 1u)
                  : s1_lv_beef_valid(&s_lv)));
@@ -751,6 +776,25 @@ static void sync_photo_active(int active) {
     }
 }
 
+/* UI thread only. Retain the selection for an explicit retry, but retire
+ * both photo handles (including optics), the display layer and metadata. */
+static void lut_stop_film(const char *reason) {
+    s_enabled = 0;
+    s_last_apply_rc = -2;
+    s_beef_ready = s_comp_ready = 0u;
+    s_deferred_uitsk_sync = 0u;
+    sync_photo_active(0);
+    s_vlog_active = 0u;
+    lut_avio_sync(0);
+    s1_exif_set_text(0);
+    if (s_api && s_api->kv_set_i32 && s_kv != S1_KV_INVALID_HANDLE)
+        (void)s_api->kv_set_i32(s_kv, "en", 0); /* Deferred save, no flush. */
+    if (s_api && s_api->ui_show_toast)
+        s_api->ui_show_toast(reason, S1_UI_TOAST_WARN);
+}
+
+static const char k_vlog_required[] = "请先选 V-Log，再开启胶片|Select V-Log and retry";
+
 static void lut_on_photo_full_noop(void *ctx, S1PhotoPass *pass) {
     (void)ctx;
     (void)pass;
@@ -774,7 +818,7 @@ static uint32_t lut_bake_now_ms(void) {
 
 static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     (void)ctx;
-    if (!pass || !s_enabled || !s_mem)
+    if (!pass || !s_enabled || !s_mem || (s_vlog_active && !lut_raw_is_vlog(pass->photo_style_raw)))
         return;
     const S1OpticsParams *opt = get_active_optics_mut();
     int do_glow  = s1_optics_glow_active(opt);
@@ -801,7 +845,7 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     } else if (s_dither == 1) {
         /* Auto-select Pre-LUT Deband on 24MP DC-S1 V-Log (0x0A / 0x24), fast 32x32 Blue Noise
          * STRONG on V-Log previews (<2560), and STD Blue Noise on gamma-encoded Photo Styles. */
-        int is_vlog = (pass->photo_style_raw == 0x0Au || pass->photo_style_raw == 0x24u);
+        int is_vlog = lut_raw_is_vlog(pass->photo_style_raw);
         dmode = is_vlog ? ((pass->w >= 2560u) ? S1_LUT_DITHER_DEBAND : S1_LUT_DITHER_STRONG)
                         : S1_LUT_DITHER_STD;
     }
@@ -1033,12 +1077,18 @@ static void lut_apply_all(int allow_style_switch) {
 
     const S1OpticsParams *opt = get_active_optics_mut();
     int want_lut = has_active_lut_recipe();
+    int needs_vlog = 0;
     int want_opt = s1_optics_any_active(opt);
 
+    if (s_enabled && s_work_mode == LUT_WORK_FILM && s_film_title[0] && !s_film_idx) {
+        lut_stop_film("请重新选择胶片|Reselect film stock");
+        goto out_unlock;
+    }
     if (!s_enabled || (!want_lut && !want_opt)) {
         s_comp_ready = 0u;
         s_beef_ready = 0u;
         sync_photo_active(0);
+        s_vlog_active = 0u;
         lut_avio_sync(0);
         if (allow_style_switch) lut_apply_style_linkage();
         goto out_unlock;
@@ -1055,6 +1105,7 @@ static void lut_apply_all(int allow_style_switch) {
     /* Drain any in-flight CDU bake BEFORE mutating s_mem->lut1_raw / comp_ycbcr / grain_tile! */
     s_comp_ready = 0u;
     sync_photo_active(0);
+    s_vlog_active = 0u;
 
     if (s1_optics_grain_active(opt))
         s1_optics_prepare_grain(&s_mem->optics, opt);
@@ -1084,23 +1135,18 @@ static void lut_apply_all(int allow_style_switch) {
             goto out_unlock;
         }
         const S1FilmEntry *fe = &s_mem->films[s_film_idx - 1];
+        needs_vlog = fe->style_id == S1_STYLE_VLOG;
         if (s_loaded_film_id != (uint32_t)s_film_idx || s_lut1_grid == 0u) {
             uint32_t io_cap = 0u;
             uint8_t *io_ptr = get_dfs_io_buf(&io_cap);
             int rc = s1_film_load_lut(s_api, fe, io_ptr, io_cap, next_beef, s_mem->lut1_raw, &s_lut1_grid);
             if (rc != 0) {
-                s_last_apply_rc = rc;
                 s_loaded_film_id = 0u;
                 s_lut1_grid = 0u;
                 s_loaded_l1[0] = '\0';
-                s_beef_ready = 0u;
-                lut_avio_sync(0);
-                if (s_api && s_api->ui_show_toast)
-                    s_api->ui_show_toast(rc == -6 ? "胶片包校验失败|Film Pack CRC Error"
-                                                  : "胶片包读取失败|Film Pack Read Error",
-                                         S1_UI_TOAST_WARN);
-                if (want_opt) sync_photo_active(1);
-                if (allow_style_switch) lut_apply_style_linkage();
+                lut_stop_film(rc == -6 ? "胶片包校验失败|Film Pack CRC Error"
+                                       : "胶片包读取失败|Film Pack Read Error");
+                s_last_apply_rc = rc;
                 goto out_unlock;
             }
             s_loaded_film_id = (uint32_t)s_film_idx;
@@ -1151,6 +1197,15 @@ static void lut_apply_all(int allow_style_switch) {
         goto out_unlock;
     }
 
+    /* Only request the stock style after the selected external pack passed CRC. */
+    if (needs_vlog) {
+        if (!lut_vlog_confirmed()) lut_avio_sync(0);
+        if (!lut_confirm_film_vlog(allow_style_switch)) {
+            lut_stop_film(k_vlog_required);
+            goto out_unlock;
+        }
+    }
+
     /* Compose into INACTIVE ping-pong 0xBEEF buffer so live AVIO DMA never sees torn data */
     s_comp_grid = s1_lut_compose_dual_ex(
         p1, s_lut1_grid, s1,
@@ -1166,6 +1221,14 @@ static void lut_apply_all(int allow_style_switch) {
     if (s_api && s_api->dcache_clean)
         s_api->dcache_clean((uint32_t)(uintptr_t)next_beef, S1L_BEEF9_BYTES);
 
+    /* The table build may have crossed a stock style change. */
+    if (needs_vlog) {
+        if (!lut_vlog_confirmed()) {
+            lut_stop_film(k_vlog_required);
+            goto out_unlock;
+        }
+        s_vlog_active = 1u;
+    }
     s_beef_idx = next_idx;
     s1_lv_avio_set_buf(&s_lv, next_beef);
     s_comp_ready = 1u;
@@ -1222,6 +1285,9 @@ static void lut_flush_deferred(void) {
 
 static void lut_heartbeat_tick(void) {
     if (s_batch_busy) return;
+    if (s_vlog_active && !s_reconfig_busy && !s_defer_apply && !s1_lv_is_playback(&s_lv) &&
+        !lut_vlog_confirmed())
+        lut_stop_film(k_vlog_required);
     if (!s_exif_hooks_ok)
         s1_exif_try_install(s_api);
     if (s_avio_h == S1_AVIO_INVALID_HANDLE) {
@@ -1993,6 +2059,7 @@ static void lut_prepare_active_from_worker(void) {
         s_lv.pending_dirty   = 1u;
         s1_lv_mark_force_dirty(&s_lv);
     }
+    s_vlog_active = 0u; /* The worker publishes free LUTs and presets only. */
     s_comp_ready = 1u;
     s_beef_ready = 1u;
 
@@ -2765,6 +2832,7 @@ int plugin_init(const S1SdkApi *api) {
     s_api = api;
     s_kv  = api->kv_open_self ? api->kv_open_self() : S1_KV_INVALID_HANDLE;
     s_beef_idx = 0u;
+    s_vlog_active = 0u;
     s_reconfig_busy = 0u;
     s_glow_busy = 0u;
     s_loaded_film_id = 0u;

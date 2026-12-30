@@ -1717,6 +1717,16 @@ static void test_avio_playback_hw_gate_and_tick(void) {
     printf("[PASS] test_avio_playback_hw_gate_and_tick\n");
 }
 
+/* The SDK can decline a request, defer it, or return before the effective
+ * source changes. In these cases the test backend deliberately stays STD. */
+static int film_style_result;
+static unsigned film_style_attempts;
+static int film_style_without_change(uint8_t style) {
+    assert(style == S1_STYLE_VLOG);
+    ++film_style_attempts;
+    return film_style_result;
+}
+
 static void test_optics_and_film_packs(const char *tmp_root) {
     /* 1. Glow (Black Mist & Halation) + spektrafilm Analog Film Grain physics verification */
     S1SdkApi api = build_host_api();
@@ -2048,6 +2058,70 @@ static void test_optics_and_film_packs(const char *tmp_root) {
         lut_scan_catalog();
         assert(s_film_idx == idx && s_film_style == (style ? S1_STYLE_VLOG : S1_STYLE_STD));
     }
+
+    /* Start on a real active STD recipe. A failed change must retire the old
+     * layer, both photo handles, and EXIF, without retrying on each tick. */
+    on_style_link_chg(1);
+    on_film_sel_chg(idx_std);
+    assert(lv_want_enable() && s1_style_get_fw_raw() == 0u);
+    api.style_apply_safe = film_style_without_change;
+    const int results[] = {-2, -1, 1, 0};
+    for (unsigned j = 0; j < sizeof(results) / sizeof(results[0]); ++j) {
+        film_style_result = results[j];
+        film_style_attempts = 0;
+        if (!j) on_film_sel_chg(idx_p400);
+        else on_enabled_chg(1);
+        lut_heartbeat_tick();
+        lut_heartbeat_tick();
+        s1_photo_get_stats(&pstats);
+        assert(film_style_attempts == 1 && !s_enabled && !lv_want_enable());
+        assert(!s_comp_ready && !s_beef_ready && !s_exif_ready && !pstats.active_count);
+        assert(s_film_idx == idx_p400 && s1_style_get_fw_raw() == 0u);
+    }
+
+    /* Linkage off cannot convert STD. A manual V-Log selection, either raw
+     * spelling, must survive browsing, activation and a disabled master. */
+    on_style_link_chg(0);
+    on_enabled_chg(1);
+    assert(!s_enabled && film_style_attempts == 1);
+    for (int alias = 0; alias <= 1; ++alias) {
+        uint8_t raw = alias ? 0x24u : 0x0au;
+        s1_style_host_reset(raw);
+        on_style_link_chg(alias);
+        on_film_sel_chg(idx_p400);
+        on_enabled_chg(1);
+        assert(s_enabled && lv_want_enable() && s_vlog_active && film_style_attempts == 1);
+        s1_photo_get_stats(&pstats);
+        assert(pstats.active_count == 2u);
+        memset(y_buf, 100, sizeof(y_buf));
+        memset(c_buf, 0, sizeof(c_buf));
+        pass.modified = 0u;
+        pass.photo_style_raw = 0;
+        lut_on_photo_pass(0, &pass);
+        assert(!pass.modified && c_buf[1] == 0);
+        pass.photo_style_raw = raw;
+        lut_on_photo_pass(0, &pass);
+        assert(pass.modified && c_buf[1] != 0);
+        on_enabled_chg(0);
+        assert(s1_style_get_fw_raw() == raw && film_style_attempts == 1);
+    }
+
+    /* Restore uses the already-effective style only. A fresh explicit
+     * request can activate an allowed camera, and later drift turns it off. */
+    api.style_apply_safe = s1_style_apply_safe;
+    s1_style_host_reset(0u);
+    s_enabled = 1;
+    lut_apply_all(0);
+    assert(!s_enabled && !s1_style_host_set_calls());
+    on_enabled_chg(1);
+    assert(s_enabled && lv_want_enable() && s1_style_host_set_calls() == 1u);
+    s1_style_host_reset(0u);
+    assert(!lv_want_enable());
+    lut_heartbeat_tick();
+    s1_photo_get_stats(&pstats);
+    assert(!s_enabled && !s_exif_ready && !pstats.active_count && !s1_style_host_set_calls());
+    on_enabled_chg(1);
+    assert(lv_want_enable());
 
     /* Switch to Gold 200 INI -> loads sibling .S1L + custom 9-point grain_luma! */
     on_film_sel_chg(idx_g200);
