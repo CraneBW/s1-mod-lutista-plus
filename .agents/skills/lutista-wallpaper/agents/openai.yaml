@@ -1,0 +1,4 @@
+interface:
+  display_name: "Lutista+ 菜单背景"
+  short_description: "把照片制成相机菜单背景，核验亮版文件并排查显示问题"
+  default_prompt: "用 $lutista-wallpaper 将我选的图片做成明亮的菜单背景，先在本地生成并校验。"
