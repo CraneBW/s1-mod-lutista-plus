@@ -163,19 +163,20 @@ static inline void s1_lut_fill_identity(uint32_t *out_tbl, uint32_t grid) {
     }
 }
 
-/* Build AVIO 9^3 6-bit RGB 0xBEEF v1 table from any 17^3 or 33^3 Direct-YCbCr table.
- * Uses BT.601 Full-Range RGB <-> YCbCr matching Panasonic's photo pipeline. */
-static inline void s1_lut_build_beef9_from_ycbcr(const uint32_t *ycbcr_tbl, uint32_t grid,
-                                                 uint16_t out_beef9[S1L_BEEF9_WORDS]) {
-    for (uint32_t i = 0u; i < S1L_BEEF9_WORDS; ++i)
+/* Sample the resident recipe at nine RGB input levels per axis. Shape
+ * before BT.601 conversion and tetrahedral lookup, quantize only once. */
+static inline void s1_lut_build_beef9_levels(const uint32_t *ycbcr_tbl, uint32_t grid,
+                                            const uint8_t levels[9], uint16_t out_beef9[S1L_BEEF9_WORDS]) {
+    /* All 729 slots are written below; only the DMA padding needs clearing. */
+    for (uint32_t i = 2u + 729u * 2u; i < S1L_BEEF9_WORDS; ++i)
         out_beef9[i] = 0u;
 
     for (uint32_t bi = 0u; bi < 9u; ++bi) {
-        int32_t b = (int32_t)((bi == 8u) ? 255u : (bi * 32u));
+        int32_t b = levels[bi];
         for (uint32_t gi = 0u; gi < 9u; ++gi) {
-            int32_t g = (int32_t)((gi == 8u) ? 255u : (gi * 32u));
+            int32_t g = levels[gi];
             for (uint32_t ri = 0u; ri < 9u; ++ri) {
-                int32_t r = (int32_t)((ri == 8u) ? 255u : (ri * 32u));
+                int32_t r = levels[ri];
 
                 /* BT.601 Full-Range RGB -> YCbCr (Q8) */
                 int32_t y_q8  =  77 * r + 150 * g +  29 * b;
@@ -206,6 +207,12 @@ static inline void s1_lut_build_beef9_from_ycbcr(const uint32_t *ycbcr_tbl, uint
     }
     out_beef9[0] = 0xBEEFu;
     out_beef9[1] = 1u;
+}
+
+static inline void s1_lut_build_beef9_from_ycbcr(const uint32_t *ycbcr_tbl, uint32_t grid,
+                                                 uint16_t out_beef9[S1L_BEEF9_WORDS]) {
+    static const uint8_t original[9] = {0, 32, 64, 96, 128, 160, 192, 224, 255};
+    s1_lut_build_beef9_levels(ycbcr_tbl, grid, original, out_beef9);
 }
 
 /* Compose Dual LUT (LUT1 @ pct1 -> LUT2 @ pct2) in Q8 intermediate precision

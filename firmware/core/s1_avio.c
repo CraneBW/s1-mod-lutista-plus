@@ -30,6 +30,8 @@ typedef struct AvioLayerRec {
     uint8_t             reserved;
     int32_t             owner_slot;
     const uint16_t     *beef_src;
+    const uint8_t      *levels;
+    s1_avio_render_fn   render;
     s1_avio_lower_cb_fn on_lower_change;
     void               *ctx;
 } AvioLayerRec;
@@ -37,6 +39,7 @@ typedef struct AvioLayerRec {
 static AvioLayerRec s_layers[S1_AVIO_MAX_LAYERS];
 static int32_t      s_loading_owner = -1;
 static int32_t      s_active_idx    = -1;
+static int32_t      s_input_idx     = -1;
 
 /* Core-owned 64B-aligned double ping-pong hardware DMA buffer (zero tearing, zero UAF) */
 static uint16_t s_hw_beef[2][S1_AVIO_BEEF9_WORDS] __attribute__((aligned(64)));
@@ -243,7 +246,7 @@ static int avio_layer_available(const AvioLayerRec *rec) {
     return avio_table_valid(rec->beef_src);
 }
 
-static void avio_sync_hw(void) {
+static void avio_sync_hw(int lcd_only) {
     int want = avio_want_enable();
     volatile uint32_t *ptrs = avio_slot_ptrs();
     int pb = avio_is_playback();
@@ -294,7 +297,8 @@ static void avio_sync_hw(void) {
     avio_bind_slot1();
     s_applied = 1u;
     if (sup == 0u) {
-        avio_mark_force_dirty();
+        if (lcd_only) avio_mark_lcd_dirty();
+        else avio_mark_force_dirty();
         s_pending_dirty = 0u;
         avio_call_fw_apply(1u);
     } else {
@@ -302,36 +306,60 @@ static void avio_sync_hw(void) {
     }
 }
 
-/* Recompute winning layer (highest priority active layer) and copy into inactive ping-pong buf. */
-static void avio_arbitrate(int32_t changed) {
+static int32_t avio_best_below(unsigned ceiling) {
     int32_t best = -1;
     uint8_t best_pri = 0u;
     for (uint32_t i = 0u; i < S1_AVIO_MAX_LAYERS; ++i) {
-        if (!avio_layer_available(&s_layers[i]))
+        if (s_layers[i].priority >= ceiling || !avio_layer_available(&s_layers[i]))
             continue;
         if (best < 0 || s_layers[i].priority > best_pri) {
             best     = (int32_t)i;
             best_pri = s_layers[i].priority;
         }
     }
+    return best;
+}
 
+static void avio_arbitrate(int32_t changed) {
+    int32_t best = avio_best_below(256u);
     if (best < 0 || s_layers[best].active == S1_AVIO_ACTIVE_NEUTRAL) {
         s_active_idx = -1;
+        s_input_idx  = -1;
         s_hw_valid   = 0u;
-        avio_sync_hw();
+        avio_sync_hw(0);
         return;
+    }
+
+    /* Ambient is an input to the creative owner, not a replacement.
+     * Its own table is used only when there is no creative layer.
+     * EI, false color and higher overrides never publish levels. */
+    int32_t input = -1;
+    if (s_layers[best].levels) {
+        int32_t lower = avio_best_below(S1_AVIO_PRI_MONITOR);
+        if (lower >= 0 && s_layers[lower].priority == S1_AVIO_PRI_LUT) {
+            if (s_layers[lower].render) input = best;
+            best = lower;
+        }
     }
 
     /* Hidden sources remain available for restoration. If the owner of
      * the current table does not subscribe to them, its bytes cannot
      * have changed with this update. Leave the scanout banks alone. */
-    if (best == s_active_idx && changed != best && s_hw_valid && !s_layers[best].on_lower_change)
+    if (best == s_active_idx && changed != best && input == s_input_idx &&
+        (input < 0 || changed != input) && s_hw_valid && !s_layers[best].on_lower_change)
         return;
     uint8_t next_idx = (uint8_t)(s_hw_idx ^ 1u);
     uint16_t *dst = s_hw_beef[next_idx];
     const uint16_t *src = s_layers[best].beef_src;
-    for (uint32_t w = 0u; w < S1_AVIO_BEEF9_WORDS; ++w)
-        dst[w] = src[w];
+    int rendered = 0;
+    if (input >= 0) {
+        dst[0] = 0; /* A declined render must not reuse an earlier bank. */
+        rendered = s_layers[best].render(src, s_layers[input].levels, dst) == 1 && avio_table_valid(dst);
+    }
+    if (!rendered) {
+        for (uint32_t w = 0u; w < S1_AVIO_BEEF9_WORDS; ++w)
+            dst[w] = src[w];
+    }
 #ifndef S1_HOST_TEST
     __asm__ volatile("dmb sy" ::: "memory");
 #endif
@@ -340,8 +368,9 @@ static void avio_arbitrate(int32_t changed) {
     s_hw_idx        = next_idx;
     s_hw_valid      = 1u;
     s_active_idx    = best;
+    s_input_idx     = input;
     s_pending_dirty = 1u;
-    avio_sync_hw();
+    avio_sync_hw(0);
 }
 
 static void avio_notify_higher(uint8_t changed_pri) {
@@ -531,18 +560,22 @@ static void avio_sched_tick(void *ctx) {
 #endif /* !S1_HOST_TEST */
 
 /* --- Public Core Lifecycle & Plugin API --- */
+static void avio_clear_layer(AvioLayerRec *layer) {
+    layer->in_use = layer->active = layer->priority = 0u;
+    layer->owner_slot = -1;
+    layer->beef_src = 0;
+    layer->levels = 0;
+    layer->render = 0;
+    layer->on_lower_change = 0;
+    layer->ctx = 0;
+}
+
 int s1_avio_init(void) {
-    for (uint32_t i = 0u; i < S1_AVIO_MAX_LAYERS; ++i) {
-        s_layers[i].in_use          = 0u;
-        s_layers[i].active          = 0u;
-        s_layers[i].priority        = 0u;
-        s_layers[i].owner_slot      = -1;
-        s_layers[i].beef_src        = 0;
-        s_layers[i].on_lower_change = 0;
-        s_layers[i].ctx             = 0;
-    }
+    for (uint32_t i = 0u; i < S1_AVIO_MAX_LAYERS; ++i)
+        avio_clear_layer(&s_layers[i]);
     s_loading_owner   = -1;
     s_active_idx      = -1;
+    s_input_idx       = -1;
     s_hw_idx          = 0u;
     s_hw_valid        = 0u;
     s_in_notify       = 0u;
@@ -580,12 +613,10 @@ int s1_avio_init(void) {
 
 void s1_avio_shutdown(void) {
     avio_clear_receipts();
-    for (uint32_t i = 0u; i < S1_AVIO_MAX_LAYERS; ++i) {
-        s_layers[i].in_use = 0u;
-        s_layers[i].active = 0u;
-        s_layers[i].beef_src = 0;
-    }
+    for (uint32_t i = 0u; i < S1_AVIO_MAX_LAYERS; ++i)
+        avio_clear_layer(&s_layers[i]);
     s_active_idx = -1;
+    s_input_idx  = -1;
     s_hw_valid   = 0u;
     avio_restore_slot1();
     s_applied         = 0u;
@@ -608,11 +639,7 @@ void s1_avio_remove_owner(int32_t owner_slot) {
     for (uint32_t i = 0u; i < S1_AVIO_MAX_LAYERS; ++i) {
         if (s_layers[i].in_use && s_layers[i].owner_slot == owner_slot) {
             if (s_layers[i].priority < min_pri) min_pri = s_layers[i].priority;
-            s_layers[i].in_use          = 0u;
-            s_layers[i].active          = 0u;
-            s_layers[i].beef_src        = 0;
-            s_layers[i].on_lower_change = 0;
-            s_layers[i].ctx             = 0;
+            avio_clear_layer(&s_layers[i]);
             changed = 1;
         }
     }
@@ -643,26 +670,38 @@ int s1_avio_unregister(S1AvioHandle h) {
     if (h < 0 || h >= (int32_t)S1_AVIO_MAX_LAYERS || !s_layers[h].in_use)
         return -1;
     uint8_t pri = s_layers[h].priority;
-    s_layers[h].in_use          = 0u;
-    s_layers[h].active          = 0u;
-    s_layers[h].beef_src        = 0;
-    s_layers[h].on_lower_change = 0;
-    s_layers[h].ctx             = 0;
+    avio_clear_layer(&s_layers[h]);
     avio_notify_higher(pri);
     avio_arbitrate(h);
     return 0;
 }
 
 int s1_avio_set_layer(S1AvioHandle h, int active, const uint16_t *beef_buf) {
+    return s1_avio_set_preview(h, active, beef_buf, 0, 0);
+}
+
+int s1_avio_set_preview(S1AvioHandle h, int active, const uint16_t *beef_buf,
+                        const uint8_t *levels, s1_avio_render_fn render) {
     if (h < 0 || h >= (int32_t)S1_AVIO_MAX_LAYERS || !s_layers[h].in_use)
         return -1;
+    if ((levels && (active != 1 || s_layers[h].priority != S1_AVIO_PRI_MONITOR)) ||
+        (render && (active != 1 || s_layers[h].priority != S1_AVIO_PRI_LUT))) return -2;
     if (active == S1_AVIO_ACTIVE_NEUTRAL) {
         if (beef_buf || s_layers[h].priority != S1_AVIO_PRI_MONITOR) return -2;
     } else if (active && !avio_table_valid(beef_buf)) return -2;
-    if (!active && !s_layers[h].active) return 0;
+    if (!active && !s_layers[h].active) {
+        /* Zero ambient releases the monitor. If restoring either the
+         * creative bank or stock stalled, explicit OFF retries just LCD. */
+        if (s_layers[h].priority == S1_AVIO_PRI_MONITOR && s_lcd.failures > AVIO_LCD_RETRIES &&
+            (s_active_idx < 0 || s_layers[s_active_idx].priority == S1_AVIO_PRI_LUT))
+            avio_sync_hw(1);
+        return 0;
+    }
     s_layers[h].active = active == S1_AVIO_ACTIVE_NEUTRAL
                        ? (uint8_t)active : (active != 0);
     s_layers[h].beef_src = active ? beef_buf : 0;
+    s_layers[h].levels = levels;
+    s_layers[h].render = render;
     avio_notify_higher(s_layers[h].priority);
     avio_arbitrate(h);
     return 0;
@@ -671,18 +710,6 @@ int s1_avio_set_layer(S1AvioHandle h, int active, const uint16_t *beef_buf) {
 const uint16_t *s1_avio_get_lower_table(S1AvioHandle h) {
     if (h < 0 || h >= (int32_t)S1_AVIO_MAX_LAYERS || !s_layers[h].in_use)
         return 0;
-    uint8_t my_pri = s_layers[h].priority;
-    int32_t best = -1;
-    uint8_t best_pri = 0u;
-    for (uint32_t i = 0u; i < S1_AVIO_MAX_LAYERS; ++i) {
-        if (!avio_layer_available(&s_layers[i]))
-            continue;
-        if (s_layers[i].priority >= my_pri)
-            continue;
-        if (best < 0 || s_layers[i].priority > best_pri) {
-            best     = (int32_t)i;
-            best_pri = s_layers[i].priority;
-        }
-    }
+    int32_t best = avio_best_below(s_layers[h].priority);
     return (best >= 0) ? s_layers[best].beef_src : 0;
 }

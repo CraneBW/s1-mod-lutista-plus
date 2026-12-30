@@ -505,17 +505,20 @@ static void mon_push_core(void) {
     int key = mode == 1 ? 1 + (q8+S1_LV_AMB_LIMIT_Q8) + 4096*(curve + 3*kind) :
               correcting ? -2 : -mode;
     if (s_mon_avio_h != S1_AVIO_INVALID_HANDLE && key != s_mon_table_key) {
+        const uint8_t *levels = 0;
         if (mode == 1) {
             const uint8_t *l = k_mon_levels[curve][9 + 3*ei];
             if (correcting && q8) {
                 uint8_t *next = s_amb_knots[s_amb_bank ^ 1u];
                 mon_ambient_levels(next, curve, q8);
                 l = next;
+                if (!s_mon_fc_mode) levels = l;
             }
             mon_build_beef9(s_mon_beef, l, s_mon_fc_mode);
         }
-        int rc = s1_sdk_avio_set_layer(s_tools_api, s_mon_avio_h, mode, mode == 1 ? s_mon_beef : 0);
-        if (!rc && correcting && q8) s_amb_bank ^= 1u;
+        int rc = s1_sdk_avio_set_preview(s_tools_api, s_mon_avio_h, mode,
+                                         mode == 1 ? s_mon_beef : 0, levels, 0);
+        if (!rc && levels) s_amb_bank ^= 1u;
         s_mon_table_key = rc == 0 ? key : -1;
         if (rc && s_tools_api->ui_show_toast)
             s_tools_api->ui_show_toast("监看未应用，请检查核心版本|Check Monitor Core", S1_UI_TOAST_WARN);

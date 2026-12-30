@@ -722,10 +722,20 @@ static int lv_want_enable(void) {
                  : s1_lv_beef_valid(&s_lv)));
 }
 
+/* AVIO requests a display bank only. Never reload or recompose the
+ * recipe, edit the normal BEEF9, or change the still-photo generation. */
+static int lut_render_preview(const uint16_t *source, const uint8_t levels[9], uint16_t *dst) {
+    if (!s_mem || !s_comp_ready || !s_beef_ready || source != lut_beef_ptr(s_beef_idx))
+        return 0;
+    s1_lut_build_beef9_levels(s_mem->comp_ycbcr, s_comp_grid, levels, dst);
+    return 1;
+}
+
 static void lut_avio_sync(int active) {
     uint16_t *cur_beef = lut_beef_ptr(s_beef_idx);
     if (s_avio_h != S1_AVIO_INVALID_HANDLE) {
-        (void)s1_sdk_avio_set_layer(s_api, s_avio_h, active, (active && cur_beef) ? cur_beef : 0);
+        (void)s1_sdk_avio_set_preview(s_api, s_avio_h, active, active ? cur_beef : 0,
+                                      0, active ? lut_render_preview : 0);
     } else {
         if (cur_beef) s1_lv_avio_set_buf(&s_lv, cur_beef);
         s1_lv_avio_sync(&s_lv, active);

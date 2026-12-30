@@ -61,6 +61,8 @@ void            s1_avio_remove_owner(int32_t owner_slot);
 S1AvioHandle    s1_avio_register(const S1AvioLayerSpec *spec);
 int             s1_avio_unregister(S1AvioHandle h);
 int             s1_avio_set_layer(S1AvioHandle h, int active, const uint16_t *beef_buf);
+int             s1_avio_set_preview(S1AvioHandle h, int active, const uint16_t *beef_buf,
+                                    const uint8_t *levels, s1_avio_render_fn render);
 const uint16_t *s1_avio_get_lower_table(S1AvioHandle h);
 
 /* Exact AVIO 0xBEEF v1 8-octant slot index for (ri, gi, bi) in 0..8.
