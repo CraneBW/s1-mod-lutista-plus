@@ -11,7 +11,7 @@
  *        and Live View Indicator (stock focus box + right-side sharpness meter)
  *      - Active only in Live View photo + effective MF + Drive Dial 1..3 (Single / Burst I / II)
  *   3. Live View Composition Guides (tools_guides.h)
- *      - Master toggle (KV-persisted) + dedicated Settings subpage
+ *      - Master toggle and settings on one page
  *      - 7 Frame Ratios, 7 Composition Grids, 2 Independent Safe Areas (Zero-FPU OSD overlay)
  *      - Optional "Show in Quick Float" toggle dynamically adds/removes Guides in TOOLS float
  *   4. Live View Exposure Monitor (tools_monitor.h)
@@ -123,6 +123,13 @@ static const S1UiPage s_tf_settings_page = {
 
 static const S1UiItem s_gd_subpage_items[] = {
     {
+        .label      = "启用构图辅助|Enable Guides",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 6u,
+        .u.toggle   = { &s_gd_enabled, on_gd_enabled_chg },
+    },
+    {
         .label      = "画幅线|Frame Lines",
         .type       = S1_UI_ENUM,
         .flags      = S1_UI_FLAG_PERSIST,
@@ -160,11 +167,11 @@ static const S1UiPage s_gd_settings_page = {
 
 static const S1UiItem s_mon_subpage_items[] = {
     {
-        .label      = "EI 基准|EI Base",
-        .type       = S1_UI_ENUM,
+        .label      = "启用 EI 监看|Enable EI",
+        .type       = S1_UI_TOGGLE,
         .flags      = S1_UI_FLAG_PERSIST,
-        .persist_id = 12u,
-        .u.enm      = { &s_mon_ei_base, k_mon_ei_base_opts, MON_EI_BASE_COUNT, on_mon_param_chg },
+        .persist_id = 11u,
+        .u.toggle   = { &s_mon_enabled, on_mon_enabled_chg },
     },
     {
         .label      = "EI 曝光档位|EI Stops",
@@ -172,6 +179,13 @@ static const S1UiItem s_mon_subpage_items[] = {
         .flags      = S1_UI_FLAG_PERSIST,
         .persist_id = 13u,
         .u.num      = { &s_mon_ei_ev, MON_EI_MIN, MON_EI_MAX, 1, 1, 0, " EV", on_mon_param_chg },
+    },
+    {
+        .label      = "EI 基准|EI Base",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 12u,
+        .u.enm      = { &s_mon_ei_base, k_mon_ei_base_opts, MON_EI_BASE_COUNT, on_mon_param_chg },
     },
     {
         .label      = "自动锁定原生 ISO|Lock Native ISO",
@@ -195,6 +209,13 @@ static const S1UiItem s_mon_subpage_items[] = {
         .u.toggle   = { &s_mon_float_en, on_mon_float_en_chg },
     },
     {
+        .label      = "伪色加入快捷浮窗|FC in Quick Float",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 18u,
+        .u.toggle   = { &s_mon_fc_float_en, on_mon_fc_float_en_chg },
+    },
+    {
         .label      = "实时参考|Live Ref",
         .type       = S1_UI_INFO,
         .flags      = 0u,
@@ -209,20 +230,23 @@ static const S1UiPage s_mon_settings_page = {
     .count = (uint16_t)(sizeof(s_mon_subpage_items) / sizeof(s_mon_subpage_items[0])),
 };
 
+/* Subpage entries have no KV key. The first child owns the original
+ * persisted switch; both layouts and Remote see the same static page. */
 static const S1UiItem s_tools_menu_items[] = {
     {
-        .label      = "关机关闭快门帘|Close Curtain on Off",
-        .type       = S1_UI_PICKER,
-        .flags      = S1_UI_FLAG_PERSIST,
-        .persist_id = 1u,
-        .u.picker   = { &s_shto_mode, k_shto_mode_opts, SHTO_MODE_COUNT, 0, 0, 0, on_shto_mode_chg },
+        .label = "EI 曝光监看|EI Monitor", .type = S1_UI_SUBPAGE,
+        .u.subpage = { .page = &s_mon_settings_page, .fmt_summary = mon_fmt_settings_summary },
     },
     {
-        .label      = "硬件安全检测|HW Safety Check",
-        .type       = S1_UI_INFO,
-        .flags      = 0u,
-        .persist_id = 0u,
-        .u.info     = { .refresh_ms = 500u, .fmt_value = fmt_shto_health },
+        .label      = "伪色监看|False Color",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 14u,
+        .u.enm      = { &s_mon_fc_mode, k_mon_fc_opts, MON_FC_MODE_COUNT, on_mon_param_chg },
+    },
+    {
+        .label = "构图辅助|Composition Guides", .type = S1_UI_SUBPAGE,
+        .u.subpage = { .page = &s_gd_settings_page, .fmt_summary = gd_fmt_settings_summary },
     },
     {
         .label      = "陷阱对焦|Trap Focus",
@@ -239,46 +263,18 @@ static const S1UiItem s_tools_menu_items[] = {
         .u.subpage  = { .page = &s_tf_settings_page, .fmt_summary = tf_fmt_settings_summary },
     },
     {
-        .label      = "构图辅助|Composition Guides",
-        .type       = S1_UI_TOGGLE,
+        .label      = "关机关闭快门帘|Close Curtain on Off",
+        .type       = S1_UI_PICKER,
         .flags      = S1_UI_FLAG_PERSIST,
-        .persist_id = 6u,
-        .u.toggle   = { &s_gd_enabled, on_gd_enabled_chg },
+        .persist_id = 1u,
+        .u.picker   = { &s_shto_mode, k_shto_mode_opts, SHTO_MODE_COUNT, 0, 0, 0, on_shto_mode_chg },
     },
     {
-        .label      = "构图辅助设置|Guide Settings",
-        .type       = S1_UI_SUBPAGE,
+        .label      = "硬件安全检测|HW Safety Check",
+        .type       = S1_UI_INFO,
         .flags      = 0u,
         .persist_id = 0u,
-        .u.subpage  = { .page = &s_gd_settings_page, .fmt_summary = gd_fmt_settings_summary },
-    },
-    {
-        .label      = "EI 曝光监看|EI Monitor",
-        .type       = S1_UI_TOGGLE,
-        .flags      = S1_UI_FLAG_PERSIST,
-        .persist_id = 11u,
-        .u.toggle   = { &s_mon_enabled, on_mon_enabled_chg },
-    },
-    {
-        .label      = "曝光监看设置|Exposure Monitor Set",
-        .type       = S1_UI_SUBPAGE,
-        .flags      = 0u,
-        .persist_id = 0u,
-        .u.subpage  = { .page = &s_mon_settings_page, .fmt_summary = mon_fmt_settings_summary },
-    },
-    {
-        .label      = "伪色监看|False Color",
-        .type       = S1_UI_ENUM,
-        .flags      = S1_UI_FLAG_PERSIST,
-        .persist_id = 14u,
-        .u.enm      = { &s_mon_fc_mode, k_mon_fc_opts, MON_FC_MODE_COUNT, on_mon_param_chg },
-    },
-    {
-        .label      = "伪色加入快捷浮窗|FC in Quick Float",
-        .type       = S1_UI_TOGGLE,
-        .flags      = S1_UI_FLAG_PERSIST,
-        .persist_id = 18u,
-        .u.toggle   = { &s_mon_fc_float_en, on_mon_fc_float_en_chg },
+        .u.info     = { .refresh_ms = 500u, .fmt_value = fmt_shto_health },
     },
 };
 
