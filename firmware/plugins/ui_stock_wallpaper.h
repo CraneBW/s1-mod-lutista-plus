@@ -1,4 +1,4 @@
-/* One validated wallpaper for both layouts. */
+/* One validated wallpaper for both layouts and the optional shooting page. */
 #ifndef S1_UI_STOCK_WALLPAPER_H
 #define S1_UI_STOCK_WALLPAPER_H
 
@@ -27,6 +27,7 @@ static unsigned wall_tries;
 static uint32_t wall_epoch, wall_ready, wall_photo_ready, wall_cells[WALL_CELLS];
 static uint32_t wall_day_epoch;
 static uint8_t wall_open;
+static uint32_t wall_shooting_ticket;
 static uint8_t wall_header[64] __attribute__((aligned(64)));
 enum { WALL_DIM = 1, WALL_DAYLIGHT = 2 };
 static char wall_path[] = "A:\\LUTISTA\\MENUBG.S1B";
@@ -50,6 +51,7 @@ static void wall_deinit(void *ctx, uint32_t reason) {
     (void)reason;
     wall_reset();
     wall_open = 0;
+    wall_shooting_ticket = 0;
 }
 
 /* The boot-time media probe can run before the FS is ready. Register
@@ -109,7 +111,8 @@ static int wall_cancelled(const S1SdkApi *api, uint32_t epoch) {
 #else
     (void)api;
 #endif
-    return epoch != __atomic_load_n(&wall_epoch, __ATOMIC_ACQUIRE);
+    return epoch != __atomic_load_n(&wall_epoch, __ATOMIC_ACQUIRE) ||
+           (wall_shooting_ticket && host->menu_photo_ticket() != wall_shooting_ticket);
 }
 
 static int32_t wall_read(const S1SdkApi *api, uint32_t fd[8], uint8_t *p,
@@ -281,6 +284,7 @@ static void wall_mode(uint8_t mode) {
     uint8_t open = mode == S1_UI_MODE_MENU;
     if (wall_open == open) return;
     wall_open = open;
+    if (!open) wall_shooting_ticket = 0;
     wall_reset();
     if (open && wall_has_photo()) {
         unsigned cached = wall_cache(S1_PHOTO_QUERY, host->menu_photo_ticket());

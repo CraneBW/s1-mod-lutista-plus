@@ -62,4 +62,19 @@ typedef struct {
     S1BgVisit visits[S1_BG_VISITS];
 } S1BgCacheLog;
 
+/* V2.40 MENU uses a separate controller per parent section. Route 2
+ * alone also includes playback. Never follow an arbitrary page pointer. */
+#define S1_MENU_ACTIVE_RECORD 0x0480d3e4u
+static inline int s1_menu_is_list(uint32_t selector, uint32_t record) {
+    switch (selector) {
+    case 0x1002: return record == 0x01158b14u; /* photo */
+    case 0x10c5: return record == 0x0115924cu; /* video */
+    case 0x4002: return record == 0x01159ff0u; /* custom */
+    case 0x0001: return record == 0x01158664u; /* setup */
+    case 0x70a2: return record == 0x0115acbcu; /* my menu */
+    case 0x3002: return record == 0x01159930u; /* playback menu, not the viewer */
+    default: return 0;
+    }
+}
+
 #endif

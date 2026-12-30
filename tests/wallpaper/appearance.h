@@ -44,7 +44,9 @@ static void run_scene(void) {
     const S1UiItem *layout=focus_row("界面布局|Menu layout");
     REQUIRE(layout->type==S1_UI_ENUM && !*layout->u.enm.val);
     const S1UiItem *rows[12];
-    REQUIRE(host->items(rows, 12)==7);
+    REQUIRE(host->items(rows, 12)==8);
+    REQUIRE(rows[7]->type == S1_UI_TOGGLE && !*rows[7]->u.toggle.val);
+    REQUIRE(eq(rows[7]->label, "原厂菜单背景|Original menu background"));
 #ifdef MC892_REPLAY_TEST_KV
     const S1UiItem *bg=rows[6];
     REQUIRE(eq(bg->label,"菜单背景|Menu background") && bg->type==S1_UI_ENUM);

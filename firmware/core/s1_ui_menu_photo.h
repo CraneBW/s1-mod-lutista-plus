@@ -21,9 +21,9 @@ static int photo_lcd_origin(int matched, int half, uint32_t mode, int sw, int sh
 
 /* The IRQ-masked lock protects only metadata. Never hold it over heap/VG/
  * scheduler calls. Swap itself already serializes readers of the source. */
-static S1MenuPhotoLog s_photo_log;
+static S1MenuPhotoLog s_photo_log, s_photo_original_log;
 static uint32_t s_photo_lock;
-static uint32_t s_photo_ticket = 1u, s_photo_redraw;
+static uint32_t s_photo_ticket = 1u, s_photo_redraw, s_shooting_ticket;
 static int s_photo_open;
 /* One completed image belongs to the current display context until
  * explicit invalidation. Reuse costs no tick, timer or source file. */
@@ -128,6 +128,28 @@ int s1_ui_menu_photo_log(S1MenuPhotoLog *out) {
     return out->status && out->status != S1_BG_PENDING;
 }
 
+int s1_ui_original_photo_log(S1MenuPhotoLog *out) {
+    uint32_t irq = photo_lock();
+    *out = s_photo_original_log;
+    photo_unlock(irq);
+    return out->status != 0;
+}
+
+/* Registration and page failures precede the image lease. Keep these
+ * visible even if the operator subsequently opens the app to save. */
+void s1_ui_original_observe(uint32_t stage, uint32_t detail) {
+    if (stage < S1_BG_REGISTERED || stage > S1_BG_REG_FAILED) return;
+    uint32_t irq = photo_lock();
+    if (s_photo_original_log.status != S1_BG_SHOWN || stage == S1_BG_REG_FAILED) {
+        s_photo_original_log.magic = 0x31304742u;
+        s_photo_original_log.status = stage;
+        s_photo_original_log.detail = detail;
+        s_photo_original_log.surface = s_photo_original_log.viewport = 0;
+        s_photo_original_log.output = s_photo_original_log.rows = 0;
+    }
+    photo_unlock(irq);
+}
+
 int s1_ui_bg_cache_log(S1BgCacheLog *out) {
     uint32_t irq = photo_lock();
     for (unsigned i = 0; i < sizeof(*out); ++i)
@@ -153,9 +175,12 @@ void s1_ui_menu_photo_note(uint32_t ticket, uint32_t status, uint32_t detail) {
             v->h = detail ? detail & 65535u : S1_MENU_PHOTO_HEIGHT;
             v->ms = elapsed < 65535u ? elapsed : 65535u;
             v->tier = s_photo_via;
-            v->original = 0;
+            v->original = ticket == __atomic_load_n(&s_shooting_ticket, __ATOMIC_ACQUIRE);
             s_photo_via = 0;
         }
+        /* A later visit to CORE to save must not replace the MENU result. */
+        if (ticket == __atomic_load_n(&s_shooting_ticket, __ATOMIC_ACQUIRE))
+            s_photo_original_log = s_photo_log;
     }
     photo_unlock(irq);
 }
@@ -341,10 +366,18 @@ static int photo_restore_locked(uint32_t ticket) {
     return 1;
 }
 
-static int photo_resume(void) {
+static int photo_resume(uint32_t from_shooting) {
     uint32_t irq = photo_lock();
+    /* Online Manual can enter the app before the last native list closes.
+     * Its image is still in use, so neither idle flag is set. Adopt only
+     * the current generation. A partially uploaded image must still own
+     * its validated source. The draw path checks EGL ownership again. */
+    int direct = from_shooting && from_shooting == photo_generation() &&
+        s_photo_open && (s_photo_pixels ||
+            (s_photo_image && s_photo_version == from_shooting &&
+             s_photo_rows == photo_source_height()));
     int ready = s_photo_kind && !s_photo_lost &&
-        ((s_photo_warm && s_photo_pixels) || s_photo_parked ||
+        (direct || (s_photo_warm && s_photo_pixels) || s_photo_parked ||
          photo_restore_locked(s_photo_paused));
     if (ready && s_photo_strip && s_photo_parked) {
         if (s_photo_spare && !s_photo_pixels && !s_photo_reader) {
@@ -355,7 +388,7 @@ static int photo_resume(void) {
     }
     if (ready) {
         s_photo_visit_at = PHOTO_TICK();
-        if (s_photo_parked)
+        if (s_photo_parked || (direct && s_photo_rows == photo_source_height()))
             s_photo_via = s_photo_strip ? S1_BG_RAM : S1_BG_GPU;
         s_photo_open = 1;
         __atomic_store_n(&s_photo_warm, 0u, __ATOMIC_RELEASE);
@@ -366,7 +399,8 @@ static int photo_resume(void) {
 }
 
 void s1_ui_menu_photo_session(int open) {
-    if (open && photo_resume()) return;
+    uint32_t native = __atomic_exchange_n(&s_shooting_ticket, 0u, __ATOMIC_ACQ_REL);
+    if (open && photo_resume(native)) return;
     if (!open && (__atomic_load_n(&s_photo_parked, __ATOMIC_ACQUIRE) ||
                   __atomic_load_n(&s_photo_paused, __ATOMIC_ACQUIRE) ||
                   photo_park(photo_generation()))) return;

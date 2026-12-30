@@ -17,6 +17,9 @@ static int stock_area, stock_active, stock_dragged, stock_last_y;
 static const S1UiItem *s_slider;
 
 #include "ui_stock_wallpaper.h"
+#ifndef S1_HOST_TEST
+#include "ui_stock_shooting.h"
+#endif
 
 static int photo_light(int x, int y, int w) {
     return host->struct_size >= offsetof(S1UiSkinHost, menu_light) + sizeof(host->menu_light) &&
@@ -437,6 +440,7 @@ static void restore_group(uint8_t tab, unsigned cursor) {
 
 static void stock_mode(uint8_t mode) {
     /* Never change geometry while handling the previous layout's event. */
+    if (wall_shooting_ticket) wall_mode(S1_UI_MODE_CLOSED);
     cine = appearance && appearance->cine;
     wall_mode(!appearance || appearance->background[cine] ? mode : S1_UI_MODE_CLOSED);
     reset_touch();
@@ -1349,6 +1353,9 @@ int plugin_init(const S1SdkApi *api) {
         appearance = h->struct_size >= offsetof(S1UiSkinHost, bind_appearance) +
                      sizeof(h->bind_appearance) && h->bind_appearance ? h->bind_appearance() : 0;
         wall_init(api);
+#ifndef S1_HOST_TEST
+        shooting_init();
+#endif
         s_focus = UI_MODULE;
         for (unsigned i = 0; i <= S1_UI_MAX_PLUGINS; ++i) {
             s_group[i] = 0;

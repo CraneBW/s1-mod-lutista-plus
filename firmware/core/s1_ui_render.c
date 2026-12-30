@@ -215,7 +215,7 @@ unsigned s1_ui_menu_photo_cache(unsigned op, uint32_t ticket) {
     }
     if (!ui_active_skin()) return 0;
     if (op == S1_PHOTO_PREPARE) {
-        if (!photo_idle_ready() || !ui_background_style() ||
+        if (!photo_idle_ready() || (!ui_background_style() && !ui_shooting_background()) ||
             s1_ui_menu_photo_ticket() || s_photo_parked || s_photo_paused) return 0;
         photo_retire(0, 1);
         ticket = photo_generation();
@@ -304,6 +304,77 @@ static void photo_idle_expire(void) {
     photo_unlock(irq);
 }
 
+static void shooting_shade(uint32_t dpy, uint32_t ctx);
+
+/* One texture owner across the two Lutista+ layouts and the shooting
+ * page. Never draw at swap time over the original text or focus. */
+static int shooting_page_active(void) {
+    const S1UiRuntimeState *st = s1_ui_get_state();
+    return ui_shooting_background() && st && st->mode == S1_UI_MODE_CLOSED &&
+           !st->disp_peek && UI_WORD(S1_RAM_UI_ROUTE) == 2u &&
+           !UI_WORD(S1_RAM_UI_MODAL) && s1_menu_is_list(UI_WORD(S1_RAM_UI_SELECTOR),
+                                                     UI_WORD(S1_MENU_ACTIVE_RECORD)) &&
+           !UI_WORD(S1_PB1_GUI_OUT_MODE_VA) && !UI_WORD(S1_RAM_REC_STATE) &&
+           !UI_WORD(S1_VA_LOW_BATT_FLAG_U32) && !UI_WORD(S1_VA_POFF_REASON_U32);
+}
+
+uint32_t s1_ui_shooting_photo_begin(void) {
+    if (!shooting_page_active()) return 0;
+    uint32_t ticket = __atomic_load_n(&s_shooting_ticket, __ATOMIC_ACQUIRE);
+    if (ticket) return ticket == photo_generation() ? ticket : 0;
+    if (s1_ui_menu_photo_ticket() && !s_photo_warm) return 0;
+    if (!photo_resume(0)) photo_retire(0, 1);
+    ticket = s1_ui_menu_photo_ticket();
+    __atomic_store_n(&s_shooting_ticket, ticket, __ATOMIC_RELEASE);
+    uint32_t irq = photo_lock();
+    s_photo_original_log.magic = 0x31304742u;
+    s_photo_original_log.status = S1_BG_PENDING;
+    s_photo_original_log.detail = s_photo_original_log.surface = 0;
+    s_photo_original_log.viewport = s_photo_original_log.output = s_photo_original_log.rows = 0;
+    photo_unlock(irq);
+    return ticket;
+}
+
+static void shooting_close_if_needed(void) {
+    uint32_t ticket = __atomic_load_n(&s_shooting_ticket, __ATOMIC_ACQUIRE);
+    if (ticket && !shooting_page_active() &&
+        __atomic_compare_exchange_n(&s_shooting_ticket, &ticket, 0u, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        if (!photo_park(ticket)) photo_retire(ticket, 0);
+}
+
+int s1_ui_shooting_photo_draw(uint32_t ticket, uint32_t dpy, uint32_t ctx) {
+    if (!ticket || ticket != __atomic_load_n(&s_shooting_ticket, __ATOMIC_ACQUIRE) ||
+        !dpy || !ctx || !shooting_page_active() || ticket != photo_generation() ||
+        __sync_lock_test_and_set(&s_render_busy, 1u)) return 0;
+    int painted = 0;
+    if (FW_EGL_QUERY_API() == EGL_OPENVG_API && ctx == FW_EGL_GET_CTX() &&
+        dpy == ((fn_u32_v)(uintptr_t)(S1_FW_EGL_GET_CURRENT_DPY | 1u))()) {
+        photo_collect(dpy, ctx);
+        photo_route(3, UI_WORD(S1_PB1_GUI_OUT_MODE_VA), 1600, 1200, 1024, 682);
+        /* A stock list can leave clipping or a colour transform active
+         * between consecutive fills. Isolate the background exactly like
+         * the regular menu overlay, then restore the original controls. */
+        int mask = FW_VG_GETI(VG_MASKING), clip = FW_VG_GETI(VG_SCISSORING);
+        int tint = FW_VG_GETI(VG_COLOR_TRANSFORM);
+        if (mask) FW_VG_SETI(VG_MASKING, 0);
+        if (clip) FW_VG_SETI(VG_SCISSORING, 0);
+        if (tint) FW_VG_SETI(VG_COLOR_TRANSFORM, 0);
+        s_photo_frame.dpy = dpy;
+        s_photo_frame.ctx = ctx;
+        s_photo_frame.y0 = 1200 - 682;
+        s_photo_frame.painted = s_photo_frame.cine = 0;
+        s_photo_frame.allowed = 1;
+        painted = s1_ui_menu_photo_draw();
+        if (painted && s_photo_kind == S1_PHOTO_BRIGHT) shooting_shade(dpy, ctx);
+        if (tint) FW_VG_SETI(VG_COLOR_TRANSFORM, tint);
+        if (clip) FW_VG_SETI(VG_SCISSORING, clip);
+        if (mask) FW_VG_SETI(VG_MASKING, mask);
+        s_photo_frame.allowed = s_photo_frame.painted = 0;
+    }
+    __sync_lock_release(&s_render_busy);
+    return painted;
+}
 #endif
 
 static uint32_t u8_to_f32(uint8_t c) {
@@ -1604,8 +1675,29 @@ static void render_lv_monitor_bar(int32_t surf_h, int32_t vp_w, int32_t vp_h,
     }
 }
 
+#ifndef S1_HOST_TEST
+/* Stock text stays white. Apply the tint after drawing the shared image
+ * rather than baking a second set of pixels or changing the stored file. */
+static void shooting_shade(uint32_t dpy, uint32_t ctx) {
+    if (!ensure_gpu_assets(dpy, ctx)) return;
+    int32_t mode = FW_VG_GETI(VG_MATRIX_MODE), blend = FW_VG_GETI(VG_BLEND_MODE);
+    uint32_t pf = FW_VG_GET_PAINT(VG_FILL_PATH), saved[9];
+    FW_VG_SETI(VG_MATRIX_MODE, VG_MATRIX_PATH_U2S);
+    FW_VG_GET_MAT(saved);
+    FW_VG_LOAD_ID();
+    FW_VG_SET_PAINT(s_paint_fill, VG_FILL_PATH);
+    FW_VG_SETI(VG_BLEND_MODE, VG_BLEND_SRC_OVER);
+    draw_rect(1200, 0, 0, 1024, 682, 0x00000060u, VG_FILL_PATH);
+    FW_VG_SETI(VG_BLEND_MODE, blend);
+    FW_VG_SET_PAINT(pf, VG_FILL_PATH);
+    FW_VG_LOAD_MAT(saved);
+    FW_VG_SETI(VG_MATRIX_MODE, mode);
+}
+#endif
+
 static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
 #ifndef S1_HOST_TEST
+    shooting_close_if_needed();
     photo_idle_expire();
     uint32_t warm = __atomic_load_n(&s_photo_warm, __ATOMIC_ACQUIRE);
 #endif

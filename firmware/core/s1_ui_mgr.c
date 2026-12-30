@@ -155,6 +155,11 @@ static int32_t s_skin_owner = -1;
 static uint32_t s_skin_options;
 static S1UiAppearance s_appearance;
 static int32_t s_background_option;
+static int32_t s_shooting_background;
+#ifndef S1_HOST_TEST
+static uint8_t s_shooting_pending;
+#endif
+static int (*s_enable_shooting_background)(int);
 static unsigned s_cine_session;
 
 int ui_background_style(void) {
@@ -181,7 +186,7 @@ static const S1UiAppearance *ui_bind_appearance(void) {
 
 static uint16_t core_item_count(void) {
     if (!__atomic_load_n(&s_skin_options, __ATOMIC_ACQUIRE)) return 5u;
-    return 7u;
+    return s_enable_shooting_background ? 8u : 7u;
 }
 static uint32_t s_skin_image_size;
 /* Consume only the repeat/release following a SET close. */
@@ -208,6 +213,39 @@ static int skin_code(uintptr_t pc) {
     return !pc || ((pc & 1u) && skin_span(pc - 1u, 2u));
 }
 #endif
+
+int ui_shooting_background(void) {
+    return __atomic_load_n(&s_skin_options, __ATOMIC_ACQUIRE) &&
+        s_enable_shooting_background && s_shooting_background;
+}
+
+#ifndef S1_HOST_TEST
+static int ui_bind_shooting_background(int (*enable)(int)) {
+    if (s_loading_slot != 6 || s_skin_owner != 6 || !s_skin_options || !enable ||
+        s_enable_shooting_background || !skin_code((uintptr_t)enable)) return -1;
+    s_enable_shooting_background = enable;
+    int32_t saved = 0;
+    if (s_core_kv >= 0) (void)s1_kv_get_i32(s_core_kv, "_pb1_bg", &saved);
+    s_shooting_background = saved == 1;
+    s_shooting_pending = s_shooting_background &&
+        (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE != S1_DOMAIN_PB1_MAGIC ||
+         enable(1) != 0);
+    return 0;
+}
+#endif
+
+static void shooting_background_changed(int32_t value) {
+#ifndef S1_HOST_TEST
+    s_shooting_pending = 0;
+#endif
+    if (!s_enable_shooting_background || s_enable_shooting_background(!!value)) {
+        s_shooting_background = 0;
+        s1_ui_show_toast("当前不支持原厂背景|Original menu unavailable", S1_UI_TOAST_WARN);
+        return;
+    }
+    if (s_core_kv < 0 || s1_kv_set_i32(s_core_kv, "_pb1_bg", !!value) != S1_KV_OK)
+        s1_ui_show_toast("仅本次有效|Session only", S1_UI_TOAST_WARN);
+}
 
 int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
     if (owner_slot < 0 || owner_slot >= (int32_t)S1_PLUGIN_MAX_SLOTS ||
@@ -246,6 +284,11 @@ void ui_unregister_skin(int32_t owner_slot) {
             s_tab_focus = 1;
         }
     }
+#ifndef S1_HOST_TEST
+    s_shooting_pending = 0;
+#endif
+    s_enable_shooting_background = 0;
+    s_shooting_background = 0;
     __atomic_store_n(&s_skin_options, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s_skin_owner, -1, __ATOMIC_RELEASE);
 #ifndef S1_HOST_TEST
@@ -310,7 +353,7 @@ static const char *const ui_layout_choices[] = {
     "原厂风格|Stock style", "默认布局|Cine Rail"
 };
 
-static const S1UiItem S_CORE_ITEMS[7] = {
+static const S1UiItem S_CORE_ITEMS[8] = {
     {
         .type = S1_UI_TOGGLE,
         .flags = S1_UI_FLAG_PERSIST,
@@ -353,6 +396,10 @@ static const S1UiItem S_CORE_ITEMS[7] = {
     {
         .type = S1_UI_ENUM, .label = "菜单背景|Menu background",
         .u.enm = { &s_background_option, ui_background_choices, 3, background_changed }
+    },
+    {
+        .type = S1_UI_TOGGLE, .label = "原厂菜单背景|Original menu background",
+        .u.toggle = { &s_shooting_background, shooting_background_changed }
     }
 };
 
@@ -767,6 +814,9 @@ static int ui_flush_all_kv(int explicit_save) {
         if ((explicit_save || kv->dirty) && bound <= S1_KV_WIRE_BUF_BYTES &&
             s1_ui_menu_photo_log(&bg))
             (void)s1_kv_set_blob(s_core_kv, "_bg_last", &bg, sizeof(bg));
+        if ((explicit_save || kv->dirty) && bound <= S1_KV_WIRE_BUF_BYTES &&
+            s1_ui_original_photo_log(&bg))
+            (void)s1_kv_set_blob(s_core_kv, "_pb1_last", &bg, sizeof(bg));
     }
 #endif
 #ifndef S1_HOST_TEST
@@ -2079,6 +2129,23 @@ void s1_ui_sync_stock_labels(void) {
         return;
     if (*(const volatile uint32_t *)(uintptr_t)S1_OSD_STR_READY_VA == 0u)
         return;
+    /* PB1 can become resident after settings restore. Check the graphics
+     * callbacks once on entry, never on a new timer or every paint. */
+    static unsigned list_checked;
+    if (s_shooting_background && s_enable_shooting_background) {
+        unsigned list = *(const volatile uint32_t *)(uintptr_t)S1_RAM_UI_ROUTE == 2u &&
+            s1_menu_is_list(*(const volatile uint32_t *)(uintptr_t)S1_RAM_UI_SELECTOR,
+                            *(const volatile uint32_t *)(uintptr_t)S1_MENU_ACTIVE_RECORD);
+        if (!list) list_checked = 0;
+        if ((s_shooting_pending || (list && !list_checked)) && !shutter_held() &&
+            !*(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_STATE &&
+            !*(const volatile uint32_t *)(uintptr_t)S1_VA_LOW_BATT_FLAG_U32 &&
+            !*(const volatile uint32_t *)(uintptr_t)S1_VA_POFF_REASON_U32) {
+            list_checked = list;
+            s_shooting_pending = 0;
+            if (s_enable_shooting_background(1) && list) s_shooting_background = 0;
+        }
+    }
     uint8_t lang = *(const volatile uint8_t *)(uintptr_t)S1_OSD_CUR_LANG_VA;
     if (lang >= S1_OSD_LANG_COUNT)
         return;
@@ -2826,10 +2893,14 @@ static const S1UiPluginDesc *skin_module(uint8_t tab, int merged_only) {
         .tab_title = "CORE", .main_items = S_CORE_ITEMS,
         .main_count = 7u
     };
+    static const S1UiPluginDesc shooting = {
+        .tab_title = "CORE", .main_items = S_CORE_ITEMS,
+        .main_count = sizeof(S_CORE_ITEMS) / sizeof(S_CORE_ITEMS[0])
+    };
     if (tab >= s_ui.plugin_count) {
         if (merged_only || tab != s_ui.plugin_count) return 0;
         unsigned count = core_item_count();
-        return count == 7u ? &styled : &core;
+        return count == 8u ? &shooting : count == 7u ? &styled : &core;
     }
     const S1UiPluginRec *r = &s_plugins[tab];
     if (merged_only && (!r->float_en || r->float_hotkey != s_active_float_hk)) return 0;
@@ -2885,7 +2956,11 @@ const S1UiSkinHost *ui_skin_host(void) {
         .menu_photo_ticket = s1_ui_menu_photo_ticket, .menu_photo_publish = s1_ui_menu_photo_publish,
         .menu_photo_draw = s1_ui_menu_photo_draw,
         .menu_light = s1_ui_menu_photo_light, .menu_photo_note = s1_ui_menu_photo_note,
+        .bind_shooting_background = ui_bind_shooting_background,
+        .shooting_photo_begin = s1_ui_shooting_photo_begin,
+        .shooting_photo_draw = s1_ui_shooting_photo_draw,
         .menu_photo_cache = s1_ui_menu_photo_cache,
+        .original_observe = s1_ui_original_observe,
         .menu_detail_publish = s1_ui_menu_detail_publish,
 #endif
     };
