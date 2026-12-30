@@ -11,7 +11,7 @@
  *        and Live View Indicator (stock focus box + right-side sharpness meter)
  *      - Active only in Live View photo + effective MF + Drive Dial 1..3 (Single / Burst I / II)
  *   3. Live View Composition Guides (tools_guides.h)
- *      - Master toggle and settings on one page
+ *      - Master toggle (KV-persisted) + dedicated Settings subpage
  *      - 7 Frame Ratios, 7 Composition Grids, 2 Independent Safe Areas (Zero-FPU OSD overlay)
  *      - Optional "Show in Quick Float" toggle dynamically adds/removes Guides in TOOLS float
  *   4. Live View Exposure Monitor (tools_monitor.h)
@@ -37,6 +37,7 @@ static const S1SdkApi *s_tools_api = 0;
 #include "tools_trapfocus.h"
 #include "tools_guides.h"
 #include "tools_monitor.h"
+#include "tools_portrait.h"
 
 /* ========================= Menu, Subpage & Quick Float Descriptors ========================= */
 
@@ -232,7 +233,7 @@ static const S1UiPage s_mon_settings_page = {
 
 /* Subpage entries have no KV key. The first child owns the original
  * persisted switch; both layouts and Remote see the same static page. */
-static const S1UiItem s_tools_menu_items[] = {
+static S1UiItem s_tools_menu_items[] = {
     {
         .label = "EI 曝光监看|EI Monitor", .type = S1_UI_SUBPAGE,
         .u.subpage = { .page = &s_mon_settings_page, .fmt_summary = mon_fmt_settings_summary },
@@ -247,6 +248,19 @@ static const S1UiItem s_tools_menu_items[] = {
     {
         .label = "构图辅助|Composition Guides", .type = S1_UI_SUBPAGE,
         .u.subpage = { .page = &s_gd_settings_page, .fmt_summary = gd_fmt_settings_summary },
+    },
+    {
+        .label = "姿态引导|Pose Guide", .type = S1_UI_SUBPAGE,
+        .flags = S1_UI_FLAG_HIDDEN | S1_UI_FLAG_DISABLED,
+        .u.subpage = { .page = &s_pose_page, .fmt_summary = pose_summary },
+    },
+    {
+        .label      = "姿态浮窗快捷键|Pose Float Hotkey",
+        .type       = S1_UI_PICKER,
+        .flags      = S1_UI_FLAG_HIDDEN | S1_UI_FLAG_DISABLED,
+        .persist_id = POSE_KV_SHORTCUT,
+        .u.picker   = { &s_pose_shortcut, k_pose_key_opts, POSE_LEN(k_pose_key_opts),
+                        0, 0, 0, pose_bar_configure },
     },
     {
         .label      = "陷阱对焦|Trap Focus",
@@ -290,6 +304,11 @@ enum {
     TOOLS_FI_MON_EN,
     TOOLS_FI_MON_EI,
     TOOLS_FI_MON_FC,
+    TOOLS_FI_POSE_TEMPLATE,
+    TOOLS_FI_POSE_MIRROR,
+    TOOLS_FI_POSE_X,
+    TOOLS_FI_POSE_Y,
+    TOOLS_FI_POSE_SIZE,
     TOOLS_FI_COUNT
 };
 
@@ -372,7 +391,19 @@ static S1UiItem s_tools_float_items[TOOLS_FI_COUNT] = {
         .persist_id = 0u,
         .u.enm      = { &s_mon_fc_mode, k_mon_fc_short_opts, MON_FC_MODE_COUNT, on_mon_param_chg },
     },
+    [TOOLS_FI_POSE_TEMPLATE] = POSE_FLOAT_TEMPLATE(S1_UI_FLAG_HIDDEN),
+    [TOOLS_FI_POSE_MIRROR] = POSE_MIRROR(S1_UI_FLAG_HIDDEN, 0),
+    [TOOLS_FI_POSE_X] = POSE_X(S1_UI_FLAG_HIDDEN, 0),
+    [TOOLS_FI_POSE_Y] = POSE_Y(S1_UI_FLAG_HIDDEN, 0),
+    [TOOLS_FI_POSE_SIZE] = POSE_SIZE(S1_UI_FLAG_HIDDEN, 0),
 };
+
+static void tools_sync_pose_float_visibility(void) {
+    for (unsigned i = TOOLS_FI_POSE_TEMPLATE; i <= TOOLS_FI_POSE_SIZE; ++i) {
+        s_tools_float_items[i].flags = (s_pose_ready && s_pose_float &&
+            (i == TOOLS_FI_POSE_TEMPLATE || s_pose_template || s_pose_custom)) ? 0u : S1_UI_FLAG_HIDDEN;
+    }
+}
 
 static void tools_sync_guides_float_visibility(void) {
     if (s_gd_float_en) {
@@ -417,8 +448,24 @@ static const S1UiPluginDesc s_tools_ui_desc = {
     .default_float_en = 0u,                  /* Default OFF; user enables in TOOLS tab to merge into float */
 };
 
+static void tools_set_pose_menu(int enabled) {
+    /* A hidden subpage is still visited by the core KV walker. Do not expose
+     * its children for persistence or Remote when the render ABI is missing. */
+    s_pose_page.count = enabled ? POSE_LEN(s_pose_items) - (s_pose_bar_host ? 0u : 2u) : 0u;
+    for (unsigned i = 0; i < s_tools_ui_desc.main_count; ++i) {
+        S1UiItem *it = &s_tools_menu_items[i];
+        if (it->type == S1_UI_SUBPAGE && it->u.subpage.page == &s_pose_page) {
+            it->flags = enabled ? 0u : S1_UI_FLAG_HIDDEN | S1_UI_FLAG_DISABLED;
+        } else if (it->type == S1_UI_PICKER && it->persist_id == POSE_KV_SHORTCUT) {
+            it->flags = enabled && s_pose_bar_host ? S1_UI_FLAG_PERSIST :
+                        S1_UI_FLAG_HIDDEN | S1_UI_FLAG_DISABLED;
+        }
+    }
+}
+
 static void tools_on_deinit(void *ctx, uint32_t reason) {
     (void)ctx;
+    pose_deinit();
     mon_on_deinit(reason);
     gd_on_deinit(reason);
     tf_on_deinit(reason);
@@ -435,6 +482,12 @@ int plugin_init(const S1SdkApi *api) {
     tf_reset_defaults();
     gd_reset_defaults();
     mon_reset_defaults();
+    pose_reset_session();
+    int has_pose = api->deinit_register && S1_SKIN_SDK_HAS(api, ui_set_lv_pose) &&
+                   ((const S1UiSkinSdk *)api)->ui_set_lv_pose;
+    pose_bar_prepare(has_pose);
+    tools_set_pose_menu(has_pose); /* Registration restores canonical pose parameters. */
+    tools_sync_pose_float_visibility(); /* Reset stale rows before registering. */
     tf_load_presets_kv();
     if (!api->ui_register_plugin || api->ui_register_plugin(&s_tools_ui_desc) < 0)
         return -2;
@@ -442,8 +495,11 @@ int plugin_init(const S1SdkApi *api) {
     tools_sync_guides_float_visibility();
     tools_sync_mon_float_visibility();
 
-    if (api->deinit_register)
-        (void)api->deinit_register(tools_on_deinit, 0);
+    int deinit_ok = api->deinit_register && api->deinit_register(tools_on_deinit, 0) >= 0;
+    s_pose_ready = deinit_ok && has_pose;
+    if (s_pose_ready) pose_bar_configure(0);
+    tools_set_pose_menu(s_pose_ready);
+    tools_sync_pose_float_visibility();
 
     shto_init();
     shto_boot_sync_from_kv();
